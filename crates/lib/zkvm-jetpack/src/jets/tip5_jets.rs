@@ -127,13 +127,16 @@ pub fn hoon_list_to_sponge(
     let mut i = 0;
 
     while current.is_cell() {
+        if i >= tip5::STATE_SIZE {
+            return Err(BAIL_FAIL);
+        }
         let cell = current.in_space(space).as_cell()?;
         sponge[i] = cell.head().as_atom()?.as_u64()?;
         current = cell.tail().noun();
         i += 1;
     }
 
-    if i != tip5::STATE_SIZE {
+    if i != tip5::STATE_SIZE || current.in_space(space).as_atom()?.as_u64()? != 0 {
         return Err(BAIL_FAIL);
     }
 
@@ -923,5 +926,25 @@ mod tests {
         let array = T(&mut c.stack, &[D(1), packed]);
         let expected = T(&mut c.stack, &[D(3), array]);
         assert_jet(c, do_init_mary_jet, sam, expected);
+    }
+
+    #[test]
+    fn hoon_list_to_sponge_rejects_oversized_and_improper_lists_without_panic() {
+        let mut c = init_context();
+        let space = c.stack.noun_space();
+
+        // 17-element list (> tip5::STATE_SIZE == 16) must return Err, not panic out-of-bounds.
+        let mut oversized = D(0);
+        for i in 0..17u64 {
+            oversized = T(&mut c.stack, &[D(i), oversized]);
+        }
+        assert!(hoon_list_to_sponge(oversized, &space).is_err());
+
+        // 16-element improper list terminated by non-zero atom must return Err.
+        let mut improper = D(1);
+        for i in 0..16u64 {
+            improper = T(&mut c.stack, &[D(i), improper]);
+        }
+        assert!(hoon_list_to_sponge(improper, &space).is_err());
     }
 }
