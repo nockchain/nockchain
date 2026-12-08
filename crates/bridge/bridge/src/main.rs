@@ -49,7 +49,7 @@ use bridge::withdrawal::snapshot::{BridgeNoteSnapshotService, BridgeOwnedNoteSel
 use bridge::withdrawal::state::WithdrawalFallbackPolicy;
 use bridge::withdrawal::submission::WithdrawalSubmissionContext;
 use bridge::withdrawal::transport::WithdrawalProposalTransport;
-use bridge::withdrawal::validation::WithdrawalTransactionBodyValidator;
+use bridge::withdrawal::validation::{WithdrawalFeePolicy, WithdrawalTransactionBodyValidator};
 use clap::Parser;
 use kernels_open_bridge::KERNEL;
 use nockapp::kernel::boot::{self, Cli as BootCli};
@@ -842,7 +842,16 @@ async fn main() -> Result<(), BridgeError> {
         withdrawal_projection_store,
         WithdrawalTransactionBodyValidator::new(
             active_bridge_lock_root.clone(),
+            nockchain_types::v1::Lock::SpendCondition(
+                withdrawal_planner.spend_authority_spend_condition.clone(),
+            ),
             bridge_constants.nicks_fee_per_nock,
+            WithdrawalFeePolicy {
+                bythos_phase: withdrawal_planner.bythos_phase,
+                base_fee: withdrawal_planner.base_fee,
+                input_fee_divisor: withdrawal_planner.input_fee_divisor,
+                min_fee: withdrawal_planner.min_fee,
+            },
         ),
     ));
 
@@ -903,6 +912,7 @@ async fn main() -> Result<(), BridgeError> {
         )
         .with_sequencer(withdrawal_sequencer_client.clone())
         .with_confirmed_snapshot_service(confirmed_snapshot_service.clone())
+        .with_withdrawal_planner(withdrawal_planner.clone())
         .with_bridge_status(bridge_status.clone()),
     );
 

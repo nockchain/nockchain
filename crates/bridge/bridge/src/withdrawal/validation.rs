@@ -1,24 +1,51 @@
+use nockchain_math::belt::Belt;
+use nockchain_types::tx_engine::common::{BlockHeight, Source};
+use nockchain_types::tx_engine::v1::hashable::HashHashable;
+use nockchain_types::tx_engine::v1::note::{NOTE_DATA_KEY_BRIDGE_WITHDRAWAL, NOTE_DATA_KEY_LOCK};
 use nockchain_types::v1::{
     FirstName, InputMetadata, Lock, LockMerkleProof, LockMetadata, Name, NoteData, NoteDataValue,
-    OutputLockMap, Spend, Transaction, TransactionV1, VersionedLockMetadata, WitnessData,
+    OutputLockMap, Seed, Seeds, Spend, Transaction, TransactionV1, VersionedLockMetadata,
+    WitnessData,
 };
-use wallet_tx_builder::fee::compute_bridge_fee;
+use wallet_tx_builder::fee::{compute_bridge_fee, compute_minimum_fee, FeeInputs};
+use wallet_tx_builder::types::{ChainContext, PlannedOutput, RawNoteDataEntry};
+use wallet_tx_builder::word_count::{WitnessWordInput, WordCountEstimator};
 
 use crate::shared::errors::BridgeError;
 use crate::shared::types::Tip5Hash;
 use crate::withdrawal::types::{normalized_note_names, WithdrawalProposalData};
 
+const MAX_WITHDRAWAL_INPUTS: usize = 128;
+const MAX_WITHDRAWAL_RECIPIENT_SEEDS_PER_SPEND: u64 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawalFeePolicy {
+    pub bythos_phase: u64,
+    pub base_fee: u64,
+    pub input_fee_divisor: u64,
+    pub min_fee: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithdrawalTransactionBodyValidator {
     bridge_lock_root: Tip5Hash,
+    refund_lock: Lock,
     nicks_fee_per_nock: u64,
+    fee_policy: WithdrawalFeePolicy,
 }
 
 impl WithdrawalTransactionBodyValidator {
-    pub fn new(bridge_lock_root: Tip5Hash, nicks_fee_per_nock: u64) -> Self {
+    pub fn new(
+        bridge_lock_root: Tip5Hash,
+        refund_lock: Lock,
+        nicks_fee_per_nock: u64,
+        fee_policy: WithdrawalFeePolicy,
+    ) -> Self {
         Self {
             bridge_lock_root,
+            refund_lock,
             nicks_fee_per_nock,
+            fee_policy,
         }
     }
 
@@ -29,8 +56,111 @@ impl WithdrawalTransactionBodyValidator {
     pub fn validate(&self, proposal: &WithdrawalProposalData) -> Result<(), BridgeError> {
         validate_withdrawal_transaction_body(
             proposal, &self.bridge_lock_root, self.nicks_fee_per_nock,
-        )
+        )?;
+        let Transaction::V1(tx) = &proposal.transaction;
+        for (_, spend) in &tx.spends.0 {
+            let Spend::Witness(spend) = spend else {
+                return Err(invalid_body(proposal, "withdrawal uses a legacy spend"));
+            };
+            for seed in &spend.seeds.0 {
+                if seed.lock_root == self.bridge_lock_root {
+                    let Some(NoteDataValue::Lock { lock }) =
+                        seed.note_data.0.first().map(|entry| &entry.value)
+                    else {
+                        return Err(invalid_body(proposal, "refund seed lacks a bridge lock"));
+                    };
+                    if lock.as_ref() != &self.refund_lock {
+                        return Err(invalid_body(
+                            proposal, "refund seed lock differs from the configured bridge lock",
+                        ));
+                    }
+                }
+            }
+        }
+        validate_withdrawal_fee(proposal, tx, &self.fee_policy)
     }
+}
+
+fn validate_withdrawal_fee(
+    proposal: &WithdrawalProposalData,
+    tx: &TransactionV1,
+    fee_policy: &WithdrawalFeePolicy,
+) -> Result<(), BridgeError> {
+    let chain_context = ChainContext {
+        height: BlockHeight(Belt(proposal.snapshot.height)),
+        bythos_phase: BlockHeight(Belt(fee_policy.bythos_phase)),
+        base_fee: fee_policy.base_fee,
+        input_fee_divisor: fee_policy.input_fee_divisor,
+        min_fee: fee_policy.min_fee,
+    };
+    let estimator = WordCountEstimator::new(&chain_context);
+    let mut outputs = Vec::new();
+    let mut total_tx_fee = 0u64;
+    let mut witness_words = 0u64;
+    for (_, spend) in &tx.spends.0 {
+        let Spend::Witness(spend) = spend else {
+            return Err(invalid_body(
+                proposal, "withdrawal transaction contains a legacy spend",
+            ));
+        };
+        total_tx_fee = total_tx_fee
+            .checked_add(
+                u64::try_from(spend.fee.0)
+                    .map_err(|_| invalid_body(proposal, "withdrawal fee overflow"))?,
+            )
+            .ok_or_else(|| invalid_body(proposal, "withdrawal fee sum overflow"))?;
+        let spend_condition = spend.witness.lock_merkle_proof.spend_condition().clone();
+        let pre_bythos_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
+            spend_condition: spend_condition.clone(),
+            input_origin_page: BlockHeight(Belt(0)),
+            spend_condition_count: Some(1),
+        });
+        let post_bythos_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
+            spend_condition,
+            input_origin_page: BlockHeight(Belt(fee_policy.bythos_phase)),
+            spend_condition_count: Some(1),
+        });
+        witness_words = witness_words
+            .checked_add(pre_bythos_words.max(post_bythos_words))
+            .ok_or_else(|| invalid_body(proposal, "withdrawal witness word count overflow"))?;
+        for seed in &spend.seeds.0 {
+            outputs.push(PlannedOutput {
+                lock_root: seed.lock_root.clone(),
+                amount: u64::try_from(seed.gift.0)
+                    .map_err(|_| invalid_body(proposal, "withdrawal output amount overflow"))?,
+                note_data: seed
+                    .note_data
+                    .iter()
+                    .map(|entry| RawNoteDataEntry {
+                        key: entry.key.clone(),
+                        blob: entry.raw_blob(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    let seed_words = estimator.estimate_seed_words(&outputs);
+    let expected_fee = compute_minimum_fee(FeeInputs {
+        seed_words,
+        witness_words,
+        base_fee: fee_policy.base_fee,
+        input_fee_divisor: fee_policy.input_fee_divisor,
+        min_fee: fee_policy.min_fee,
+        height: chain_context.height,
+        bythos_phase: chain_context.bythos_phase,
+    })
+    .minimum_fee;
+    let tolerance = fee_policy.base_fee.saturating_mul(tx.spends.0.len() as u64);
+    let max_fee = expected_fee.saturating_add(tolerance);
+    if total_tx_fee > max_fee {
+        return Err(invalid_body(
+            proposal,
+            format!(
+                "withdrawal transaction fee {total_tx_fee} exceeds independently computed maximum {max_fee}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_withdrawal_transaction_body(
@@ -49,6 +179,11 @@ fn validate_transaction_inputs(
     tx: &TransactionV1,
     bridge_lock_root: &Tip5Hash,
 ) -> Result<(), BridgeError> {
+    if tx.spends.0.is_empty() || tx.spends.0.len() > MAX_WITHDRAWAL_INPUTS {
+        return Err(invalid_body(
+            proposal, "withdrawal input count is outside bridge policy",
+        ));
+    }
     let selected_inputs = normalized_note_names(&proposal.selected_inputs);
     if selected_inputs.len() != proposal.selected_inputs.len() {
         return Err(invalid_body(
@@ -224,9 +359,17 @@ fn validate_transaction_outputs(
 ) -> Result<(), BridgeError> {
     validate_output_metadata(proposal, &tx.metadata.outputs, bridge_lock_root)?;
 
+    if &proposal.recipient == bridge_lock_root {
+        return Err(invalid_body(
+            proposal, "recipient cannot be the bridge refund lock",
+        ));
+    }
+
     let mut withdrawal_seed_count = 0_u64;
+    let mut refund_seed_count = 0_u64;
     let mut withdrawal_seed_amount = 0_u64;
     let mut total_tx_fee = 0_u64;
+    let mut all_seeds = Vec::new();
     for (_, spend) in &tx.spends.0 {
         let Spend::Witness(spend) = spend else {
             return Err(invalid_body(
@@ -239,14 +382,19 @@ fn validate_transaction_outputs(
             })?)
             .ok_or_else(|| invalid_body(proposal, "withdrawal spend fee sum overflowed"))?;
 
+        let mut spend_recipient_seeds = 0_u64;
         for seed in &spend.seeds.0 {
-            if seed.output_source.is_some() {
+            if seed.gift.0 == 0 {
                 return Err(invalid_body(
-                    proposal, "withdrawal transaction seed uses an output source",
+                    proposal, "withdrawal seed gift must be positive",
                 ));
             }
+            all_seeds.push(seed);
 
             if seed.lock_root == proposal.recipient {
+                spend_recipient_seeds = spend_recipient_seeds.checked_add(1).ok_or_else(|| {
+                    invalid_body(proposal, "withdrawal recipient seed count overflowed")
+                })?;
                 validate_withdrawal_seed_note_data(proposal, &seed.note_data)?;
                 validate_seed_output_metadata(
                     proposal,
@@ -268,6 +416,9 @@ fn validate_transaction_outputs(
                         invalid_body(proposal, "withdrawal recipient seed amount overflowed")
                     })?;
             } else if &seed.lock_root == bridge_lock_root {
+                refund_seed_count = refund_seed_count.checked_add(1).ok_or_else(|| {
+                    invalid_body(proposal, "withdrawal refund seed count overflowed")
+                })?;
                 validate_refund_seed_note_data(proposal, &seed.note_data, bridge_lock_root)?;
                 validate_seed_output_metadata(
                     proposal,
@@ -283,6 +434,16 @@ fn validate_transaction_outputs(
                 ));
             }
         }
+        if spend_recipient_seeds == 0 {
+            return Err(invalid_body(
+                proposal, "every signed spend must carry a recipient seed",
+            ));
+        }
+        if spend_recipient_seeds > MAX_WITHDRAWAL_RECIPIENT_SEEDS_PER_SPEND {
+            return Err(invalid_body(
+                proposal, "withdrawal output count is outside bridge policy",
+            ));
+        }
     }
 
     if withdrawal_seed_count == 0 {
@@ -291,6 +452,11 @@ fn validate_transaction_outputs(
             format!(
                 "withdrawal transaction must create at least one recipient output, found {withdrawal_seed_count}"
             ),
+        ));
+    }
+    if refund_seed_count > 1 {
+        return Err(invalid_body(
+            proposal, "withdrawal output count is outside bridge policy",
         ));
     }
     if withdrawal_seed_amount != proposal.amount {
@@ -318,6 +484,54 @@ fn validate_transaction_outputs(
         ));
     }
 
+    validate_seed_output_sources(proposal, &all_seeds)?;
+
+    Ok(())
+}
+
+fn validate_seed_output_sources(
+    proposal: &WithdrawalProposalData,
+    all_seeds: &[&Seed],
+) -> Result<(), BridgeError> {
+    let mut roots = Vec::<&Tip5Hash>::new();
+    for seed in all_seeds {
+        if !roots.contains(&&seed.lock_root) {
+            roots.push(&seed.lock_root);
+        }
+    }
+    for root in roots {
+        // The source of a merged v1 output hashes its whole canonical seed set
+        // with output_source cleared. The signature, in turn, covers the pin.
+        let normalized = Seeds(
+            all_seeds
+                .iter()
+                .filter(|seed| &seed.lock_root == root)
+                .map(|seed| {
+                    let mut seed = (*seed).clone();
+                    seed.output_source = None;
+                    seed
+                })
+                .collect(),
+        );
+        let expected = Source {
+            hash: normalized.hash_digest().map_err(|err| {
+                invalid_body(
+                    proposal,
+                    format!("cannot hash withdrawal output seeds: {err}"),
+                )
+            })?,
+            is_coinbase: false,
+        };
+        if all_seeds
+            .iter()
+            .filter(|seed| &seed.lock_root == root)
+            .any(|seed| seed.output_source.as_ref() != Some(&expected))
+        {
+            return Err(invalid_body(
+                proposal, "withdrawal seed output source does not pin its complete output",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -435,6 +649,11 @@ fn validate_withdrawal_seed_note_data(
     proposal: &WithdrawalProposalData,
     note_data: &NoteData,
 ) -> Result<(), BridgeError> {
+    if note_data.0.len() != 1 || note_data.0[0].key != NOTE_DATA_KEY_BRIDGE_WITHDRAWAL {
+        return Err(invalid_body(
+            proposal, "recipient output must contain only bridge-withdrawal note data",
+        ));
+    }
     let mut matching_entries = 0_u64;
     for entry in note_data.iter() {
         if let NoteDataValue::BridgeWithdrawal(bridge) = &entry.value {
@@ -469,6 +688,11 @@ fn validate_refund_seed_note_data(
     note_data: &NoteData,
     bridge_lock_root: &Tip5Hash,
 ) -> Result<(), BridgeError> {
+    if note_data.0.len() != 1 || note_data.0[0].key != NOTE_DATA_KEY_LOCK {
+        return Err(invalid_body(
+            proposal, "refund output must contain only the bridge refund lock",
+        ));
+    }
     let mut has_bridge_lock = false;
     for entry in note_data.iter() {
         match &entry.value {
@@ -487,7 +711,11 @@ fn validate_refund_seed_note_data(
                     proposal, "refund output unexpectedly contains bridge-withdrawal note data",
                 ));
             }
-            NoteDataValue::BridgeDeposit(_) | NoteDataValue::Noun(_) => {}
+            NoteDataValue::BridgeDeposit(_) | NoteDataValue::Noun(_) => {
+                return Err(invalid_body(
+                    proposal, "refund output must contain only the bridge refund lock",
+                ));
+            }
         }
     }
     if !has_bridge_lock {
@@ -684,23 +912,68 @@ mod tests {
             witness_data: WitnessData::Witnesses(WitnessMap(vec![(input_name.clone(), witness)])),
         });
 
-        (
-            WithdrawalProposalData {
-                id,
-                recipient,
-                amount,
-                burned_amount,
-                base_batch_end,
-                epoch: 0,
-                snapshot: WithdrawalSnapshot {
-                    height: 10,
-                    block_id: hash(700),
-                },
-                selected_inputs: vec![input_name],
-                transaction,
+        let mut proposal = WithdrawalProposalData {
+            id,
+            recipient,
+            amount,
+            burned_amount,
+            base_batch_end,
+            epoch: 0,
+            snapshot: WithdrawalSnapshot {
+                height: 10,
+                block_id: hash(700),
             },
-            bridge_lock_root,
-        )
+            selected_inputs: vec![input_name],
+            transaction,
+        };
+        pin_sample_outputs(&mut proposal);
+        (proposal, bridge_lock_root)
+    }
+
+    fn pin_sample_outputs(proposal: &mut WithdrawalProposalData) {
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let roots = tx
+            .spends
+            .0
+            .iter()
+            .flat_map(|(_, spend)| match spend {
+                Spend::Witness(spend) => spend.seeds.0.iter(),
+                Spend::Legacy(_) => panic!("test needs witness spends"),
+            })
+            .map(|seed| seed.lock_root.clone())
+            .collect::<Vec<_>>();
+        for root in roots {
+            let normalized = Seeds(
+                tx.spends
+                    .0
+                    .iter()
+                    .flat_map(|(_, spend)| match spend {
+                        Spend::Witness(spend) => spend.seeds.0.iter(),
+                        Spend::Legacy(_) => panic!("test needs witness spends"),
+                    })
+                    .filter(|seed| seed.lock_root == root)
+                    .map(|seed| {
+                        let mut seed = seed.clone();
+                        seed.output_source = None;
+                        seed
+                    })
+                    .collect(),
+            );
+            let source = Source {
+                hash: normalized.hash_digest().expect("sample output source"),
+                is_coinbase: false,
+            };
+            for (_, spend) in &mut tx.spends.0 {
+                let Spend::Witness(spend) = spend else {
+                    panic!("test needs witness spends");
+                };
+                for seed in &mut spend.seeds.0 {
+                    if seed.lock_root == root {
+                        seed.output_source = Some(source.clone());
+                    }
+                }
+            }
+        }
     }
 
     fn first_spend_lock_proof_mut(proposal: &mut WithdrawalProposalData) -> &mut LockMerkleProof {
@@ -753,9 +1026,162 @@ mod tests {
         second_withdrawal_seed.gift = Nicks((proposal.amount - 500) as usize);
         second_withdrawal_seed.parent_hash = hash(602);
         spend.seeds.0.insert(1, second_withdrawal_seed);
+        pin_sample_outputs(&mut proposal);
 
         validate_withdrawal_transaction_body(&proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK)
             .expect("split recipient seeds should validate when the summed amount matches");
+    }
+
+    #[test]
+    fn validate_withdrawal_transaction_body_rejects_unpinned_recipient() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[0].output_source = None;
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("recipient output without a pin must fail");
+        assert!(err.to_string().contains("does not pin its complete output"));
+    }
+
+    #[test]
+    fn validate_withdrawal_transaction_body_rejects_wrong_refund_pin() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[1].output_source = Some(Source {
+            hash: hash(999),
+            is_coinbase: false,
+        });
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("refund output with an unrelated pin must fail");
+        assert!(err.to_string().contains("does not pin its complete output"));
+    }
+
+    fn test_fee_policy() -> WithdrawalFeePolicy {
+        WithdrawalFeePolicy {
+            bythos_phase: 0,
+            base_fee: 0,
+            input_fee_divisor: 1,
+            min_fee: 3,
+        }
+    }
+
+    #[test]
+    fn configured_validator_requires_exact_refund_lock() {
+        let (proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        let NoteDataValue::Lock { lock } = &spend.seeds.0[1].note_data.0[0].value else {
+            panic!("expected refund lock");
+        };
+        WithdrawalTransactionBodyValidator::new(
+            bridge_lock_root.clone(),
+            lock.as_ref().clone(),
+            TEST_NICKS_FEE_PER_NOCK,
+            test_fee_policy(),
+        )
+        .validate(&proposal)
+        .expect("configured refund lock should pass");
+
+        let other_lock = Lock::SpendCondition(SpendCondition::simple_pkh(hash(999)));
+        let err = WithdrawalTransactionBodyValidator::new(
+            bridge_lock_root,
+            other_lock,
+            TEST_NICKS_FEE_PER_NOCK,
+            test_fee_policy(),
+        )
+        .validate(&proposal)
+        .expect_err("different configured refund lock must fail");
+        assert!(err
+            .to_string()
+            .contains("differs from the configured bridge lock"));
+    }
+
+    #[test]
+    fn validate_withdrawal_transaction_body_rejects_extra_recipient_note_data() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[0]
+            .note_data
+            .0
+            .push(NoteDataEntry::lock(Lock::SpendCondition(
+                bridge_spend_condition(),
+            )));
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("tagged recipient with extra note data must fail");
+        assert!(err.to_string().contains("only bridge-withdrawal note data"));
+    }
+
+    #[test]
+    fn validate_withdrawal_transaction_body_rejects_extra_refund_note_data() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[1]
+            .note_data
+            .0
+            .push(NoteDataEntry::bridge_deposit([1, 2, 3]));
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("tagged refund with extra note data must fail");
+        assert!(err.to_string().contains("only the bridge refund lock"));
+    }
+
+    #[test]
+    fn validate_withdrawal_transaction_body_rejects_refund_only_spend() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let second_name = Name::new(hash(401), hash(501));
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(first_spend)) = tx.spends.0.first().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        let second_witness = first_spend.witness.clone();
+        let mut second_spend = first_spend.clone();
+        second_spend.seeds.0.remove(0);
+        tx.spends
+            .0
+            .push((second_name.clone(), Spend::Witness(second_spend)));
+        let InputMetadata::SpendConditions(conditions) = &mut tx.metadata.inputs else {
+            panic!("expected spend conditions");
+        };
+        conditions
+            .0
+            .push((second_name.clone(), bridge_spend_condition()));
+        let WitnessData::Witnesses(witnesses) = &mut tx.witness_data else {
+            panic!("expected witnesses");
+        };
+        witnesses.0.push((second_name.clone(), second_witness));
+        proposal.selected_inputs.push(second_name);
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("a refund-only signed spend must fail");
+        assert!(err
+            .to_string()
+            .contains("every signed spend must carry a recipient seed"));
     }
 
     #[test]
@@ -774,7 +1200,7 @@ mod tests {
 
         assert!(
             err.to_string()
-                .contains("must create at least one recipient output"),
+                .contains("every signed spend must carry a recipient seed"),
             "unexpected error: {err}"
         );
     }
@@ -976,5 +1402,248 @@ mod tests {
             original_hash,
             proposal.proposal_hash().expect("witness-only hash")
         );
+    }
+
+    #[test]
+    fn rejects_bridge_deposit_tag_on_refund_seed() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[1].note_data.0.push(NoteDataEntry::new(
+            "bridge".to_string(),
+            NoteDataValue::BridgeDeposit(nockchain_types::v1::BridgeDepositNoteData {
+                evm_address_based: [1, 2, 3],
+            }),
+        ));
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("refund seed carrying %bridge deposit note-data must be rejected");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn rejects_bridge_deposit_tag_on_recipient_seed() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        spend.seeds.0[0].note_data.0.push(NoteDataEntry::new(
+            "bridge".to_string(),
+            NoteDataValue::BridgeDeposit(nockchain_types::v1::BridgeDepositNoteData {
+                evm_address_based: [4, 5, 6],
+            }),
+        ));
+
+        let err = validate_withdrawal_transaction_body(
+            &proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("recipient seed carrying %bridge deposit note-data must be rejected");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn rejects_fee_diversion_from_recipient() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let refund_lock = {
+            let Transaction::V1(tx) = &proposal.transaction;
+            let (_, Spend::Witness(spend)) = tx.spends.0.first().expect("spend") else {
+                panic!("expected witness spend");
+            };
+            let NoteDataValue::Lock { lock } = &spend.seeds.0[1].note_data.0[0].value else {
+                panic!("expected refund lock");
+            };
+            lock.as_ref().clone()
+        };
+        let validator = WithdrawalTransactionBodyValidator::new(
+            bridge_lock_root,
+            refund_lock,
+            TEST_NICKS_FEE_PER_NOCK,
+            test_fee_policy(),
+        );
+        validator
+            .validate(&proposal)
+            .expect("honest withdrawal fee should validate");
+
+        proposal.amount = 1;
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("expected witness spend");
+        };
+        let diverted_fee = proposal.burned_amount - TEST_NICKS_FEE_PER_NOCK - 1;
+        spend.seeds.0[0].gift = Nicks(1);
+        spend.fee = Nicks(diverted_fee as usize);
+        pin_sample_outputs(&mut proposal);
+
+        let err = validator.validate(&proposal).expect_err(
+            "diverting recipient withdrawal amount into excessive tx fee must be rejected",
+        );
+        assert!(
+            err.to_string().contains("independently computed maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_gift_dummy_recipient_seed_and_multi_seed_fee_diversion() {
+        let (mut proposal, bridge_lock_root) = sample_proposal();
+        let refund_lock = {
+            let Transaction::V1(tx) = &proposal.transaction;
+            let (_, Spend::Witness(spend)) = tx.spends.0.first().expect("spend") else {
+                panic!("expected witness spend");
+            };
+            let NoteDataValue::Lock { lock } = &spend.seeds.0[1].note_data.0[0].value else {
+                panic!("expected refund lock");
+            };
+            lock.as_ref().clone()
+        };
+        let validator = WithdrawalTransactionBodyValidator::new(
+            bridge_lock_root.clone(),
+            refund_lock,
+            TEST_NICKS_FEE_PER_NOCK,
+            test_fee_policy(),
+        );
+
+        // Attack A: attach a 0-gift recipient seed alongside the real recipient seed.
+        let mut zero_gift_proposal = proposal.clone();
+        {
+            let Transaction::V1(tx) = &mut zero_gift_proposal.transaction;
+            let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+                panic!("expected witness spend");
+            };
+            let mut dummy = spend.seeds.0[0].clone();
+            dummy.gift = Nicks(0);
+            dummy.parent_hash = hash(609);
+            spend.seeds.0.push(dummy);
+        }
+        pin_sample_outputs(&mut zero_gift_proposal);
+        assert!(
+            validate_withdrawal_transaction_body(
+                &zero_gift_proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+            )
+            .is_err(),
+            "zero-gift seed must be rejected"
+        );
+
+        // Attack B: split recipient across two seeds while diverting bulk of payout into tx fee.
+        proposal.amount = 2_000;
+        {
+            let Transaction::V1(tx) = &mut proposal.transaction;
+            let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+                panic!("expected witness spend");
+            };
+            let mut second_recipient = spend.seeds.0[0].clone();
+            spend.seeds.0[0].gift = Nicks(1_000);
+            second_recipient.gift = Nicks(1_000);
+            second_recipient.parent_hash = hash(610);
+            spend.seeds.0.insert(1, second_recipient);
+            let diverted_fee = proposal.burned_amount - TEST_NICKS_FEE_PER_NOCK - 2_000;
+            spend.fee = Nicks(diverted_fee as usize);
+        }
+        pin_sample_outputs(&mut proposal);
+        assert!(
+            validator.validate(&proposal).is_err(),
+            "multi-seed fee diversion exceeding computed maximum must be rejected"
+        );
+    }
+
+    #[test]
+    fn allows_five_input_withdrawal_with_one_recipient_seed_per_spend_and_rejects_three_on_one_spend(
+    ) {
+        // Reject >2 recipient seeds on a single spend (dust-splitting protection).
+        let (mut three_seed_proposal, bridge_lock_root) = sample_proposal();
+        {
+            let Transaction::V1(tx) = &mut three_seed_proposal.transaction;
+            let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+                panic!("expected witness spend");
+            };
+            spend.seeds.0[0].gift = Nicks((three_seed_proposal.amount - 200) as usize);
+            for idx in 1..=2 {
+                let mut extra = spend.seeds.0[0].clone();
+                extra.gift = Nicks(100);
+                extra.parent_hash = hash(620 + idx);
+                spend.seeds.0.insert(1, extra);
+            }
+        }
+        pin_sample_outputs(&mut three_seed_proposal);
+        let err = validate_withdrawal_transaction_body(
+            &three_seed_proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect_err("more than two recipient seeds on one spend must fail");
+        assert!(err
+            .to_string()
+            .contains("withdrawal output count is outside bridge policy"));
+
+        // Allow 5 inputs with 1 recipient seed per spend (5 recipient seeds total).
+        let (mut five_input_proposal, bridge_lock_root) = sample_proposal();
+        let template_entry = {
+            let Transaction::V1(tx) = &five_input_proposal.transaction;
+            tx.spends.0[0].clone()
+        };
+        let template_meta = {
+            let Transaction::V1(tx) = &five_input_proposal.transaction;
+            let InputMetadata::SpendConditions(ref meta) = tx.metadata.inputs else {
+                panic!("expected spend-condition input metadata");
+            };
+            meta.0[0].clone()
+        };
+        let template_witness = {
+            let Transaction::V1(tx) = &five_input_proposal.transaction;
+            let WitnessData::Witnesses(ref witnesses) = tx.witness_data else {
+                panic!("expected v1 witness data");
+            };
+            witnesses.0[0].clone()
+        };
+        let per_spend_gift = five_input_proposal.amount / 5;
+        let last_spend_gift = five_input_proposal.amount - per_spend_gift * 4;
+        {
+            let Transaction::V1(tx) = &mut five_input_proposal.transaction;
+            let Spend::Witness(first_spend) = &mut tx.spends.0[0].1 else {
+                panic!("expected witness spend");
+            };
+            let refund_seed = first_spend.seeds.0[1].clone();
+            first_spend.fee = Nicks(0);
+            first_spend.seeds.0[0].gift = Nicks(per_spend_gift as usize);
+            first_spend.seeds.0.truncate(1);
+
+            for idx in 1..5u64 {
+                let mut name = template_entry.0.clone();
+                name.last = hash(700 + idx);
+                let mut spend = template_entry.1.clone();
+                let Spend::Witness(ref mut s) = spend else {
+                    panic!("expected witness spend");
+                };
+                s.seeds.0.truncate(1);
+                s.seeds.0[0].parent_hash = hash(750 + idx);
+                s.seeds.0[0].gift = Nicks(if idx == 4 {
+                    last_spend_gift
+                } else {
+                    per_spend_gift
+                } as usize);
+                if idx == 4 {
+                    s.seeds.0.push(refund_seed.clone());
+                } else {
+                    s.fee = Nicks(0);
+                }
+                tx.spends.0.push((name.clone(), spend));
+                five_input_proposal.selected_inputs.push(name.clone());
+
+                if let InputMetadata::SpendConditions(ref mut meta) = tx.metadata.inputs {
+                    meta.0.push((name.clone(), template_meta.1.clone()));
+                }
+                if let WitnessData::Witnesses(ref mut witnesses) = tx.witness_data {
+                    witnesses.0.push((name, template_witness.1.clone()));
+                }
+            }
+        }
+        pin_sample_outputs(&mut five_input_proposal);
+        validate_withdrawal_transaction_body(
+            &five_input_proposal, &bridge_lock_root, TEST_NICKS_FEE_PER_NOCK,
+        )
+        .expect("five-input withdrawal with one recipient seed per spend should pass");
     }
 }
