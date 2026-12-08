@@ -7,7 +7,7 @@ use nockchain_types::tx_engine::common::Hash as NockPkh;
 use nockchain_types::v1::Name;
 pub use nockchain_types::EthAddress;
 use nockvm::noun::{Noun, NounAllocator, NounSpace};
-use noun_serde::{NounDecode, NounEncode};
+use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 use num_bigint::BigUint;
 use tiny_keccak::{Hasher, Keccak};
 
@@ -864,13 +864,74 @@ pub struct NodeInfo {
     pub nock_pkh: NockPkh,
 }
 
-#[derive(Debug, Clone, NounEncode, NounDecode)]
+/// Decodes a Hoon `(list nock-deposit-request)` element-by-element so a single
+/// malformed (>160-bit) or zero-address EVM recipient does not discard honest
+/// deposits in the same block or abort boot replay.
+fn decode_valid_nock_deposit_request_list(
+    list_noun: &Noun,
+    space: &nockvm::noun::NounSpace,
+) -> Result<Vec<NockDepositRequestKernelData>, NounDecodeError> {
+    let mut requests = Vec::new();
+    let mut cur = list_noun.in_space(space);
+    while let Ok(cell) = cur.as_cell() {
+        let head = cell.head().noun();
+        match NockDepositRequestKernelData::from_noun(&head, space) {
+            Ok(req) if req.recipient == EthAddress::ZERO => {
+                tracing::warn!(
+                    target: "bridge.propose",
+                    block_height = req.block_height,
+                    tx_id = %req.tx_id.to_base58(),
+                    "skipping deposit request with zero EVM recipient address"
+                );
+            }
+            Ok(req) => requests.push(req),
+            Err(err) => {
+                tracing::warn!(
+                    target: "bridge.propose",
+                    error = %err,
+                    "skipping malformed deposit request entry without dropping remaining block deposits"
+                );
+            }
+        }
+        cur = cell.tail();
+    }
+    if cur.as_atom().ok().and_then(|a| a.as_u64().ok()) != Some(0) {
+        return Err(NounDecodeError::Custom(
+            "expected null-terminated deposit request list".to_string(),
+        ));
+    }
+    Ok(requests)
+}
+
+#[derive(Debug, Clone, NounEncode)]
 pub struct BridgeEffect {
     // TODO: I have no idea what the tag is doing, it doesn't seem to have an effect on the decoding result
     //#[noun(tag = "0")]
     pub version: u64,
     #[noun(flatten)]
     pub variant: BridgeEffectVariant,
+}
+
+impl NounDecode for BridgeEffect {
+    fn from_noun(noun: &Noun, space: &nockvm::noun::NounSpace) -> Result<Self, NounDecodeError> {
+        let cell = noun.in_space(space).as_cell()?;
+        let version = u64::from_noun(&cell.head().noun(), space)?;
+        let tail = cell.tail();
+        if let Ok(variant_cell) = tail.as_cell() {
+            if let Ok(tag) = String::from_noun(&variant_cell.head().noun(), space) {
+                if tag == "commit-nock-deposits" {
+                    let requests =
+                        decode_valid_nock_deposit_request_list(&variant_cell.tail().noun(), space)?;
+                    return Ok(Self {
+                        version,
+                        variant: BridgeEffectVariant::CommitNockDeposits(requests),
+                    });
+                }
+            }
+        }
+        let variant = BridgeEffectVariant::from_noun(&tail.noun(), space)?;
+        Ok(Self { version, variant })
+    }
 }
 
 #[derive(Debug, Clone, NounEncode, NounDecode)]
@@ -999,9 +1060,40 @@ pub struct StopInfoPeek {
 /// Peek response for lists of nock deposit requests.
 /// Matches Hoon peek response: `[~ ~ (list nock-deposit-request)]`
 /// The structure is (unit (unit (list nock-deposit-request))).
-#[derive(Debug, Clone, NounEncode, NounDecode)]
+#[derive(Debug, Clone, NounEncode)]
 pub struct NockDepositRequestsPeek {
     pub inner: Option<Option<Vec<NockDepositRequestKernelData>>>,
+}
+
+impl NounDecode for NockDepositRequestsPeek {
+    fn from_noun(noun: &Noun, space: &nockvm::noun::NounSpace) -> Result<Self, NounDecodeError> {
+        let outer = noun.in_space(space);
+        if outer.as_atom().ok().and_then(|a| a.as_u64().ok()) == Some(0) {
+            return Ok(Self { inner: None });
+        }
+        let outer_cell = outer.as_cell()?;
+        if outer_cell
+            .head()
+            .as_atom()
+            .ok()
+            .and_then(|a| a.as_u64().ok())
+            != Some(0)
+        {
+            return Err(NounDecodeError::ExpectedCell);
+        }
+        let mid = outer_cell.tail();
+        if mid.as_atom().ok().and_then(|a| a.as_u64().ok()) == Some(0) {
+            return Ok(Self { inner: Some(None) });
+        }
+        let mid_cell = mid.as_cell()?;
+        if mid_cell.head().as_atom().ok().and_then(|a| a.as_u64().ok()) != Some(0) {
+            return Err(NounDecodeError::ExpectedCell);
+        }
+        let requests = decode_valid_nock_deposit_request_list(&mid_cell.tail().noun(), space)?;
+        Ok(Self {
+            inner: Some(Some(requests)),
+        })
+    }
 }
 
 /// Peek response for lists of nock withdrawal requests.
@@ -2225,7 +2317,7 @@ mod tests {
             requests.push(NockDepositRequestKernelData {
                 tx_id: Tip5Hash([Belt(i + 1); 5]),
                 name: Name::new(Tip5Hash([Belt(i + 2); 5]), Tip5Hash([Belt(i + 3); 5])),
-                recipient: EthAddress([i as u8; 20]),
+                recipient: EthAddress([(i + 1) as u8; 20]),
                 amount: 1_000 + i,
                 block_height: 100 + i,
                 as_of: Tip5Hash([Belt(i + 4); 5]),
@@ -2835,5 +2927,141 @@ mod tests {
         );
 
         info!("BoolPeek roundtrip validated successfully");
+    }
+
+    #[test]
+    fn commit_nock_deposits_skips_malformed_oversized_and_zero_recipients_preserving_honest() {
+        use nockvm::ext::AtomExt;
+
+        let mut allocator: NounSlab<NockJammer> = NounSlab::new();
+        let honest1 = NockDepositRequestKernelData {
+            tx_id: Tip5Hash([Belt(11); 5]),
+            name: Name::new(Tip5Hash([Belt(12); 5]), Tip5Hash([Belt(13); 5])),
+            recipient: EthAddress([0xaa; 20]),
+            amount: 100_000,
+            block_height: 50_000,
+            as_of: Tip5Hash([Belt(14); 5]),
+        };
+        let zero_req = NockDepositRequestKernelData {
+            tx_id: Tip5Hash([Belt(21); 5]),
+            name: Name::new(Tip5Hash([Belt(22); 5]), Tip5Hash([Belt(23); 5])),
+            recipient: EthAddress::ZERO,
+            amount: 100_000,
+            block_height: 50_000,
+            as_of: Tip5Hash([Belt(24); 5]),
+        };
+        let honest2 = NockDepositRequestKernelData {
+            tx_id: Tip5Hash([Belt(31); 5]),
+            name: Name::new(Tip5Hash([Belt(32); 5]), Tip5Hash([Belt(33); 5])),
+            recipient: EthAddress([0xbb; 20]),
+            amount: 200_000,
+            block_height: 50_000,
+            as_of: Tip5Hash([Belt(34); 5]),
+        };
+
+        // Construct a raw kernel request tuple whose recipient atom is 21 bytes (>160 bits).
+        let oversized_recipient =
+            nockvm::noun::Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
+        let bad_tx_id = Tip5Hash([Belt(41); 5]).to_noun(&mut allocator);
+        let bad_name =
+            Name::new(Tip5Hash([Belt(42); 5]), Tip5Hash([Belt(43); 5])).to_noun(&mut allocator);
+        let bad_amount = 100_000u64.to_noun(&mut allocator);
+        let bad_height = 50_000u64.to_noun(&mut allocator);
+        let bad_as_of = Tip5Hash([Belt(44); 5]).to_noun(&mut allocator);
+        let bad_req = nockvm::noun::T(
+            &mut allocator,
+            &[bad_tx_id, bad_name, oversized_recipient, bad_amount, bad_height, bad_as_of],
+        );
+
+        let h1 = honest1.to_noun(&mut allocator);
+        let z0 = zero_req.to_noun(&mut allocator);
+        let h2 = honest2.to_noun(&mut allocator);
+        // Hoon list: [h1 [bad_req [z0 [h2 0]]]]
+        let list = nockvm::noun::T(&mut allocator, &[h1, bad_req, z0, h2, nockvm::noun::D(0)]);
+        let tag = nockvm::noun::Atom::from_bytes(&mut allocator, b"commit-nock-deposits").as_noun();
+        let effect_noun = nockvm::noun::T(&mut allocator, &[nockvm::noun::D(0), tag, list]);
+
+        let decoded = BridgeEffect::from_noun(&effect_noun, &allocator.noun_space())
+            .expect("malformed recipient must not drop honest deposits in the same block");
+        let BridgeEffectVariant::CommitNockDeposits(requests) = decoded.variant else {
+            panic!("expected CommitNockDeposits");
+        };
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tx_id, honest1.tx_id);
+        assert_eq!(requests[0].recipient, honest1.recipient);
+        assert_eq!(requests[1].tx_id, honest2.tx_id);
+        assert_eq!(requests[1].recipient, honest2.recipient);
+
+        // Same list inside a boot-replay peek response: [~ ~ list] = [0 [0 list]]
+        let peek_noun = nockvm::noun::T(
+            &mut allocator,
+            &[nockvm::noun::D(0), nockvm::noun::D(0), list],
+        );
+        let peek = NockDepositRequestsPeek::from_noun(&peek_noun, &allocator.noun_space())
+            .expect("boot replay peek must skip malformed recipients instead of exiting at boot");
+        let peek_reqs = peek.inner.flatten().expect("some deposit list");
+        assert_eq!(peek_reqs.len(), 2);
+        assert_eq!(peek_reqs[0].tx_id, honest1.tx_id);
+        assert_eq!(peek_reqs[1].tx_id, honest2.tx_id);
+    }
+
+    #[test]
+    fn commit_nock_deposits_handles_mixed_0_19_20_zero_and_21_byte_recipients() {
+        use nockvm::ext::AtomExt;
+
+        let mut allocator: NounSlab<NockJammer> = NounSlab::new();
+        let make_raw_req = |alloc: &mut NounSlab<NockJammer>, id: u64, recipient_atom: Noun| {
+            let tx_id = Tip5Hash([Belt(id); 5]).to_noun(alloc);
+            let name =
+                Name::new(Tip5Hash([Belt(id + 1); 5]), Tip5Hash([Belt(id + 2); 5])).to_noun(alloc);
+            let amount = 100_000u64.to_noun(alloc);
+            let height = 50_000u64.to_noun(alloc);
+            let as_of = Tip5Hash([Belt(id + 3); 5]).to_noun(alloc);
+            nockvm::noun::T(alloc, &[tx_id, name, recipient_atom, amount, height, as_of])
+        };
+
+        // Valid 20-byte non-zero recipient
+        let valid_20 = EthAddress([0xaa; 20]).to_noun(&mut allocator);
+        let req_valid_20 = make_raw_req(&mut allocator, 100, valid_20);
+
+        // 0-byte (atom 0) recipient -> must be skipped
+        let req_zero_byte = make_raw_req(&mut allocator, 200, nockvm::noun::D(0));
+
+        // 19-byte non-zero atom (leading 0x00 byte on EVM address) -> valid 20-byte address
+        let mut expected_19 = [0u8; 20];
+        expected_19[1..].copy_from_slice(&[0x19; 19]);
+        let atom_19 = nockvm::noun::Atom::from_bytes(&mut allocator, &[0x19; 19]).as_noun();
+        let req_valid_19 = make_raw_req(&mut allocator, 300, atom_19);
+
+        // Explicit 20-byte zero address -> must be skipped
+        let zero_20 = EthAddress::ZERO.to_noun(&mut allocator);
+        let req_zero_20 = make_raw_req(&mut allocator, 400, zero_20);
+
+        // 21-byte oversized recipient -> must be skipped
+        let atom_21 = nockvm::noun::Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
+        let req_bad_21 = make_raw_req(&mut allocator, 500, atom_21);
+
+        let list = nockvm::noun::T(
+            &mut allocator,
+            &[
+                req_valid_20,
+                req_zero_byte,
+                req_valid_19,
+                req_zero_20,
+                req_bad_21,
+                nockvm::noun::D(0),
+            ],
+        );
+        let tag = nockvm::noun::Atom::from_bytes(&mut allocator, b"commit-nock-deposits").as_noun();
+        let effect_noun = nockvm::noun::T(&mut allocator, &[nockvm::noun::D(0), tag, list]);
+
+        let decoded = BridgeEffect::from_noun(&effect_noun, &allocator.noun_space())
+            .expect("mixed block must decode surviving valid deposits");
+        let BridgeEffectVariant::CommitNockDeposits(requests) = decoded.variant else {
+            panic!("expected CommitNockDeposits");
+        };
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].recipient, EthAddress([0xaa; 20]));
+        assert_eq!(requests[1].recipient, EthAddress(expected_19));
     }
 }
