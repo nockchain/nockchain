@@ -1750,6 +1750,321 @@ impl Wallet {
         Self::wallet("send-tx", &[transaction_noun], Operation::Poke, &mut slab)
     }
 
+    fn is_forbidden_display_char(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }
+
+    fn verify_lock_merkle_proof(
+        lmp: &nockchain_types::tx_engine::v1::tx::LockMerkleProof,
+        expected_first_name: &nockchain_types::tx_engine::common::Hash,
+    ) -> Result<(), NockAppError> {
+        use nockchain_types::tx_engine::common::FirstName;
+        use nockchain_types::tx_engine::v1::hashable::{hash_leaf_atom, hash_pair, HashHashable};
+        use nockchain_types::tx_engine::v1::tx::LockMerkleProof;
+
+        let sc = lmp.spend_condition();
+        if sc.0.is_empty() {
+            return Err(CrownError::Unknown(
+                "Input LockMerkleProof has an empty spend condition".to_string(),
+            )
+            .into());
+        }
+
+        let proof = lmp.proof();
+        let derived_first = FirstName::from_lock_root(&proof.root)
+            .map_err(|e| CrownError::Unknown(format!("Invalid input LockMerkleProof root: {e}")))?;
+        if derived_first.as_hash() != expected_first_name {
+            return Err(CrownError::Unknown(
+                "Input LockMerkleProof root does not match note first-name".to_string(),
+            )
+            .into());
+        }
+
+        let axis = lmp.axis();
+        match lmp {
+            LockMerkleProof::Stub(_) => {
+                if axis != 1 {
+                    return Err(CrownError::Unknown(
+                        "Stub LockMerkleProof axis must be 1".to_string(),
+                    )
+                    .into());
+                }
+            }
+            LockMerkleProof::Full(_) => {
+                if axis != 1 {
+                    let arity: u64 = match axis {
+                        6..=7 => 2,
+                        12..=15 => 4,
+                        24..=31 => 8,
+                        48..=63 => 16,
+                        _ => {
+                            return Err(CrownError::Unknown(
+                                "Invalid Full LockMerkleProof authorization axis".to_string(),
+                            )
+                            .into());
+                        }
+                    };
+                    let expected_tag = hash_leaf_atom(arity).map_err(|e| {
+                        CrownError::Unknown(format!("Failed to hash lock arity tag: {e}"))
+                    })?;
+                    if proof.path.last() != Some(&expected_tag) {
+                        return Err(CrownError::Unknown(
+                            "Full LockMerkleProof path does not authenticate lock arity tag"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+
+        if axis == 0 {
+            return Err(CrownError::Unknown(
+                "Input LockMerkleProof has invalid zero axis".to_string(),
+            )
+            .into());
+        }
+
+        let mut current = sc
+            .hash_digest()
+            .map_err(|e| CrownError::Unknown(format!("Invalid input spend-condition hash: {e}")))?;
+        let mut cur_axis = axis;
+        let mut path_iter = proof.path.iter();
+        let merkle_ok = loop {
+            if cur_axis == 1 {
+                break current == proof.root && path_iter.next().is_none();
+            }
+            let Some(sib) = path_iter.next() else {
+                break false;
+            };
+            if cur_axis == 2 {
+                break hash_pair(&current, sib) == proof.root && path_iter.next().is_none();
+            }
+            if cur_axis == 3 {
+                break hash_pair(sib, &current) == proof.root && path_iter.next().is_none();
+            }
+            if cur_axis & 1 == 0 {
+                current = hash_pair(&current, sib);
+                cur_axis /= 2;
+            } else {
+                current = hash_pair(sib, &current);
+                cur_axis = (cur_axis - 1) / 2;
+            }
+        };
+
+        if !merkle_ok {
+            return Err(CrownError::Unknown(
+                "Input LockMerkleProof failed Merkle verification against note first-name"
+                    .to_string(),
+            )
+            .into());
+        }
+
+        Ok(())
+    }
+
+    /// Validates untrusted transaction metadata and display fields before rendering or signing.
+    fn validate_transaction_for_display(
+        tx: &nockchain_types::tx_engine::v1::tx::TransactionV1,
+    ) -> Result<(), NockAppError> {
+        use nockchain_types::tx_engine::common::FirstName;
+        use nockchain_types::tx_engine::v1::tx::{LockMetadata, VersionedLockMetadata};
+
+        if tx.name.is_empty()
+            || tx.name.chars().any(Self::is_forbidden_display_char)
+            || tx.name.contains('/')
+            || tx.name.contains('\\')
+            || tx.name.contains("..")
+        {
+            return Err(CrownError::Unknown(
+                "Invalid transaction name: control characters, bidi overrides, and path separators are forbidden"
+                    .to_string(),
+            )
+            .into());
+        }
+
+        for (claimed_first_name, lock_meta) in &tx.metadata.outputs.0 {
+            let derived_first_name = match lock_meta {
+                LockMetadata::Legacy(legacy) => {
+                    let root = legacy.lock.hash().map_err(|e| {
+                        CrownError::Unknown(format!("Invalid output lock metadata: {e}"))
+                    })?;
+                    FirstName::from_lock_root(&root).map_err(|e| {
+                        CrownError::Unknown(format!("Invalid output lock root: {e}"))
+                    })?
+                }
+                LockMetadata::Versioned(VersionedLockMetadata::Lock { lock, .. }) => {
+                    let root = lock.hash().map_err(|e| {
+                        CrownError::Unknown(format!("Invalid output lock metadata: {e}"))
+                    })?;
+                    FirstName::from_lock_root(&root).map_err(|e| {
+                        CrownError::Unknown(format!("Invalid output lock root: {e}"))
+                    })?
+                }
+                LockMetadata::Versioned(VersionedLockMetadata::LockRoot(root))
+                | LockMetadata::Versioned(VersionedLockMetadata::BridgeDeposit { root, .. })
+                | LockMetadata::Versioned(VersionedLockMetadata::BridgeWithdrawal {
+                    root, ..
+                }) => FirstName::from_lock_root(root)
+                    .map_err(|e| CrownError::Unknown(format!("Invalid output lock root: {e}")))?,
+            };
+
+            if derived_first_name.as_hash() != claimed_first_name {
+                return Err(CrownError::Unknown(format!(
+                    "Output lock metadata does not match committed first-name {} (derived {})",
+                    claimed_first_name.to_base58(),
+                    derived_first_name.as_hash().to_base58()
+                ))
+                .into());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validates an untrusted multisig transaction before adding local signatures.
+    ///
+    /// Enforces that every spend is a v1 multisig (`m >= 2`), all spends share one
+    /// consistent lock first-name (preventing unrelated wallet notes from being
+    /// smuggled into a co-sign request), and `inputs.metadata`, `spends`, and
+    /// `witness_data` agree on both note names and spend conditions.
+    fn validate_multisig_transaction_for_signing(
+        tx: &nockchain_types::tx_engine::v1::tx::TransactionV1,
+    ) -> Result<(), NockAppError> {
+        use std::collections::BTreeMap;
+
+        use nockchain_types::tx_engine::v1::tx::{
+            InputMetadata, LockPrimitive, Spend, WitnessData,
+        };
+
+        Self::validate_transaction_for_display(tx)?;
+
+        if tx.spends.0.is_empty() {
+            return Err(CrownError::Unknown(
+                "Refusing to sign multisig transaction with no spends".to_string(),
+            )
+            .into());
+        }
+
+        let InputMetadata::SpendConditions(input_meta) = &tx.metadata.inputs else {
+            return Err(CrownError::Unknown(
+                "Multisig signing requires v1 spend-condition input metadata".to_string(),
+            )
+            .into());
+        };
+        let WitnessData::Witnesses(witness_map) = &tx.witness_data else {
+            return Err(CrownError::Unknown(
+                "Multisig signing requires v1 witness data".to_string(),
+            )
+            .into());
+        };
+
+        let meta_by_name: BTreeMap<([u64; 5], [u64; 5]), _> = input_meta
+            .0
+            .iter()
+            .map(|(n, sc)| ((n.first.to_array(), n.last.to_array()), sc))
+            .collect();
+        let witness_by_name: BTreeMap<([u64; 5], [u64; 5]), _> = witness_map
+            .0
+            .iter()
+            .map(|(n, w)| ((n.first.to_array(), n.last.to_array()), w))
+            .collect();
+
+        if meta_by_name.len() != tx.spends.0.len() || witness_by_name.len() != tx.spends.0.len() {
+            return Err(CrownError::Unknown(
+                "Multisig transaction spends, input metadata, and witness data key sets do not match"
+                    .to_string(),
+            )
+            .into());
+        }
+
+        let mut expected_first_name: Option<[u64; 5]> = None;
+        for (note_name, spend) in &tx.spends.0 {
+            let Spend::Witness(spend1) = spend else {
+                return Err(CrownError::Unknown(
+                    "Multisig signing rejects legacy v0 spends".to_string(),
+                )
+                .into());
+            };
+            let key = (note_name.first.to_array(), note_name.last.to_array());
+            let Some(meta_sc) = meta_by_name.get(&key) else {
+                return Err(CrownError::Unknown(
+                    "Spend input is missing matching spend-condition metadata".to_string(),
+                )
+                .into());
+            };
+            let Some(wd) = witness_by_name.get(&key) else {
+                return Err(CrownError::Unknown(
+                    "Spend input is missing matching witness entry".to_string(),
+                )
+                .into());
+            };
+
+            if spend1.witness.lock_merkle_proof != wd.lock_merkle_proof
+                || *meta_sc != spend1.witness.lock_merkle_proof.spend_condition()
+            {
+                return Err(CrownError::Unknown(
+                    "Input metadata spend condition does not match spend LockMerkleProof"
+                        .to_string(),
+                )
+                .into());
+            }
+
+            Self::verify_lock_merkle_proof(&spend1.witness.lock_merkle_proof, &note_name.first)?;
+
+            let has_multisig_pkh = meta_sc
+                .0
+                .iter()
+                .any(|lp| matches!(lp, LockPrimitive::Pkh(pkh) if pkh.m >= 2));
+            if !has_multisig_pkh {
+                return Err(CrownError::Unknown(
+                    "Refusing to co-sign input without a multisig (m >= 2) PKH lock".to_string(),
+                )
+                .into());
+            }
+
+            let first_limbs = note_name.first.to_array();
+            match expected_first_name {
+                None => expected_first_name = Some(first_limbs),
+                Some(prev) if prev != first_limbs => {
+                    return Err(CrownError::Unknown(
+                        "Refusing to co-sign transaction mixing inputs from different locks"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                Some(_) => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    fn decode_and_validate_tx_noun(
+        transaction_noun: &Noun,
+        space: &nockvm::noun::NounSpace,
+        require_multisig: bool,
+    ) -> Result<(), NockAppError> {
+        use nockchain_types::tx_engine::v1::tx::Transaction;
+        use noun_serde::NounDecode;
+
+        let Transaction::V1(tx) = Transaction::from_noun(transaction_noun, space)
+            .map_err(|e| CrownError::Unknown(format!("Invalid transaction payload: {e}")))?;
+        if require_multisig {
+            Self::validate_multisig_transaction_for_signing(&tx)
+        } else {
+            Self::validate_transaction_for_display(&tx)
+        }
+    }
+
     /// Displays a transaction file contents.
     ///
     /// # Arguments
@@ -1764,6 +2079,8 @@ impl Wallet {
         let transaction_noun = slab.cue_into(transaction_data.as_bytes()?).map_err(|e| {
             CrownError::Unknown(format!("Failed to decode transaction data: {}", e))
         })?;
+        let space = slab.noun_space();
+        Self::decode_and_validate_tx_noun(&transaction_noun, &space, false)?;
 
         Self::wallet("show-tx", &[transaction_noun], Operation::Poke, &mut slab)
     }
@@ -1961,6 +2278,8 @@ impl Wallet {
         let transaction_noun = slab.cue_into(transaction_data.as_bytes()?).map_err(|e| {
             CrownError::Unknown(format!("Failed to decode transaction data: {}", e))
         })?;
+        let space = slab.noun_space();
+        Self::decode_and_validate_tx_noun(&transaction_noun, &space, true)?;
 
         let sign_keys_noun = if let Some(sign_keys_str) = sign_keys_str {
             let sign_keys = Self::parse_sign_keys(sign_keys_str)?;
@@ -1996,6 +2315,8 @@ impl Wallet {
         let transaction_noun = slab.cue_into(transaction_data.as_bytes()?).map_err(|e| {
             CrownError::Unknown(format!("Failed to decode transaction data: {}", e))
         })?;
+        let space = slab.noun_space();
+        Self::decode_and_validate_tx_noun(&transaction_noun, &space, false)?;
 
         Self::wallet(
             "show-multisig-tx",

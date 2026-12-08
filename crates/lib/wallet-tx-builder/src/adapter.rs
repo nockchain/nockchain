@@ -38,6 +38,13 @@ pub enum SnapshotConsistencyError {
 pub enum CandidateNormalizationError {
     #[error("duplicate note has non-identical payload for name {first}/{last}")]
     DuplicateNameMismatch { first: String, last: String },
+    #[error("note {first}/{last} has origin_page {origin_page} exceeding snapshot height {snapshot_height}")]
+    NoteOriginExceedsSnapshotHeight {
+        first: String,
+        last: String,
+        origin_page: u64,
+        snapshot_height: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -127,9 +134,22 @@ pub fn normalize_balance_pages(
     )?;
 
     let mut deduped = BTreeMap::<NoteNameKey, CandidateNote>::new();
+    let snapshot_height = (metadata.height.0).0;
     for page in pages {
         for (name, note) in &page.notes.0 {
             let candidate = CandidateNote::from_note(name, note);
+            let origin_page = (candidate.identity().origin_page.0).0;
+            if origin_page > snapshot_height {
+                return Err(
+                    CandidateNormalizationError::NoteOriginExceedsSnapshotHeight {
+                        first: name.first.to_base58(),
+                        last: name.last.to_base58(),
+                        origin_page,
+                        snapshot_height,
+                    }
+                    .into(),
+                );
+            }
             let key = note_name_key(name);
             if let Some(existing) = deduped.get(&key) {
                 if existing != &candidate {

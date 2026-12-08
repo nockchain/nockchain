@@ -228,6 +228,22 @@ fn oversized_plan_reason(plan: &PlanResult) -> Option<String> {
     ))
 }
 
+/// Mainnet Bythos activation height (irreversibly active on mainnet).
+const MAINNET_BYTHOS_PHASE: u64 = 54_000;
+
+/// Rejects spoofed or stale pre-Bythos balance heights when planning under mainnet constants.
+pub(crate) fn validate_balance_height_for_fee_regime(
+    snapshot_height: u64,
+    bythos_phase: u64,
+) -> Result<(), String> {
+    if bythos_phase >= MAINNET_BYTHOS_PHASE && snapshot_height < bythos_phase {
+        return Err(format!(
+            "refusing to plan transaction at pre-Bythos balance height {snapshot_height} below mainnet bythos_phase {bythos_phase}; verify the balance endpoint"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, NounEncode, NounDecode)]
 /// Subset of chain note-data constants consumed by planner fee logic.
 pub(crate) struct PlannerNoteDataConstantsNoun {
@@ -1546,6 +1562,12 @@ impl Wallet {
                 ));
             }
         };
+        if let Err(err) = validate_balance_height_for_fee_regime(
+            (snapshot.metadata.height.0).0,
+            planner_constants.bythos_phase,
+        ) {
+            return planner_error(err);
+        }
         let coinbase_relative_min = match planner_constants.coinbase_timelock_min() {
             Ok(min) => min,
             Err(err) => {
@@ -1849,6 +1871,11 @@ impl Wallet {
                 "migrate-v0-notes planner failed: unable to read blockchain constants from wallet state: {err}"
             ))
         })?;
+        validate_balance_height_for_fee_regime(
+            (snapshot.metadata.height.0).0,
+            planner_constants.bythos_phase,
+        )
+        .map_err(|err| CrownError::Unknown(format!("migrate-v0-notes planner failed: {err}")))?;
         let coinbase_relative_min = planner_constants.coinbase_timelock_min().map_err(|err| {
             CrownError::Unknown(format!(
                 "migrate-v0-notes planner failed: unable to resolve coinbase timelock min from blockchain constants: {err}"
