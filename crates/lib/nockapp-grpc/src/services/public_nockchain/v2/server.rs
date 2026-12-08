@@ -50,7 +50,7 @@ use crate::v2::pagination::{
     decode_cursor_address, decode_cursor_first_name, PageCursorAddress, PageCursorFirstName,
     PageKeyAddress, PageKeyFirstName,
 };
-use crate::wire_conversion::{create_grpc_wire, grpc_wire_to_nockapp};
+use crate::wire_conversion::{create_public_grpc_wire, grpc_wire_to_nockapp};
 
 const DEFAULT_HEAVIEST_CHAIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_BLOCK_EXPLORER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -193,6 +193,84 @@ impl BalanceHandle for NockAppBalanceHandle {
     }
 }
 
+#[derive(Default)]
+struct SendTxCooldownState {
+    recent: HashMap<[u64; 5], Instant>,
+    order: std::collections::VecDeque<([u64; 5], Instant)>,
+}
+
+/// Per-txid resend cooldown for unauthenticated public `WalletSendTransaction`
+/// requests to prevent repeated kernel pokes and EquiX fan-out re-gossip floods.
+#[derive(Clone, Default)]
+struct SendTxCooldown {
+    state: Arc<StdMutex<SendTxCooldownState>>,
+}
+
+impl SendTxCooldown {
+    const COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_ENTRIES: usize = 16_384;
+
+    /// Atomically checks cooldown and claims the in-flight/cooldown slot for `tx_id`.
+    /// Returns `true` if the caller should proceed with poking the kernel, or `false`
+    /// if another identical submission is already in flight or within the cooldown window.
+    fn try_acquire(&self, tx_id: [u64; 5], now: Instant) -> bool {
+        let mut state = self.state.lock().expect("send_tx cooldown mutex poisoned");
+        if let Some(&last_seen) = state.recent.get(&tx_id) {
+            if now.saturating_duration_since(last_seen) < Self::COOLDOWN {
+                return false;
+            }
+            state.recent.remove(&tx_id);
+        }
+
+        // Amortized O(1) eviction of expired entries from the FIFO front.
+        while let Some(&(front_key, front_ts)) = state.order.front() {
+            let stale_queue_entry = state.recent.get(&front_key).copied() != Some(front_ts);
+            let expired = now.saturating_duration_since(front_ts) >= Self::COOLDOWN;
+            if stale_queue_entry || expired {
+                state.order.pop_front();
+                if !stale_queue_entry {
+                    state.recent.remove(&front_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Enforce hard memory cap in O(1) amortized time even under distinct-txid floods.
+        while state.recent.len() >= Self::MAX_ENTRIES {
+            let Some((oldest_key, oldest_ts)) = state.order.pop_front() else {
+                state.recent.clear();
+                break;
+            };
+            if state.recent.get(&oldest_key).copied() == Some(oldest_ts) {
+                state.recent.remove(&oldest_key);
+            }
+        }
+
+        state.recent.insert(tx_id, now);
+        state.order.push_back((tx_id, now));
+        true
+    }
+
+    /// Releases a claimed slot if kernel submission fails before Ack so legitimate
+    /// clients can retry without waiting out the cooldown window.
+    fn release(&self, tx_id: &[u64; 5], claimed_at: Instant) {
+        let mut state = self.state.lock().expect("send_tx cooldown mutex poisoned");
+        if state.recent.get(tx_id).copied() == Some(claimed_at) {
+            state.recent.remove(tx_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .expect("send_tx cooldown mutex poisoned")
+            .recent
+            .len()
+    }
+}
+
 #[derive(Clone)]
 pub struct PublicNockchainGrpcServer {
     handle: Arc<dyn BalanceHandle>,
@@ -203,6 +281,7 @@ pub struct PublicNockchainGrpcServer {
     metrics: Arc<NockchainGrpcApiMetrics>,
     heaviest_chain: Arc<RwLock<Option<HeaviestChainSnapshot>>>,
     balance_inflight: BalanceInflight,
+    send_tx_cooldown: SendTxCooldown,
 }
 
 #[derive(Clone)]
@@ -226,6 +305,7 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            send_tx_cooldown: SendTxCooldown::default(),
         }
     }
 
@@ -242,6 +322,7 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            send_tx_cooldown: SendTxCooldown::default(),
         }
     }
 
@@ -1505,6 +1586,20 @@ impl NockchainService for PublicNockchainGrpcServer {
             );
         }
 
+        let tx_id_key = tx_id_domain.to_array();
+        let claimed_at = Instant::now();
+        if !self.send_tx_cooldown.try_acquire(tx_id_key, claimed_at) {
+            return timed_return(
+                &metrics.send_tx_success,
+                request_start,
+                Ok(Response::new(WalletSendTransactionResponse {
+                    result: Some(wallet_send_transaction_response::Result::Ack(
+                        Acknowledged {},
+                    )),
+                })),
+            );
+        }
+
         let mut payload_slab = NounSlab::new();
         let fact = nockapp::utils::make_tas(&mut payload_slab, "fact").as_noun();
         let heard_tx = nockapp::utils::make_tas(&mut payload_slab, "heard-tx").as_noun();
@@ -1514,9 +1609,10 @@ impl NockchainService for PublicNockchainGrpcServer {
         let cause = nockvm::noun::T(&mut payload_slab, &[fact, zero, heard_cell]);
         payload_slab.set_root(cause);
 
-        let wire = match grpc_wire_to_nockapp(&create_grpc_wire()) {
+        let wire = match grpc_wire_to_nockapp(&create_public_grpc_wire()) {
             Ok(w) => w,
             Err(e) => {
+                self.send_tx_cooldown.release(&tx_id_key, claimed_at);
                 let err = self.build_error_response::<ErrorStatus>(e);
                 self.metrics.send_tx_error_internal.increment();
                 return timed_return(
@@ -1546,6 +1642,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                 })),
             ),
             Ok(nockapp::driver::PokeResult::Nack) => {
+                self.send_tx_cooldown.release(&tx_id_key, claimed_at);
                 self.metrics.send_tx_error_poke_failed.increment();
                 let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::PokeFailed);
                 timed_return(
@@ -1557,6 +1654,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                 )
             }
             Err(e) => {
+                self.send_tx_cooldown.release(&tx_id_key, claimed_at);
                 self.metrics.send_tx_error_nockapp.increment();
                 let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::NockApp(e));
                 timed_return(
@@ -3725,5 +3823,168 @@ mod tests {
         let noun = Some(Some(update.clone())).to_noun(&mut slab);
         slab.set_root(noun);
         slab
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_tags_public_wire_and_coalesces_rapid_resends() {
+        struct RecordingPokeHandle {
+            wires: StdMutex<Vec<WireRepr>>,
+        }
+
+        #[async_trait]
+        impl BalanceHandle for RecordingPokeHandle {
+            async fn peek(
+                &self,
+                _path: NounSlab,
+            ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError>
+            {
+                Ok(None)
+            }
+
+            async fn poke(
+                &self,
+                wire: WireRepr,
+                _payload: NounSlab,
+                _observer: Option<NativePokeObserver>,
+            ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError>
+            {
+                self.wires.lock().expect("wires mutex").push(wire);
+                Ok(PokeResult::Ack)
+            }
+        }
+
+        let handle = Arc::new(RecordingPokeHandle {
+            wires: StdMutex::new(Vec::new()),
+        });
+        let server = PublicNockchainGrpcServer::with_handle(handle.clone());
+
+        let tx_id = v1::Hash::from_limbs(&[11, 22, 33, 44, 55]);
+        let raw_tx = v1::RawTx {
+            version: nockchain_types::tx_engine::common::Version::V1,
+            id: tx_id.clone(),
+            spends: v1::Spends(Vec::new()),
+        };
+        let req = WalletSendTransactionRequest {
+            tx_id: Some(tx_id.into()),
+            raw_tx: Some(raw_tx.into()),
+        };
+
+        let first = server
+            .wallet_send_transaction(Request::new(req.clone()))
+            .await
+            .expect("first send_tx rpc")
+            .into_inner();
+        assert!(matches!(
+            first.result,
+            Some(wallet_send_transaction_response::Result::Ack(_))
+        ));
+
+        let second = server
+            .wallet_send_transaction(Request::new(req))
+            .await
+            .expect("second send_tx rpc")
+            .into_inner();
+        assert!(matches!(
+            second.result,
+            Some(wallet_send_transaction_response::Result::Ack(_))
+        ));
+
+        let recorded = handle.wires.lock().expect("wires mutex");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "rapid duplicate public WalletSendTransaction must not re-poke the kernel"
+        );
+        assert_eq!(
+            recorded[0].tags.first(),
+            Some(&nockapp::wire::WireTag::String("public".to_string())),
+            "public WalletSendTransaction must tag its poke wire with %public so the kernel does not treat it as local operator resend"
+        );
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_coalesces_concurrent_inflight_duplicates_and_bounds_flood() {
+        struct DelayedPokeHandle {
+            pokes: StdMutex<usize>,
+        }
+
+        #[async_trait]
+        impl BalanceHandle for DelayedPokeHandle {
+            async fn peek(
+                &self,
+                _path: NounSlab,
+            ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError>
+            {
+                Ok(None)
+            }
+
+            async fn poke(
+                &self,
+                _wire: WireRepr,
+                _payload: NounSlab,
+                _observer: Option<NativePokeObserver>,
+            ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                *self.pokes.lock().expect("pokes mutex") += 1;
+                Ok(PokeResult::Ack)
+            }
+        }
+
+        let handle = Arc::new(DelayedPokeHandle {
+            pokes: StdMutex::new(0),
+        });
+        let server = PublicNockchainGrpcServer::with_handle(handle.clone());
+        let tx_id = v1::Hash::from_limbs(&[91, 92, 93, 94, 95]);
+        let raw_tx = v1::RawTx {
+            version: nockchain_types::tx_engine::common::Version::V1,
+            id: tx_id.clone(),
+            spends: v1::Spends(Vec::new()),
+        };
+        let req = WalletSendTransactionRequest {
+            tx_id: Some(tx_id.into()),
+            raw_tx: Some(raw_tx.into()),
+        };
+
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let srv = server.clone();
+            let req_clone = req.clone();
+            tasks.push(tokio::spawn(async move {
+                srv.wallet_send_transaction(Request::new(req_clone))
+                    .await
+                    .expect("concurrent send_tx")
+                    .into_inner()
+            }));
+        }
+        for t in tasks {
+            let resp = t.await.expect("join send_tx task");
+            assert!(matches!(
+                resp.result,
+                Some(wallet_send_transaction_response::Result::Ack(_))
+            ));
+        }
+        assert_eq!(
+            *handle.pokes.lock().expect("pokes mutex"),
+            1,
+            "concurrent duplicate WalletSendTransaction storm must only poke kernel once"
+        );
+
+        // Distinct-txid flood must stay bounded at MAX_ENTRIES and run in amortized O(1).
+        let cooldown = SendTxCooldown::default();
+        let now = Instant::now();
+        let start = Instant::now();
+        for i in 0..25_000u64 {
+            assert!(cooldown.try_acquire([i, 0, 0, 0, 1], now));
+        }
+        assert!(
+            cooldown.len() <= SendTxCooldown::MAX_ENTRIES,
+            "cooldown table exceeded MAX_ENTRIES bound"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "25k distinct txid flood took {:?} (non-linear eviction)",
+            start.elapsed()
+        );
     }
 }

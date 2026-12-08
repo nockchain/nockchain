@@ -1954,6 +1954,8 @@
       |=  wir=wire
       ^-  ?
       =/  =(pole)  wir
+      ?:  ?=([%poke %grpc ver=@ %public *] pole)
+        %.n
       ?=([%poke %grpc ver=@ *] pole)
     ::
     ++  handle-command
