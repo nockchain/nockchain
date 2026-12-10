@@ -178,7 +178,7 @@ pub struct WithdrawalAssemblyPlannerConfig {
 impl WithdrawalAssemblyPlannerConfig {
     /// Builds the tx-planner chain context for the supplied snapshot height
     /// using the configured blockchain constants and fee parameters.
-    fn chain_context(
+    pub(crate) fn chain_context(
         &self,
         height: nockchain_types::tx_engine::common::BlockHeight,
     ) -> ChainContext {

@@ -124,6 +124,14 @@
     (fall nockchain-constants.state *blockchain-constants:t)
   ai-pow-activation-height.bc
 ::
+::  Preserve historical mainnet withdrawal extraction when replaying blocks
+::  before the coordinated source-pinning release.
+++  withdrawal-source-recognition-height
+  ^-  @
+  ?.  =(46.810 nockchain-start-height.constants.state)
+    0
+  harden-phase:page:t
+::
 ::  +hung-deposit-message: stop reason for deposit outputs that several
 ::  qualifying %bridge entries kept from minting
 ++  hung-deposit-message
@@ -303,38 +311,48 @@
     ?~  tx-list  ret
     =*  tx-id  p.i.tx-list
     =*  tx    q.i.tx-list
-    ?:  (is-bridge-deposit-tx tx)
-      ::  produce a deposit
-      ::
-      ~&  bridge-deposit-detected+tx-id
-      =/  [maybe-intent=(unit deposit-intent) competing=@ud]
+    =/  is-deposit=?  (is-bridge-deposit-tx tx)
+    =/  [maybe-intent=(unit deposit-intent) competing=@ud]
+      ?:  is-deposit
         (extract-deposit-intent tx)
-      ~&  maybe-intent+maybe-intent
-      =?  hung.ret  (gth competing 0)
-        [[tx-id competing] hung.ret]
+      [~ 0]
+    =?  hung.ret  (gth competing 0)
+      [[tx-id competing] hung.ret]
+    =/  updated-deposits=(z-map nname deposit)
       ?~  maybe-intent
-        $(tx-list t.tx-list)
-      =.  deposits.ret
-        (~(put z-by deposits.ret) name.u.maybe-intent [tx-id [name recipient amount-to-mint fee]:u.maybe-intent])
-      $(tx-list t.tx-list)
-    ?:  (is-bridge-withdrawal-tx tx)
-      =/  withdraw-info=(unit [recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid])
-        (extract-withdrawal-info tx)
-      ?~  withdraw-info
-          ::  just skip it
-        $(tx-list t.tx-list)
+        deposits.ret
+      (~(put z-by deposits.ret) name.u.maybe-intent [tx-id [name recipient amount-to-mint fee]:u.maybe-intent])
+    =.  deposits.ret  updated-deposits
+    ::  A transaction may contain an unrelated deposit spend alongside a
+    ::  signed withdrawal. Record both, and record every distinct withdrawal
+    ::  output instead of selecting only the first one.
+    =/  modern-withdrawals=?
+      ?&  (gte ~(height get:page:t block) withdrawal-source-recognition-height)
+          (gte ~(height get:page:t block) parent-hash-binding-height)
+      ==
+    =/  infos=(list [recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid])
+      ?:  modern-withdrawals
+        (extract-withdrawal-infos tx)
+      ?:  is-deposit
+        ~
+      =/  old=(unit [recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid])
+        (extract-legacy-withdrawal-info tx)
+      ?~  old
+        ~
+      ~[u.old]
+    =.  withdrawal-settlements.ret
+      %+  roll  infos
+      |=  [info=[recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid] acc=_withdrawal-settlements.ret]
       =/  w-settle=withdrawal-settlement
         :*  tx-id
-            name.u.withdraw-info
-            counterpart.u.withdraw-info
-            base-batch-end.u.withdraw-info
-            as-of.u.withdraw-info
-            recipient.u.withdraw-info
-            amount.u.withdraw-info
+            name.info
+            counterpart.info
+            base-batch-end.info
+            as-of.info
+            recipient.info
+            amount.info
         ==
-      =.  withdrawal-settlements.ret
-        (~(put z-by withdrawal-settlements.ret) name.u.withdraw-info w-settle)
-      $(tx-list t.tx-list)
+      (~(put z-by acc) name.info w-settle)
     $(tx-list t.tx-list)
   ::
   ::    +is-bridge-deposit-tx: detect bridge transactions
@@ -762,30 +780,58 @@
   ::  flop requests because they are getting prepended in the +roll
   [(flop requests) state]
 ::
-++  is-bridge-withdrawal-tx
+++  extract-withdrawal-infos
   |=  =tx:t
-  ^-  ?
-  ?.  ?=(%1 -.tx)  %.n
-  =/  spent-from-bridge
-    %+  levy  ~(tap z-by spends.raw-tx.tx)
-    |=  [note-name=nname:t spend=spend-v1:t]
-    ^-  ?
-    ::  NOTE: must be spent from bridge
-    =(-.note-name (first:nname:v1:t bridge-lock-root.config.state))
-  =/  output-has-counterpart
-    %+  lien  ~(tap z-in outputs.tx)
-    |=  out=output:v1:t
-    ?>  ?=(@ -.note.out)
-    =/  =note-data:t  note-data.note.out
-    ::  check for packed withdrawal metadata key.
-    ?>  (lth %bridge-w p)
-    (~(has z-by note-data) %bridge-w)
-  ?&(spent-from-bridge output-has-counterpart)
+  ^-  (list [recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid])
+  ?.  ?=(%1 -.tx)  ~
+  ::  Consensus binds each seed's parent hash to its spend input. The first
+  ::  hash of that input's name identifies whether it is a bridge note.
+  =/  bridge-parents=(z-set hash:t)
+    %+  roll  ~(tap z-by spends.raw-tx.tx)
+    |=  [[note-name=nname:t spend=spend-v1:t] acc=(z-set hash:t)]
+    ?.  =(-.note-name (first:nname:v1:t bridge-lock-root.config.state))
+      acc
+    =/  seeds-list=(list seed:v1:t)
+      ?-  -.spend
+        %0  ~(tap z-in seeds.+.spend)
+        %1  ~(tap z-in seeds.+.spend)
+      ==
+    ?~  seeds-list  acc
+    (~(put z-in acc) parent-hash.i.seeds-list)
+  %+  murn  ~(tap z-in outputs.tx)
+  |=  out=output:v1:t
+  ?.  ?=(@ -.note.out)  ~
+  =/  =note-data:t  note-data.note.out
+  ?.  (~(has z-by note-data) %bridge-w)  ~
+  =/  output-seeds=(list seed:v1:t)  ~(tap z-in seeds.out)
+  ?~  output-seeds  ~
+  =/  from-bridge=?
+    =/  pending=(list seed:v1:t)  output-seeds
+    |-  ^-  ?
+    ?~  pending  %.y
+    ?.  (~(has z-in bridge-parents) parent-hash.i.pending)
+      %.n
+    $(pending t.pending)
+  ?.  from-bridge  ~
+  =/  withdraw-info  ((soft withdraw-info) (~(got z-by note-data) %bridge-w))
+  ?~  withdraw-info
+    ~&  'withdraw note data malformed'  ~
+  =/  amount-disbursed=@  assets.note.out
+  ?:  (gth amount-disbursed 0)
+    `[lock-root.u.withdraw-info name.note.out amount-disbursed base-batch-end.u.withdraw-info base-hash.u.withdraw-info beid.u.withdraw-info]
+  ~
 ::
-++  extract-withdrawal-info
+::  Historical replay rule: a whole transaction must spend only bridge notes,
+::  and the first tagged output is the one settlement.
+++  extract-legacy-withdrawal-info
   |=  =tx:t
   ^-  (unit [recipient=nock-lock-root name=nname:t amount=@ base-batch-end=@ as-of=base-hash counterpart=beid])
-  ?>  ?=(%1 -.tx)
+  ?.  ?=(%1 -.tx)  ~
+  =/  spent-from-bridge=?
+    %+  levy  ~(tap z-by spends.raw-tx.tx)
+    |=  [note-name=nname:t spend=spend-v1:t]
+    =(-.note-name (first:nname:v1:t bridge-lock-root.config.state))
+  ?.  spent-from-bridge  ~
   =/  bridge-output=(unit output:v1:t)
     =/  outputs-list=(list output:v1:t)
       ~(tap z-in outputs.tx)
@@ -798,21 +844,13 @@
     ?.  (~(has z-by note-data) %bridge-w)
       $(outputs-list t.outputs-list)
     `out
-  ?~  bridge-output
-    ~
-  ?>  ?=(@ -.note.u.bridge-output)  :: assert v1 output
+  ?~  bridge-output  ~
+  ?>  ?=(@ -.note.u.bridge-output)
   =/  =note-data:t  note-data.note.u.bridge-output
-  ::  we already checked that these entries exist in the note data
   =/  withdraw-info  ((soft withdraw-info) (~(got z-by note-data) %bridge-w))
-  ?~  withdraw-info
-    ~&  'withdraw note data malformed'  ~
-  =/  base-block-hash=base-hash  base-hash.u.withdraw-info
-  =/  =beid  beid.u.withdraw-info
-  =/  base-batch-end=@  base-batch-end.u.withdraw-info
-  =/  recipient=nock-lock-root  lock-root.u.withdraw-info
-  =/  amount-disbursed  assets.note.u.bridge-output
-  ::  amount sent should be positive
+  ?~  withdraw-info  ~
+  =/  amount-disbursed=@  assets.note.u.bridge-output
   ?:  (gth amount-disbursed 0)
-    `[recipient name.note.u.bridge-output amount-disbursed base-batch-end base-block-hash beid]
+    `[lock-root.u.withdraw-info name.note.u.bridge-output amount-disbursed base-batch-end.u.withdraw-info base-hash.u.withdraw-info beid.u.withdraw-info]
   ~
 --

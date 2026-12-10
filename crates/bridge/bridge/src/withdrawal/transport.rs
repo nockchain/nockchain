@@ -10,6 +10,9 @@ use noun_serde::{NounDecode, NounEncode};
 use tokio::sync::Mutex;
 use tonic::Response;
 use tracing::{info, warn};
+use wallet_tx_builder::lock_resolver::LockRootLockMatcher;
+use wallet_tx_builder::planner::plan_withdrawal_tx;
+use wallet_tx_builder::types::{RefundOutputTemplate, WithdrawalPlanRequest};
 
 use crate::core::withdrawal::assembly::{
     scheduled_assembler_node_id, scheduled_assembler_turn_node_id,
@@ -28,6 +31,7 @@ use crate::shared::ingress::proto::{
 };
 use crate::shared::signing::{verify_bridge_signature, BridgeSigner};
 use crate::shared::types::{keccak256, BaseEventId, Tip5Hash};
+use crate::withdrawal::assembly::WithdrawalAssemblyPlannerConfig;
 use crate::withdrawal::proposals::{
     reconstruct_withdrawal_proposal, TrackedWithdrawalRequest, WithdrawalProposalRegistry,
     WithdrawalProposalValidationError, WithdrawalProposalValidationOutcome,
@@ -65,6 +69,7 @@ pub struct WithdrawalProposalTransport {
     registry: Arc<WithdrawalProposalRegistry>,
     sequencer: Option<Arc<dyn WithdrawalSequencerPort>>,
     confirmed_snapshot_service: Option<Arc<BridgeNoteSnapshotService>>,
+    withdrawal_planner: Option<WithdrawalAssemblyPlannerConfig>,
     bridge_status: Option<BridgeStatus>,
     _fallback_policy: WithdrawalFallbackPolicy,
     acceptances: Arc<Mutex<HashMap<ProposalCommitKey, HashSet<u64>>>>,
@@ -203,6 +208,7 @@ impl WithdrawalProposalTransport {
             registry,
             sequencer: None,
             confirmed_snapshot_service: None,
+            withdrawal_planner: None,
             bridge_status: None,
             _fallback_policy: fallback_policy,
             acceptances: Arc::new(Mutex::new(HashMap::new())),
@@ -223,6 +229,13 @@ impl WithdrawalProposalTransport {
         snapshot_service: Arc<BridgeNoteSnapshotService>,
     ) -> Self {
         self.confirmed_snapshot_service = Some(snapshot_service);
+        self
+    }
+
+    /// Supplies locally configured fee and lock rules for independent peer
+    /// proposal term recomputation before the node commits or signs.
+    pub fn with_withdrawal_planner(mut self, planner: WithdrawalAssemblyPlannerConfig) -> Self {
+        self.withdrawal_planner = Some(planner);
         self
     }
 
@@ -1071,7 +1084,7 @@ impl WithdrawalProposalTransport {
                 received_epoch: proposal.epoch,
             });
         }
-        self.ensure_selected_inputs_safe(proposal).await?;
+        self.ensure_selected_inputs_safe(proposal, &tracked).await?;
         let outcome = self.registry.validate_and_cache_prepared(proposal).await?;
         for node_id in node_ids {
             let _ = self
@@ -1105,6 +1118,7 @@ impl WithdrawalProposalTransport {
     async fn ensure_selected_inputs_safe(
         &self,
         proposal: &WithdrawalProposalData,
+        tracked: &TrackedWithdrawalRequest,
     ) -> Result<(), WithdrawalProposalValidationError> {
         let Some(snapshot_service) = self.confirmed_snapshot_service.as_ref() else {
             return Ok(());
@@ -1127,7 +1141,27 @@ impl WithdrawalProposalTransport {
                     epoch: proposal.epoch,
                     reason: err.to_string(),
                 },
+            )?;
+        if let Some(planner) = self.withdrawal_planner.as_ref() {
+            let snapshot = snapshot_service.snapshot().ok_or_else(|| {
+                WithdrawalProposalValidationError::SelectedInputsNotSafe {
+                    id: proposal.id.clone(),
+                    epoch: proposal.epoch,
+                    reason: "local bridge note snapshot is unavailable after refresh".into(),
+                }
+            })?;
+            validate_locally_recomputed_withdrawal_terms(
+                proposal, tracked, &snapshot.normalized, planner,
             )
+            .map_err(|err| {
+                WithdrawalProposalValidationError::SelectedInputsNotSafe {
+                    id: proposal.id.clone(),
+                    epoch: proposal.epoch,
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+        Ok(())
     }
 
     async fn expected_assembler_node_id(
@@ -1527,6 +1561,76 @@ fn transaction_name(proposal: &WithdrawalProposalData) -> &str {
     }
 }
 
+/// Replans from the node's tracked Base burn, local bridge notes, and chain
+/// fee policy. No amount supplied by the proposing peer enters this plan.
+fn validate_locally_recomputed_withdrawal_terms(
+    proposal: &WithdrawalProposalData,
+    tracked: &TrackedWithdrawalRequest,
+    snapshot: &wallet_tx_builder::adapter::NormalizedSnapshot,
+    planner: &WithdrawalAssemblyPlannerConfig,
+) -> Result<(), BridgeError> {
+    let mut selected_snapshot = snapshot.clone();
+    // Use the locally confirmed height for fee phases. The proposer controls
+    // its advertised snapshot height and cannot choose the signer's fee rules.
+    selected_snapshot.candidates.retain(|candidate| {
+        proposal
+            .selected_inputs
+            .contains(&candidate.identity().name)
+    });
+    let matcher = LockRootLockMatcher::from_lock_root(&planner.spend_authority_lock_root)
+        .map_err(|err| BridgeError::Runtime(format!("invalid bridge lock root: {err}")))?
+        .with_spend_condition(planner.spend_authority_spend_condition.clone());
+    let expected = plan_withdrawal_tx(
+        &WithdrawalPlanRequest {
+            chain_context: planner.chain_context(selected_snapshot.metadata.height),
+            candidates: selected_snapshot.candidates,
+            burned_amount: tracked.amount,
+            nicks_fee_per_nock: planner.nicks_fee_per_nock,
+            recipient_lock_root: tracked.recipient.clone(),
+            beid: tracked.id.base_event_id.to_belt_digits(),
+            base_hash: tracked.id.as_of.clone(),
+            base_batch_end: tracked.base_batch_end,
+            refund_output: RefundOutputTemplate {
+                lock_root: planner.refund_lock_root.clone(),
+                note_data: planner.refund_note_data.clone(),
+            },
+        },
+        &matcher,
+    )
+    .map_err(|err| BridgeError::Runtime(format!("local withdrawal replanning failed: {err}")))?;
+    let selected_names = expected
+        .plan
+        .selected
+        .iter()
+        .map(|candidate| candidate.name.clone())
+        .collect::<Vec<_>>();
+    if normalized_note_names(&selected_names) != normalized_note_names(&proposal.selected_inputs) {
+        return Err(BridgeError::Runtime(
+            "withdrawal selected inputs differ from the local plan".into(),
+        ));
+    }
+    let nockchain_types::v1::Transaction::V1(tx) = &proposal.transaction;
+    let actual_fee = tx.spends.0.iter().try_fold(0_u64, |sum, (_, spend)| {
+        let nockchain_types::v1::Spend::Witness(spend) = spend else {
+            return Err(BridgeError::Runtime(
+                "withdrawal uses a legacy spend".into(),
+            ));
+        };
+        let fee = u64::try_from(spend.fee.0).map_err(|err| {
+            BridgeError::ValueConversion(format!("withdrawal transaction fee overflow: {err}"))
+        })?;
+        sum.checked_add(fee)
+            .ok_or_else(|| BridgeError::Runtime("withdrawal fee sum overflowed".into()))
+    })?;
+    if actual_fee != expected.plan.final_fee || proposal.amount != expected.net_recipient_amount {
+        return Err(BridgeError::Runtime(format!(
+            "withdrawal fee/net differs from local plan: proposed fee {actual_fee}, net {}; expected fee {}, net {}",
+            proposal.amount, expected.plan.final_fee, expected.net_recipient_amount
+        )));
+    }
+    Ok(())
+}
+
 /// Computes the domain-separated commit digest bridge operators sign when they
 /// commit to one withdrawal proposal hash for one epoch.
 ///
@@ -1922,7 +2026,8 @@ mod tests {
         Balance, BalanceUpdate, Note, NoteData, NoteDataEntry, NoteV1,
     };
     use nockchain_types::v1::{
-        LockPrimitive, Name, PkhSignatureEntry, SchnorrPubkey, SchnorrSignature,
+        FirstName, Lock, LockPrimitive, Name, PkhSignatureEntry, SchnorrPubkey, SchnorrSignature,
+        Spend, SpendCondition, Transaction,
     };
     use num_bigint::BigUint;
     use prost::Message;
@@ -2845,6 +2950,76 @@ mod tests {
             selected_inputs: transaction.normalized_input_names(),
             transaction,
         }
+    }
+
+    #[test]
+    fn local_replanning_rejects_fee_shift_even_when_peer_adjusts_net() {
+        let request = sample_request();
+        let tracked = TrackedWithdrawalRequest {
+            id: request.withdrawal_id(),
+            recipient: request.recipient,
+            amount: request.amount,
+            base_batch_end: request.base_batch_end,
+            withdrawal_nonce: 1,
+        };
+        let spend_condition = SpendCondition::simple_pkh(Tip5Hash([Belt(7); 5]));
+        let lock = Lock::SpendCondition(spend_condition.clone());
+        let lock_root = lock.hash().expect("bridge lock root");
+        let name = Name::new(
+            FirstName::from_lock_root(&lock_root)
+                .expect("first name")
+                .into_hash(),
+            Tip5Hash([Belt(8); 5]),
+        );
+        let note = Note::V1(NoteV1::new(
+            BlockHeight(Belt(5)),
+            name.clone(),
+            NoteData::new(vec![NoteDataEntry::lock(lock.clone())]),
+            Nicks(200_000),
+        ));
+        let snapshot = wallet_tx_builder::adapter::normalize_balance_pages(&[snapshot_page(
+            10,
+            9010,
+            vec![(name.clone(), note)],
+        )])
+        .expect("normalized bridge note snapshot");
+        let planner = WithdrawalAssemblyPlannerConfig {
+            spend_authority_lock_root: lock_root.clone(),
+            spend_authority_spend_condition: spend_condition,
+            refund_lock_root: lock_root,
+            refund_note_data: vec![wallet_tx_builder::types::RawNoteDataEntry::from_lock(lock)],
+            nicks_fee_per_nock: 195,
+            blockchain_constants: nockchain_types::BlockchainConstants::default(),
+            bythos_phase: 0,
+            base_fee: 0,
+            input_fee_divisor: 4,
+            min_fee: 0,
+        };
+        let mut proposal = sample_proposal(0);
+        proposal.snapshot.height = 10;
+        proposal.selected_inputs = vec![name];
+        proposal.amount =
+            tracked.amount - wallet_tx_builder::fee::compute_bridge_fee(tracked.amount, 195);
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        for (_, spend) in &mut tx.spends.0 {
+            let Spend::Witness(spend) = spend else {
+                panic!("test transaction must use witness spends");
+            };
+            spend.fee = Nicks(0);
+        }
+        validate_locally_recomputed_withdrawal_terms(&proposal, &tracked, &snapshot, &planner)
+            .expect("node-derived fee and net should pass");
+
+        let Transaction::V1(tx) = &mut proposal.transaction;
+        let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
+            panic!("test transaction must use witness spends");
+        };
+        spend.fee = Nicks(1);
+        proposal.amount -= 1;
+        let err =
+            validate_locally_recomputed_withdrawal_terms(&proposal, &tracked, &snapshot, &planner)
+                .expect_err("fee diverted from the recipient must fail");
+        assert!(err.to_string().contains("fee/net differs from local plan"));
     }
 
     fn append_cloned_input(transaction: &mut nockchain_types::v1::Transaction) -> Name {
