@@ -154,7 +154,10 @@
     ?~  txs  ret
     =.  ret
       ?-    +<.i.txs
-          %bridge-node-updated  !!  ::  TODO: one day
+          ::  Membership lives in the inbox contract and bridge-peer config.
+          ::  A roster event has no deposit/withdrawal payload to apply here;
+          ::  preserve block continuity while operators update that config.
+          %bridge-node-updated  ret
           %deposit-processed
         :-  withdrawals.ret
         ::  convert base-event-id to blist for z-map compatibility

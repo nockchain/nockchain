@@ -256,6 +256,7 @@ message StopBroadcast {
   optional bytes last_nock_hash = 5;   // 40 bytes (5 uint64 limbs)
   optional uint64 last_nock_height = 6;
   uint64 timestamp = 7;       // Unix timestamp
+  bytes signature = 8;        // EIP-191 bridge-node signature over canonical stop fields
 }
 
 message StopBroadcastResponse {
@@ -305,6 +306,8 @@ message SequencerAdvancePrecanonicalHandoffRequest {
   uint64 epoch = 2;
   uint64 next_handoff_index = 3;
   uint64 turn_started_base_height = 4;
+  uint64 caller_node_id = 5;
+  bytes signature = 6;
 }
 
 message SequencerUpdateResponse {

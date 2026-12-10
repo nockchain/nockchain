@@ -8,7 +8,7 @@ use crate::deposit::cache::{
 };
 use crate::deposit::types::DepositId;
 use crate::observability::metrics;
-use crate::observability::tui::types::{AlertSeverity, Proposal, ProposalStatus};
+use crate::observability::tui::types::AlertSeverity;
 use crate::shared::ingress::proto::{
     DepositConfirmationBroadcast, DepositConfirmationBroadcastResponse,
     DepositProposalStatusRequest, DepositProposalStatusResponse, DepositSignatureBroadcast,
@@ -167,6 +167,20 @@ pub(crate) async fn broadcast_deposit_signature(
         metrics
             .ingress_broadcast_signature_unknown_signer
             .increment();
+        return Ok(Response::new(DepositSignatureBroadcastResponse {
+            accepted: false,
+            error: "signature is not from a configured bridge node".to_string(),
+        }));
+    }
+
+    // The cache queues signatures for proposals it has not seen yet. Verify
+    // those signatures before admission too, so an arbitrary signature cannot
+    // consume pending-state space or later count toward the contract threshold.
+    if verify_deposit_signature(&proposal_hash, &req.signature) != Some(signer_address) {
+        return Ok(Response::new(DepositSignatureBroadcastResponse {
+            accepted: false,
+            error: "invalid bridge-node signature".to_string(),
+        }));
     }
 
     info!(
@@ -458,84 +472,37 @@ pub(crate) async fn broadcast_deposit_confirmation(
         }
     };
 
-    let proposal_hash = hex::encode(&req.proposal_hash);
-    let tx_hash = hex::encode(&req.tx_hash);
+    if req.proposal_hash.len() != 32 || req.tx_hash.len() != 32 {
+        return Ok(Response::new(DepositConfirmationBroadcastResponse {
+            accepted: false,
+        }));
+    }
+    let state = service
+        .deposit_proposal_cache()
+        .get_state(&deposit_id)
+        .map_err(|err| Status::internal(format!("failed to get proposal state: {err}")))?;
+    let Some(state) = state else {
+        return Ok(Response::new(DepositConfirmationBroadcastResponse {
+            accepted: false,
+        }));
+    };
+    if state.proposal_hash.as_slice() != req.proposal_hash.as_slice() {
+        return Ok(Response::new(DepositConfirmationBroadcastResponse {
+            accepted: false,
+        }));
+    }
 
     info!(
         target: "bridge.ingress",
         deposit_id = ?deposit_id,
-        proposal_hash = %proposal_hash,
-        tx_hash = %tx_hash,
+        proposal_hash = %hex::encode(&req.proposal_hash),
+        tx_hash = %hex::encode(&req.tx_hash),
         block_number = req.block_number,
-        "received confirmation broadcast"
+        "received peer confirmation hint; waiting for local on-chain settlement check"
     );
-
-    match service.deposit_proposal_cache().mark_confirmed(&deposit_id) {
-        Ok(()) => {
-            info!(
-                target: "bridge.ingress",
-                deposit_id = ?deposit_id,
-                proposal_hash = %proposal_hash,
-                "marked proposal as confirmed from broadcast"
-            );
-
-            if let Some(mut tui_proposal) = service.bridge_status().find_proposal(&proposal_hash) {
-                tui_proposal.status = ProposalStatus::Executed;
-                tui_proposal.tx_hash = Some(tx_hash.clone());
-                tui_proposal.executed_at_block = Some(req.block_number);
-                service.bridge_status().update_proposal(tui_proposal);
-                info!(
-                    target: "bridge.ingress",
-                    proposal_hash = %proposal_hash,
-                    "updated TUI proposal to Executed status"
-                );
-            } else {
-                let placeholder = Proposal {
-                    id: proposal_hash.clone(),
-                    proposal_type: "deposit".to_string(),
-                    description: "Confirmed via peer broadcast".to_string(),
-                    signatures_collected: 3,
-                    signatures_required: 3,
-                    signers: vec![],
-                    created_at: std::time::SystemTime::now(),
-                    status: ProposalStatus::Executed,
-                    data_hash: proposal_hash.clone(),
-                    submitted_at_block: Some(req.block_number),
-                    submitted_at: Some(std::time::SystemTime::now()),
-                    tx_hash: Some(tx_hash.clone()),
-                    time_to_submit_ms: None,
-                    executed_at_block: Some(req.block_number),
-                    source_block: None,
-                    amount: None,
-                    recipient: None,
-                    nonce: None,
-                    source_tx_id: None,
-                    current_proposer: None,
-                    is_my_turn: false,
-                    time_until_takeover: None,
-                };
-                service.bridge_status().update_proposal(placeholder);
-                info!(
-                    target: "bridge.ingress",
-                    proposal_hash = %proposal_hash,
-                    "created placeholder TUI proposal for early confirmation"
-                );
-            }
-
-            Ok(Response::new(DepositConfirmationBroadcastResponse {
-                accepted: true,
-            }))
-        }
-        Err(err) => {
-            warn!(
-                target: "bridge.ingress",
-                error = %err,
-                deposit_id = ?deposit_id,
-                "failed to mark proposal as confirmed"
-            );
-            Ok(Response::new(DepositConfirmationBroadcastResponse {
-                accepted: false,
-            }))
-        }
-    }
+    // Peer-reported tx hashes and block numbers are untrusted. The posting
+    // loop independently queries processedDeposits before changing state.
+    Ok(Response::new(DepositConfirmationBroadcastResponse {
+        accepted: true,
+    }))
 }

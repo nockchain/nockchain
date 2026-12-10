@@ -11,7 +11,7 @@ use bridge::deposit::base::DepositSubmissionResult;
 use bridge::deposit::cache::{ProposalCache, SignatureData};
 use bridge::deposit::ports::BaseContractPort;
 use bridge::deposit::posting::run_posting_loop_with_policy;
-use bridge::deposit::types::{DepositId, DepositSubmission, NockDepositRequestData};
+use bridge::deposit::types::{DepositDomain, DepositId, DepositSubmission, NockDepositRequestData};
 use bridge::observability::health::SharedHealthState;
 use bridge::observability::status::{BridgeStatus, BridgeStatusState};
 use bridge::shared::errors::BridgeError;
@@ -22,6 +22,10 @@ use bridge::shared::types::{
 use nockchain_math::belt::Belt;
 use nockchain_types::tx_engine::common::Hash as NockPkh;
 use nockchain_types::v1::Name;
+
+fn test_domain() -> DepositDomain {
+    DepositDomain::new(8454, Address::from([0x11; 20]))
+}
 
 #[derive(Clone, Default)]
 struct CountingBaseContract {
@@ -110,7 +114,7 @@ fn sample_proposal(nonce: u64) -> NockDepositRequestData {
 
 fn seed_ready_proposal(cache: &ProposalCache) -> DepositId {
     let proposal = sample_proposal(1);
-    let proposal_hash = proposal.compute_proposal_hash();
+    let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
     let deposit_id = DepositId::from_effect_payload(&proposal);
 
     let signer1 = Address::from([1u8; 20]);
@@ -165,7 +169,7 @@ fn seed_ready_proposal(cache: &ProposalCache) -> DepositId {
 
 #[tokio::test]
 async fn posting_loop_stopped_state_with_ready_proposal_skips_base_contract_calls() {
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let base_contract = Arc::new(CountingBaseContract::default());
     let bridge_status = test_bridge_status();
     let status_state = BridgeStatusState::new();

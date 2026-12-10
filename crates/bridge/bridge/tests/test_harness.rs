@@ -11,11 +11,15 @@ use std::time::Duration;
 
 use alloy::primitives::Address;
 use bridge::deposit::cache::{ProposalCache, ProposalStatus, SignatureAddResult};
-use bridge::deposit::types::{DepositId, NockDepositRequestData};
+use bridge::deposit::types::{DepositDomain, DepositId, NockDepositRequestData};
 use nockchain_math::belt::Belt;
 use nockchain_types::tx_engine::common::Hash as Tip5Hash;
 use nockchain_types::v1::Name;
 use nockchain_types::EthAddress;
+
+fn test_domain() -> DepositDomain {
+    DepositDomain::new(8454, Address::from([0x11; 20]))
+}
 
 /// Simulated Ethereum transaction hash.
 pub type TxHash = [u8; 32];
@@ -186,7 +190,7 @@ impl TestNode {
         Self {
             node_id,
             status: Arc::new(Mutex::new(NodeStatus::Online)),
-            proposal_cache: ProposalCache::new(),
+            proposal_cache: ProposalCache::new_for_deployment(test_domain()),
             signatures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -313,7 +317,7 @@ impl TestCluster {
     /// Each online node signs and broadcasts to peers.
     pub async fn trigger_deposit(&mut self, deposit: NockDepositRequestData) {
         let deposit_id = DepositId::from_effect_payload(&deposit);
-        let proposal_hash = deposit.compute_proposal_hash();
+        let proposal_hash = deposit.compute_domain_proposal_hash(test_domain());
 
         // Determine proposer (simple height-based rotation)
         let proposer_id = (deposit.block_height as usize) % self.nodes.len();
@@ -659,13 +663,13 @@ mod tests {
     #[tokio::test]
     async fn test_ready_proposals_sorted_by_nonce() {
         // Verify that ready_proposals returns proposals sorted by nonce
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
 
         // Add proposals with nonces 5, 3, 7, 1 (out of order)
         let nonces = [5u64, 3, 7, 1];
         for &nonce in &nonces {
             let proposal = sample_deposit_with_nonce(100, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
 
             // Add enough signatures to reach threshold (3 signatures)
@@ -716,14 +720,14 @@ mod tests {
         // - Wait for proposals with nonce > lastDepositNonce + 1
 
         let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let signatures = vec![vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
 
         // Create proposals with nonces 1, 2, 3
         let mut proposals = Vec::new();
         for nonce in 1..=3 {
             let proposal = sample_deposit_with_nonce(100 + nonce, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
 
             // Add to cache with threshold signatures
@@ -794,7 +798,7 @@ mod tests {
         // and move on to nonce 2.
 
         let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let signatures = vec![vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
 
         // Create proposals with nonces 1 and 2
@@ -805,7 +809,7 @@ mod tests {
 
         // Add both to cache with threshold
         for (deposit_id, proposal) in [(&deposit_id1, &proposal1), (&deposit_id2, &proposal2)] {
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             for i in 0..3 {
                 let signer = Address::from([i; 20]);
                 cache
@@ -870,12 +874,12 @@ mod tests {
         // If nonce 1 is not ready, we wait (don't skip to 2).
 
         let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
 
         // Create proposals with nonces 2 and 3 (nonce 1 is missing/not ready)
         for nonce in [2u64, 3] {
             let proposal = sample_deposit_with_nonce(100 + nonce, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
 
             for i in 0..3 {
@@ -921,11 +925,11 @@ mod tests {
         // After timeout, the posting loop should be able to skip it (by incrementing
         // next_nonce) and submit nonce 2.
 
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
 
         // Create proposal with nonce 1
         let proposal1 = sample_deposit_with_nonce(100, 1000, 1);
-        let proposal_hash1 = proposal1.compute_proposal_hash();
+        let proposal_hash1 = proposal1.compute_domain_proposal_hash(test_domain());
         let deposit_id1 = DepositId::from_effect_payload(&proposal1);
 
         // Add to cache with threshold
@@ -986,12 +990,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_proposal_by_nonce() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
 
         // Create proposals with nonces 5 and 10
         for nonce in [5u64, 10] {
             let proposal = sample_deposit_with_nonce(100 + nonce, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
 
             cache
@@ -1030,13 +1034,13 @@ mod tests {
         // then nonce 2 can be submitted.
 
         let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let signatures = vec![vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
 
         // Create proposals with nonces 1 and 2
         for nonce in [1u64, 2] {
             let proposal = sample_deposit_with_nonce(100 + nonce, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
 
             for i in 0..3 {

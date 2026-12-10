@@ -1237,6 +1237,7 @@ mod tests {
     use super::*;
     use crate::shared::types::{
         zero_tip5_hash, AtomBytes, BaseEventContent, BaseEventId, BridgeConstants, EthAddress,
+        NullTag,
     };
     use crate::withdrawal::types::{
         CreateWithdrawalTxData, SelectedWithdrawalNoteData, Withdrawal, WithdrawalId,
@@ -2268,6 +2269,41 @@ mod tests {
         .expect("blocking poke should resolve when ack arrives")
         .expect("blocking poke ack should succeed");
         responder.await.expect("responder task failed");
+    }
+
+    #[tokio::test]
+    async fn bridge_kernel_black_box_bridge_node_updated_keeps_base_processing_live(
+    ) -> Result<(), BridgeError> {
+        let (_temp, mut app) = setup_bridge_nockapp().await?;
+        poke_cause_async(
+            &mut app,
+            BridgeCause::set_constants(sample_bridge_constants(40)),
+        )
+        .await?;
+
+        let membership_event = BaseEvent {
+            base_event_id: BaseEventId(vec![0x40; 32]),
+            content: BaseEventContent::BridgeNodeUpdated(NullTag),
+        };
+        let update_batch =
+            sample_base_burn_batch(40, vec![0x40], vec![0x00], vec![membership_event]);
+        poke_cause_async(
+            &mut app,
+            BridgeCause(0, BridgeCauseVariant::BaseBlocks(update_batch.into())),
+        )
+        .await?;
+        let pending = ack_pending_base_block_commit_black_box(&mut app).await?;
+        assert_eq!(pending.last_height, 40);
+
+        let next_batch = sample_base_burn_batch(41, vec![0x41], vec![0x40], Vec::new());
+        poke_cause_async(
+            &mut app,
+            BridgeCause(0, BridgeCauseVariant::BaseBlocks(next_batch.into())),
+        )
+        .await?;
+        let pending = ack_pending_base_block_commit_black_box(&mut app).await?;
+        assert_eq!(pending.last_height, 41);
+        Ok(())
     }
 
     #[tokio::test]

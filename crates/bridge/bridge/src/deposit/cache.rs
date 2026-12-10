@@ -5,10 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
 
-use crate::deposit::types::{DepositId, NockDepositRequestData};
+use crate::deposit::types::{DepositDomain, DepositId, NockDepositRequestData};
 
 /// Signature threshold for multisig aggregation (3-of-5).
 pub const SIGNATURE_THRESHOLD: usize = 3;
+const MAX_PENDING_DEPOSITS: usize = 4096;
+const MAX_PENDING_SIGNATURES_PER_DEPOSIT: usize = 5;
+const PENDING_SIGNATURE_MAX_AGE_SECS: u64 = 60 * 60;
 
 /// Status of a proposal in the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,9 +65,7 @@ pub struct ProposalState {
 }
 
 impl ProposalState {
-    /// Create a new proposal state.
-    pub fn new(proposal: NockDepositRequestData) -> Self {
-        let proposal_hash = proposal.compute_proposal_hash();
+    pub fn new_with_hash(proposal: NockDepositRequestData, proposal_hash: [u8; 32]) -> Self {
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -171,23 +172,24 @@ pub struct ProposalCacheMetricsSnapshot {
 #[derive(Debug, Clone)]
 pub struct ProposalCache {
     inner: Arc<RwLock<HashMap<DepositId, ProposalState>>>,
+    domain: DepositDomain,
     /// Signatures received before we processed the deposit ourselves
     pending_signatures: Arc<RwLock<HashMap<DepositId, Vec<PendingSignature>>>>,
 }
 
-impl Default for ProposalCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ProposalCache {
-    /// Create a new empty proposal cache.
-    pub fn new() -> Self {
+    /// Construct the production cache for one chain and inbox. Peer signatures
+    /// are matched against this domain before they can reach posting.
+    pub fn new_for_deployment(domain: DepositDomain) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
+            domain,
             pending_signatures: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn compute_proposal_hash(&self, proposal: &NockDepositRequestData) -> [u8; 32] {
+        proposal.compute_domain_proposal_hash(self.domain)
     }
 
     /// Add a signature for a proposal.
@@ -211,39 +213,12 @@ impl ProposalCache {
         F: FnOnce(&[u8; 32], &[u8]) -> Option<Address>,
     {
         let metrics = crate::observability::metrics::init_metrics();
-        // If we have proposal data, pre-emptively evict any existing proposal that uses
-        // the same nonce but a different proposal_hash. This prevents stale entries from
-        // blocking the fresh proposal at that nonce.
         let mut cache = match self.inner.write() {
             Ok(guard) => guard,
             Err(e) => {
                 return Err(format!("Lock poisoned: {}", e));
             }
         };
-
-        if let Some(ref proposal) = proposal {
-            let incoming_nonce = proposal.nonce;
-            let incoming_hash = proposal.compute_proposal_hash();
-
-            cache.retain(|existing_id, state| {
-                let same_nonce = state.proposal.nonce == incoming_nonce;
-                let different_hash = state.proposal_hash != incoming_hash;
-                if same_nonce && different_hash {
-                    tracing::warn!(
-                        target: "bridge.cache",
-                        existing_deposit_id = %hex::encode(existing_id.to_bytes()),
-                        existing_nonce = state.proposal.nonce,
-                        existing_hash = %hex::encode(state.proposal_hash),
-                        incoming_nonce = incoming_nonce,
-                        incoming_hash = %hex::encode(incoming_hash),
-                        "evicting stale proposal at nonce in favor of incoming proposal"
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-        }
 
         // Get existing entry or create new one if we have proposal data
         let state = match cache.entry(deposit_id.clone()) {
@@ -252,7 +227,13 @@ impl ProposalCache {
                 // For new entries, we need proposal data
                 let Some(proposal) = proposal else {
                     // Peer sent signature for deposit we haven't processed yet
-                    // Queue it for later application
+                    // Authenticate and bound the deferred state before queuing.
+                    // Known proposals are verified in the normal path below.
+                    if verify_fn(&sig_data.proposal_hash, &sig_data.signature)
+                        != Some(sig_data.signer_address)
+                    {
+                        return Err("Pending signature verification failed".to_string());
+                    }
                     drop(cache); // Release cache lock before acquiring pending lock
                     let mut pending = self
                         .pending_signatures
@@ -263,6 +244,28 @@ impl ProposalCache {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
+
+                    if let Some(signatures) = pending.get(deposit_id) {
+                        if signatures
+                            .iter()
+                            .any(|sig| sig.signer_address == sig_data.signer_address)
+                        {
+                            return Ok(SignatureAddResult::Duplicate);
+                        }
+                        if signatures.len() >= MAX_PENDING_SIGNATURES_PER_DEPOSIT {
+                            return Err("Too many pending signatures for deposit".to_string());
+                        }
+                    } else if pending.len() >= MAX_PENDING_DEPOSITS {
+                        pending.retain(|_, signatures| {
+                            signatures.iter().any(|sig| {
+                                received_at.saturating_sub(sig.received_at)
+                                    < PENDING_SIGNATURE_MAX_AGE_SECS
+                            })
+                        });
+                        if pending.len() >= MAX_PENDING_DEPOSITS {
+                            return Err("Pending deposit signature capacity reached".to_string());
+                        }
+                    }
 
                     let pending_sig = PendingSignature {
                         signer_address: sig_data.signer_address,
@@ -287,13 +290,20 @@ impl ProposalCache {
                     );
                     return Ok(SignatureAddResult::Added);
                 };
-                entry.insert(ProposalState::new(proposal))
+                let proposal_hash = self.compute_proposal_hash(&proposal);
+                entry.insert(ProposalState::new_with_hash(proposal, proposal_hash))
             }
         };
 
         // Early reject if already confirmed on-chain
         if state.status == ProposalStatus::Confirmed {
             return Ok(SignatureAddResult::Stale);
+        }
+
+        if sig_data.proposal_hash != state.proposal_hash {
+            return Err(
+                "Signature proposal hash does not match the configured deposit domain".to_string(),
+            );
         }
 
         // Verify signature recovers to expected address
@@ -386,6 +396,15 @@ impl ProposalCache {
 
         let mut report = PendingSignatureReport::default();
         for pending in pending_sigs {
+            if SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(pending.received_at)
+                >= PENDING_SIGNATURE_MAX_AGE_SECS
+            {
+                continue;
+            }
             // Verify proposal hash matches
             if pending.proposal_hash != state.proposal_hash {
                 tracing::warn!(
@@ -753,10 +772,33 @@ impl ProposalCache {
             .map(|(id, state)| (id.clone(), state.clone()))
             .collect();
 
-        // Ensure deterministic posting order: lowest nonce first.
-        ready.sort_by_key(|(_, state)| state.proposal.nonce);
+        // A quorum for two different deposits at one nonce is a divergence
+        // requiring reconciliation, not a race to choose one by hash-map order.
+        ready.sort_by_key(|(_, state)| (state.proposal.nonce, state.proposal_hash));
+        if ready.windows(2).any(|pair| {
+            pair[0].1.proposal.nonce == pair[1].1.proposal.nonce
+                && pair[0].1.proposal_hash != pair[1].1.proposal_hash
+        }) {
+            return Err("conflicting ready deposit proposals share a nonce".to_string());
+        }
 
         Ok(ready)
+    }
+
+    /// Proposals that still need an on-chain settlement check, including
+    /// proposals whose signatures have not yet reached the posting threshold.
+    pub fn unconfirmed_proposals(&self) -> Result<Vec<(DepositId, ProposalState)>, String> {
+        let cache = self
+            .inner
+            .read()
+            .map_err(|e| format!("Lock poisoned: {}", e))?;
+        let mut proposals: Vec<_> = cache
+            .iter()
+            .filter(|(_, state)| state.status != ProposalStatus::Confirmed)
+            .map(|(id, state)| (id.clone(), state.clone()))
+            .collect();
+        proposals.sort_by_key(|(_, state)| (state.proposal.nonce, state.proposal_hash));
+        Ok(proposals)
     }
 
     /// Get the lowest nonce among proposals that have been Failed for longer than the timeout.
@@ -797,10 +839,20 @@ impl ProposalCache {
             .read()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
 
-        Ok(cache
+        let mut matches = cache
             .iter()
-            .find(|(_, state)| state.proposal.nonce == nonce)
-            .map(|(id, state)| (id.clone(), state.clone())))
+            .filter(|(_, state)| state.proposal.nonce == nonce);
+        let first = matches
+            .next()
+            .map(|(id, state)| (id.clone(), state.clone()));
+        if matches.any(|(_, state)| {
+            first
+                .as_ref()
+                .is_some_and(|(_, first)| first.proposal_hash != state.proposal_hash)
+        }) {
+            return Err(format!("conflicting deposit proposals at nonce {nonce}"));
+        }
+        Ok(first)
     }
 
     /// Check if a specific node has signed this deposit.
@@ -840,6 +892,10 @@ mod tests {
     use super::*;
     use crate::shared::types::{zero_tip5_hash, EthAddress};
 
+    fn test_domain() -> DepositDomain {
+        DepositDomain::new(8454, Address::from([0x11; 20]))
+    }
+
     fn test_proposal() -> NockDepositRequestData {
         NockDepositRequestData {
             tx_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
@@ -857,9 +913,116 @@ mod tests {
     }
 
     #[test]
+    fn production_cache_rejects_other_deployment_hashes() {
+        let proposal = test_proposal();
+        let deposit_id = DepositId::from_effect_payload(&proposal);
+        let domain = DepositDomain::new(8453, Address::from([0x11; 20]));
+        let cache = ProposalCache::new_for_deployment(domain);
+        let domain_hash = proposal.compute_domain_proposal_hash(domain);
+        assert_eq!(cache.compute_proposal_hash(&proposal), domain_hash);
+        assert_ne!(
+            proposal.compute_domain_proposal_hash(test_domain()),
+            domain_hash
+        );
+
+        let signed = |proposal_hash| SignatureData {
+            signer_address: Address::ZERO,
+            signature: vec![1; 65],
+            proposal_hash,
+            is_mine: false,
+        };
+        assert!(cache
+            .add_signature(
+                &deposit_id,
+                signed(proposal.compute_domain_proposal_hash(test_domain())),
+                Some(proposal.clone()),
+                mock_verify,
+            )
+            .is_err());
+        assert!(cache
+            .add_signature(
+                &deposit_id,
+                signed(proposal.compute_domain_proposal_hash(DepositDomain::new(
+                    8453,
+                    Address::from([0x22; 20]),
+                ))),
+                Some(proposal.clone()),
+                mock_verify,
+            )
+            .is_err());
+        assert_eq!(
+            cache
+                .add_signature(
+                    &deposit_id,
+                    signed(domain_hash),
+                    Some(proposal),
+                    mock_verify
+                )
+                .unwrap(),
+            SignatureAddResult::Added
+        );
+    }
+
+    #[test]
+    fn pending_signatures_require_verification_and_are_bounded() {
+        let cache = ProposalCache::new_for_deployment(test_domain());
+        let hash = [7u8; 32];
+        let signature = SignatureData {
+            signer_address: Address::ZERO,
+            signature: vec![1; 65],
+            proposal_hash: hash,
+            is_mine: false,
+        };
+        let first_id = DepositId::from_effect_payload(&test_proposal());
+
+        assert!(cache
+            .add_signature(&first_id, signature.clone(), None, |_, _| None)
+            .is_err());
+        assert_eq!(cache.metrics_snapshot().unwrap().pending_signature_total, 0);
+        assert_eq!(
+            cache
+                .add_signature(&first_id, signature.clone(), None, mock_verify)
+                .unwrap(),
+            SignatureAddResult::Added
+        );
+        assert_eq!(
+            cache
+                .add_signature(&first_id, signature.clone(), None, mock_verify)
+                .unwrap(),
+            SignatureAddResult::Duplicate
+        );
+
+        for i in 1..MAX_PENDING_DEPOSITS {
+            let mut id = first_id.clone();
+            id.as_of = Tip5Hash([Belt(i as u64 + 1); 5]);
+            assert_eq!(
+                cache
+                    .add_signature(&id, signature.clone(), None, mock_verify)
+                    .unwrap(),
+                SignatureAddResult::Added
+            );
+        }
+        assert_eq!(
+            cache
+                .metrics_snapshot()
+                .unwrap()
+                .pending_signature_deposit_count,
+            MAX_PENDING_DEPOSITS
+        );
+        let mut overflow_id = first_id;
+        overflow_id.as_of = Tip5Hash([Belt(MAX_PENDING_DEPOSITS as u64 + 1); 5]);
+        assert!(cache
+            .add_signature(&overflow_id, signature, None, mock_verify)
+            .is_err());
+    }
+
+    #[test]
     fn test_proposal_state_new() {
         let proposal = test_proposal();
-        let state = ProposalState::new(proposal.clone());
+        let state = ProposalState::new_with_hash(
+            proposal.clone(),
+            proposal.compute_domain_proposal_hash(test_domain()),
+        );
         assert_eq!(state.status, ProposalStatus::Collecting);
         assert!(state.my_signature.is_none());
         assert_eq!(state.peer_signatures.len(), 0);
@@ -869,7 +1032,10 @@ mod tests {
     #[test]
     fn test_proposal_state_threshold() {
         let proposal = test_proposal();
-        let mut state = ProposalState::new(proposal);
+        let mut state = ProposalState::new_with_hash(
+            proposal.clone(),
+            proposal.compute_domain_proposal_hash(test_domain()),
+        );
 
         // Add own signature
         state.my_signature = Some(vec![1, 2, 3]);
@@ -889,9 +1055,9 @@ mod tests {
 
     #[test]
     fn test_cache_add_signature() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add first signature (ours)
@@ -948,9 +1114,9 @@ mod tests {
 
     #[test]
     fn test_cache_duplicate_signature() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add first signature
@@ -987,9 +1153,9 @@ mod tests {
 
     #[test]
     fn test_cache_get_signatures_for_posting() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add enough signatures to reach threshold
@@ -1041,9 +1207,9 @@ mod tests {
 
     #[test]
     fn test_cache_status_transitions() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add proposal
@@ -1074,9 +1240,9 @@ mod tests {
 
     #[test]
     fn test_cache_gc() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add and confirm a proposal
@@ -1102,16 +1268,73 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_nonce_preserves_both_signature_sets_and_blocks_ambiguous_posting() {
+        let cache = ProposalCache::new_for_deployment(test_domain());
+        let first = test_proposal();
+        let mut second = first.clone();
+        second.as_of = Tip5Hash([Belt(99); 5]);
+        let first_id = DepositId::from_effect_payload(&first);
+        let second_id = DepositId::from_effect_payload(&second);
+        assert_ne!(first_id, second_id);
+        for (id, proposal) in [(&first_id, first), (&second_id, second)] {
+            let hash = cache.compute_proposal_hash(&proposal);
+            assert_eq!(
+                cache
+                    .add_signature(
+                        id,
+                        SignatureData {
+                            signer_address: Address::ZERO,
+                            signature: vec![1; 65],
+                            proposal_hash: hash,
+                            is_mine: true,
+                        },
+                        Some(proposal),
+                        mock_verify,
+                    )
+                    .unwrap(),
+                SignatureAddResult::Added
+            );
+        }
+        assert!(cache
+            .get_state(&first_id)
+            .unwrap()
+            .unwrap()
+            .my_signature
+            .is_some());
+        assert!(cache
+            .get_state(&second_id)
+            .unwrap()
+            .unwrap()
+            .my_signature
+            .is_some());
+        assert!(cache.get_proposal_by_nonce(1).is_err());
+
+        {
+            let mut states = cache.inner.write().unwrap();
+            for state in states.values_mut() {
+                state
+                    .peer_signatures
+                    .insert(Address::from([1u8; 20]), vec![2; 65]);
+                state
+                    .peer_signatures
+                    .insert(Address::from([2u8; 20]), vec![3; 65]);
+                state.status = ProposalStatus::Ready;
+            }
+        }
+        assert!(cache.ready_proposals().is_err());
+    }
+
+    #[test]
     fn test_cache_status_counts() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
 
         // Add multiple proposals in different states
-        // Each needs a unique nonce to avoid eviction (same nonce + different hash triggers eviction)
+        // Distinct nonces keep this count fixture independent of conflict handling.
         for i in 0..3 {
             let mut proposal = test_proposal();
             proposal.as_of = Tip5Hash([Belt(i as u64); 5]);
             proposal.nonce = i as u64 + 1;
-            let proposal_hash = proposal.compute_proposal_hash();
+            let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
             let deposit_id = DepositId::from_effect_payload(&proposal);
             cache
                 .add_signature(
@@ -1134,9 +1357,9 @@ mod tests {
 
     #[test]
     fn test_has_signature() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         let addr1 = Address::from([1u8; 20]);
@@ -1187,9 +1410,9 @@ mod tests {
 
     #[test]
     fn test_is_known() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Not known initially
@@ -1216,9 +1439,9 @@ mod tests {
 
     #[test]
     fn test_is_confirmed() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Not confirmed initially
@@ -1246,9 +1469,9 @@ mod tests {
 
     #[test]
     fn test_reject_signature_when_confirmed() {
-        let cache = ProposalCache::new();
+        let cache = ProposalCache::new_for_deployment(test_domain());
         let proposal = test_proposal();
-        let proposal_hash = proposal.compute_proposal_hash();
+        let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
         let deposit_id = DepositId::from_effect_payload(&proposal);
 
         // Add first signature
@@ -1285,5 +1508,24 @@ mod tests {
             .unwrap();
 
         assert_eq!(result, SignatureAddResult::Stale);
+    }
+
+    #[test]
+    fn pending_signature_without_proposal_must_verify_before_caching() {
+        let cache = ProposalCache::new_for_deployment(test_domain());
+        let proposal = test_proposal();
+        let deposit_id = DepositId::from_effect_payload(&proposal);
+        let unverified = SignatureData {
+            signer_address: Address::ZERO,
+            signature: vec![0xde; 65],
+            proposal_hash: [0xaa; 32],
+            is_mine: false,
+        };
+
+        let result = cache.add_signature(&deposit_id, unverified, None, |_, _| None);
+        assert!(
+            result.is_err(),
+            "pending signature for unknown proposal must fail signature verification before entering cache"
+        );
     }
 }

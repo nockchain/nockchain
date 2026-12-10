@@ -871,7 +871,9 @@ async fn main() -> Result<(), BridgeError> {
     info!("Base bridge and signer initialized successfully");
 
     // Create proposal cache for signature aggregation
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(
+        base_bridge.deposit_domain(),
+    ));
 
     let confirmed_snapshot_service = Arc::new(
         BridgeNoteSnapshotService::new_private(
@@ -889,6 +891,8 @@ async fn main() -> Result<(), BridgeError> {
     let withdrawal_node_eth_addresses = extract_bridge_node_eth_addresses(&node_config);
     let withdrawal_sequencer_client = Arc::new(GrpcWithdrawalSequencerClient::new(
         config_toml.nockchain_sequencer_api_address()?,
+        node_config.node_id,
+        bridge_signer.clone(),
     ));
 
     // Create peers, health state, and bridge status BEFORE ingress spawn
@@ -1000,6 +1004,7 @@ async fn main() -> Result<(), BridgeError> {
         bridge_status.clone(),
         peers.clone(),
         node_config.node_id,
+        bridge_signer.clone(),
     );
     app.add_io_driver(stop_driver).await;
 

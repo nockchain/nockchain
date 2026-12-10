@@ -157,6 +157,7 @@ pub fn create_stop_driver(
     bridge_status: BridgeStatus,
     peers: Vec<crate::observability::health::PeerEndpoint>,
     self_node_id: u64,
+    signer: Arc<crate::shared::signing::BridgeSigner>,
 ) -> nockapp::driver::IODriverFn {
     use nockapp::driver::{make_driver, NockAppHandle};
     use noun_serde::NounDecode;
@@ -171,6 +172,7 @@ pub fn create_stop_driver(
         let stop_controller = stop_controller.clone();
         let bridge_status = bridge_status.clone();
         let peers = peers.clone();
+        let signer = signer.clone();
 
         async move {
             loop {
@@ -232,9 +234,10 @@ pub fn create_stop_driver(
                     last_nock_hash: Some(data.last.nock.nock_hash.to_be_limb_bytes().to_vec()),
                     last_nock_height: Some(data.last.nock.height),
                     timestamp,
+                    signature: Vec::new(),
                 };
 
-                spawn_broadcast_stop_to_peers(&peers, msg, "bridge.stop");
+                spawn_broadcast_stop_to_peers(&peers, msg, signer.clone(), "bridge.stop");
             }
         }
     })

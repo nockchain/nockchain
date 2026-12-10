@@ -19,7 +19,7 @@ use bridge::deposit::signing::{
     signing_tick_once, SigningLocalStopMode, SigningTickConfig, SigningTickContext,
     SigningTickControl, SigningTickInput, SigningTickNodeState, SigningTickPorts, SigningTickState,
 };
-use bridge::deposit::types::{DepositId, DepositSubmission, NockDepositRequestData};
+use bridge::deposit::types::{DepositDomain, DepositId, DepositSubmission, NockDepositRequestData};
 use bridge::observability::health::SharedHealthState;
 use bridge::observability::status::{BridgeStatus, BridgeStatusState};
 use bridge::shared::config::NonceEpochConfig;
@@ -37,6 +37,10 @@ use nockchain_math::belt::Belt;
 use nockchain_types::tx_engine::common::Hash as NockPkh;
 use nockchain_types::v1::Name;
 use tempfile::TempDir;
+
+fn test_domain() -> DepositDomain {
+    DepositDomain::new(8454, Address::from([0x11; 20]))
+}
 
 const TEST_PRIVATE_KEY: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
 
@@ -245,7 +249,7 @@ fn sample_proposal(nonce: u64) -> NockDepositRequestData {
 fn seed_ready_proposal(cache: &ProposalCache, nonce: u64) -> DepositId {
     let mut proposal = sample_proposal(nonce);
     proposal.as_of = Tip5Hash([Belt(10_000 + nonce), Belt(0), Belt(0), Belt(0), Belt(0)]);
-    let proposal_hash = proposal.compute_proposal_hash();
+    let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
     let deposit_id = DepositId::from_effect_payload(&proposal);
 
     let signer1 = Address::from([1u8; 20]);
@@ -303,7 +307,7 @@ fn seed_collecting_proposal_with_my_signature(
     signer_address: Address,
 ) -> DepositId {
     let proposal = sample_proposal(1);
-    let proposal_hash = proposal.compute_proposal_hash();
+    let proposal_hash = proposal.compute_domain_proposal_hash(test_domain());
     let deposit_id = DepositId::from_effect_payload(&proposal);
 
     cache
@@ -366,7 +370,7 @@ async fn seed_deposit_log_from_proposal(log: &DepositLog, proposal: &NockDeposit
 
 #[tokio::test]
 async fn posting_tick_not_my_turn_skips_submit_without_sleep() {
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let deposit_id = seed_ready_proposal(&proposal_cache, 1);
     let base_contract = Arc::new(CountingBaseContract::with_last_nonce(0));
     let status_state = BridgeStatusState::new();
@@ -397,8 +401,91 @@ async fn posting_tick_not_my_turn_skips_submit_without_sleep() {
 }
 
 #[tokio::test]
+async fn posting_tick_does_not_infer_settlement_from_nonce_cursor() {
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
+    let deposit_id = seed_ready_proposal(&proposal_cache, 1);
+    let base_contract = Arc::new(CountingBaseContract::with_last_nonce(2));
+    base_contract.script_processed_responses([Ok(false)]);
+    let context = PostingTickContext::new(
+        PostingTickPorts::new(proposal_cache.clone(), base_contract.clone()),
+        PostingTickNodeState::new(test_node_config(0)),
+        PostingTickControl::new(test_bridge_status(), BridgeStatusState::new()),
+        PostingTickConfig::new(0),
+    );
+
+    let outcome = posting_tick_once(
+        &context,
+        &mut PostingTickState::default(),
+        PostingTickInput {
+            now: SystemTime::now(),
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.submitted, 0);
+    assert_eq!(base_contract.is_processed_calls(), 1);
+    assert_eq!(base_contract.submit_calls(), 0);
+    assert!(!proposal_cache.is_confirmed(&deposit_id));
+}
+
+#[tokio::test]
+async fn posting_tick_confirms_old_nonce_only_after_chain_receipt_check() {
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
+    let deposit_id = seed_ready_proposal(&proposal_cache, 1);
+    let base_contract = Arc::new(CountingBaseContract::with_last_nonce(2));
+    base_contract.script_processed_responses([Ok(true)]);
+    let context = PostingTickContext::new(
+        PostingTickPorts::new(proposal_cache.clone(), base_contract.clone()),
+        PostingTickNodeState::new(test_node_config(0)),
+        PostingTickControl::new(test_bridge_status(), BridgeStatusState::new()),
+        PostingTickConfig::new(0),
+    );
+
+    let outcome = posting_tick_once(
+        &context,
+        &mut PostingTickState::default(),
+        PostingTickInput {
+            now: SystemTime::now(),
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.submitted, 0);
+    assert_eq!(base_contract.is_processed_calls(), 1);
+    assert!(proposal_cache.is_confirmed(&deposit_id));
+}
+
+#[tokio::test]
+async fn posting_tick_reconciles_collecting_proposal_without_peer_trust() {
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
+    let deposit_id =
+        seed_collecting_proposal_with_my_signature(&proposal_cache, Address::from([1u8; 20]));
+    let base_contract = Arc::new(CountingBaseContract::with_last_nonce(1));
+    base_contract.script_processed_responses([Ok(true)]);
+    let context = PostingTickContext::new(
+        PostingTickPorts::new(proposal_cache.clone(), base_contract.clone()),
+        PostingTickNodeState::new(test_node_config(0)),
+        PostingTickControl::new(test_bridge_status(), BridgeStatusState::new()),
+        PostingTickConfig::new(0),
+    );
+
+    let outcome = posting_tick_once(
+        &context,
+        &mut PostingTickState::default(),
+        PostingTickInput {
+            now: SystemTime::now(),
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.submitted, 0);
+    assert_eq!(base_contract.is_processed_calls(), 1);
+    assert!(proposal_cache.is_confirmed(&deposit_id));
+}
+
+#[tokio::test]
 async fn posting_tick_failover_zero_submits_without_sleep() {
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let deposit_id = seed_ready_proposal(&proposal_cache, 1);
     let base_contract = Arc::new(CountingBaseContract::with_last_nonce(0));
     let status_state = BridgeStatusState::new();
@@ -430,7 +517,7 @@ async fn posting_tick_failover_zero_submits_without_sleep() {
 
 #[tokio::test]
 async fn posting_tick_replay_submits_ready_proposals_in_nonce_order() {
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let deposit_id_1 = seed_ready_proposal(&proposal_cache, 1);
     let deposit_id_2 = seed_ready_proposal(&proposal_cache, 2);
     let base_contract = Arc::new(CountingBaseContract::with_last_nonce(0));
@@ -515,7 +602,7 @@ async fn signing_tick_without_tip_skips_chain_nonce_query() {
         start_height: 1,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );
@@ -571,7 +658,7 @@ async fn signing_tick_regossip_collecting_my_signature_with_tip() {
         start_height: 1,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );
@@ -633,7 +720,7 @@ async fn signing_tick_replay_waits_then_signs_then_skips_already_signed() {
         start_height: 1,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );
@@ -734,7 +821,7 @@ async fn signing_tick_nonce_query_error_returns_without_actions() {
         start_height: 1,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );
@@ -790,7 +877,7 @@ async fn signing_tick_nonce_epoch_mismatch_triggers_local_stop_without_runtime_p
         start_height: 1,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );
@@ -849,7 +936,7 @@ async fn signing_tick_sqlite_count_error_triggers_local_stop_without_runtime_pee
         start_height: u64::MAX,
         start_tx_id: None,
     };
-    let proposal_cache = Arc::new(ProposalCache::new());
+    let proposal_cache = Arc::new(ProposalCache::new_for_deployment(test_domain()));
     let signer = Arc::new(
         BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
     );

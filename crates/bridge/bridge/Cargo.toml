@@ -73,6 +73,7 @@ tracing-subscriber.workspace = true
 tracing-tracy.workspace = true
 wallet-tx-builder.workspace = true
 zkvm-jetpack.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
