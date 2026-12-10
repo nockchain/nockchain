@@ -864,9 +864,9 @@ pub struct NodeInfo {
     pub nock_pkh: NockPkh,
 }
 
-/// Decodes a Hoon `(list nock-deposit-request)` element-by-element so a single
-/// malformed (>160-bit) or zero-address EVM recipient does not discard honest
-/// deposits in the same block or abort boot replay.
+/// Skips invalid EVM recipients without losing other deposits in the batch.
+/// Any other decoding error is a malformed kernel response, even when the
+/// same entry also has an invalid recipient.
 fn decode_valid_nock_deposit_request_list(
     list_noun: &Noun,
     space: &nockvm::noun::NounSpace,
@@ -874,22 +874,42 @@ fn decode_valid_nock_deposit_request_list(
     let mut requests = Vec::new();
     let mut cur = list_noun.in_space(space);
     while let Ok(cell) = cur.as_cell() {
-        let head = cell.head().noun();
-        match NockDepositRequestKernelData::from_noun(&head, space) {
-            Ok(req) if req.recipient == EthAddress::ZERO => {
+        let entry = cell.head().as_cell()?;
+        let tx_id = Tip5Hash::from_noun(&entry.head().noun(), space)?;
+        let entry = entry.tail().as_cell()?;
+        let name = Name::from_noun(&entry.head().noun(), space)?;
+        let entry = entry.tail().as_cell()?;
+        let recipient_noun = entry.head();
+        let entry = entry.tail().as_cell()?;
+        let amount = u64::from_noun(&entry.head().noun(), space)?;
+        let entry = entry.tail().as_cell()?;
+        let block_height = u64::from_noun(&entry.head().noun(), space)?;
+        let as_of = Tip5Hash::from_noun(&entry.tail().noun(), space)?;
+
+        match EthAddress::from_noun(&recipient_noun.noun(), space) {
+            Ok(EthAddress::ZERO) => {
                 tracing::warn!(
                     target: "bridge.propose",
-                    block_height = req.block_height,
-                    tx_id = %req.tx_id.to_base58(),
+                    block_height,
+                    tx_id = %tx_id.to_base58(),
                     "skipping deposit request with zero EVM recipient address"
                 );
             }
-            Ok(req) => requests.push(req),
+            Ok(recipient) => requests.push(NockDepositRequestKernelData {
+                tx_id,
+                name,
+                recipient,
+                amount,
+                block_height,
+                as_of,
+            }),
             Err(err) => {
                 tracing::warn!(
                     target: "bridge.propose",
+                    block_height,
+                    tx_id = %tx_id.to_base58(),
                     error = %err,
-                    "skipping malformed deposit request entry without dropping remaining block deposits"
+                    "skipping deposit request with malformed EVM recipient address"
                 );
             }
         }
@@ -3041,6 +3061,10 @@ mod tests {
         let atom_21 = nockvm::noun::Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
         let req_bad_21 = make_raw_req(&mut allocator, 500, atom_21);
 
+        let cell_recipient =
+            nockvm::noun::T(&mut allocator, &[nockvm::noun::D(1), nockvm::noun::D(2)]);
+        let req_cell_recipient = make_raw_req(&mut allocator, 600, cell_recipient);
+
         let list = nockvm::noun::T(
             &mut allocator,
             &[
@@ -3049,6 +3073,7 @@ mod tests {
                 req_valid_19,
                 req_zero_20,
                 req_bad_21,
+                req_cell_recipient,
                 nockvm::noun::D(0),
             ],
         );
@@ -3063,5 +3088,55 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].recipient, EthAddress([0xaa; 20]));
         assert_eq!(requests[1].recipient, EthAddress(expected_19));
+    }
+
+    #[test]
+    fn deposit_effect_and_replay_reject_structural_entry_mismatches() {
+        use nockvm::ext::AtomExt;
+        use nockvm::noun::{Atom, D, T};
+
+        let mut allocator: NounSlab<NockJammer> = NounSlab::new();
+        let tag = Atom::from_bytes(&mut allocator, b"commit-nock-deposits").as_noun();
+        let oversized = Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
+        let valid_recipient = EthAddress([0xaa; 20]).to_noun(&mut allocator);
+        let tx_id = Tip5Hash([Belt(11); 5]).to_noun(&mut allocator);
+        let name =
+            Name::new(Tip5Hash([Belt(12); 5]), Tip5Hash([Belt(13); 5])).to_noun(&mut allocator);
+        let as_of = Tip5Hash([Belt(14); 5]).to_noun(&mut allocator);
+        let valid_fields = [tx_id, name, valid_recipient, D(100_000), D(50_000), as_of];
+        let valid_entry = T(&mut allocator, &valid_fields);
+        let invalid_atom = T(&mut allocator, &[D(1), D(2)]);
+
+        for recipient in [valid_recipient, D(0), oversized] {
+            for (field, malformed) in [
+                (0, D(0)),
+                (1, D(0)),
+                (3, invalid_atom),
+                (4, invalid_atom),
+                (5, D(0)),
+                (6, D(0)), // Entry is not a tuple at all.
+            ] {
+                let mut fields = valid_fields;
+                fields[2] = recipient;
+                let invalid_entry = if field == fields.len() {
+                    malformed
+                } else {
+                    fields[field] = malformed;
+                    T(&mut allocator, &fields)
+                };
+                let list = T(&mut allocator, &[valid_entry, invalid_entry, D(0)]);
+                let effect = T(&mut allocator, &[D(0), tag, list]);
+                let peek = T(&mut allocator, &[D(0), D(0), list]);
+                let space = allocator.noun_space();
+                assert!(
+                    BridgeEffect::from_noun(&effect, &space).is_err(),
+                    "commit effect accepted structural mismatch at field {field}"
+                );
+                assert!(
+                    NockDepositRequestsPeek::from_noun(&peek, &space).is_err(),
+                    "boot replay accepted structural mismatch at field {field}"
+                );
+            }
+        }
     }
 }
