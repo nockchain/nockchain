@@ -64,6 +64,19 @@ pub fn create_grpc_wire() -> Wire {
     }
 }
 
+/// Create a gRPC wire tagged for unauthenticated public gRPC transaction
+/// submissions so the kernel does not treat public resends as local operator
+/// re-broadcast requests.
+pub fn create_public_grpc_wire() -> Wire {
+    Wire {
+        source: "grpc".to_string(),
+        version: 1,
+        tags: vec![WireTag {
+            value: Some(wire_tag::Value::Text("public".to_string())),
+        }],
+    }
+}
+
 /// Create a system wire for system operations
 pub fn create_system_wire() -> Wire {
     Wire {

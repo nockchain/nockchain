@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Instant;
@@ -15,9 +15,9 @@ use nockchain_libp2p_io::peer_stats::{
     PeerStatsEntry as TransportPeerStatsEntry, PeerStatsRegistry as TransportPeerStatsRegistry,
 };
 use nockchain_types::tx_engine::{v0, v1};
-use nockvm::noun::{NounAllocator, SIG};
+use nockvm::noun::{NounAllocator, NounHandle, SIG};
 use noun_serde::{NounDecode, NounEncode};
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 use tokio::time::{self, Duration};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
@@ -50,7 +50,7 @@ use crate::v2::pagination::{
     decode_cursor_address, decode_cursor_first_name, PageCursorAddress, PageCursorFirstName,
     PageKeyAddress, PageKeyFirstName,
 };
-use crate::wire_conversion::{create_grpc_wire, grpc_wire_to_nockapp};
+use crate::wire_conversion::{create_public_grpc_wire, grpc_wire_to_nockapp};
 
 const DEFAULT_HEAVIEST_CHAIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_BLOCK_EXPLORER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -193,6 +193,159 @@ impl BalanceHandle for NockAppBalanceHandle {
     }
 }
 
+type SendTxKey = [u8; blake3::OUT_LEN];
+type SendTxOutcome = Option<WalletSendTransactionResponse>;
+
+/// Hash the complete raw transaction noun, independently of protobuf ordering and atom storage.
+fn send_tx_body_key(noun: NounHandle<'_>) -> SendTxKey {
+    let mut hasher = blake3::Hasher::new();
+    let mut stack = vec![noun];
+    while let Some(node) = stack.pop() {
+        if let Some(cell) = node.cell() {
+            hasher.update(&[1]);
+            let (head, tail) = cell.head_tail();
+            stack.push(tail);
+            stack.push(head);
+        } else {
+            let atom = node.atom().expect("raw transaction noun atom");
+            // NockVM atom storage is little-endian. Omit high zero bytes, and prefix
+            // the remaining bytes with an atom tag and their length.
+            let bytes = atom.as_ne_bytes();
+            let len = bytes
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |i| i + 1);
+            let mut frame = [0; 9];
+            frame[1..].copy_from_slice(&(len as u64).to_le_bytes());
+            hasher.update(&frame);
+            hasher.update(&bytes[..len]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Default)]
+struct SendTxCooldownState {
+    in_flight: HashMap<SendTxKey, Option<watch::Sender<SendTxOutcome>>>,
+    acknowledged: HashMap<SendTxKey, Acknowledged>,
+    ack_order: VecDeque<(SendTxKey, time::Instant)>,
+}
+
+impl SendTxCooldownState {
+    fn expire_acks(&mut self, now: time::Instant) {
+        while let Some(&(key, completed_at)) = self.ack_order.front() {
+            if now.duration_since(completed_at) < SendTxCooldown::COOLDOWN {
+                break;
+            }
+            self.ack_order.pop_front();
+            self.acknowledged.remove(&key);
+        }
+    }
+
+    fn cache_ack(&mut self, key: SendTxKey, ack: Acknowledged) {
+        // Timestamp under the same lock that orders the FIFO.
+        let now = time::Instant::now();
+        self.expire_acks(now);
+        if self.acknowledged.len() == SendTxCooldown::MAX_ENTRIES {
+            let (oldest, _) = self.ack_order.pop_front().expect("full send_tx Ack FIFO");
+            self.acknowledged.remove(&oldest);
+        }
+        self.acknowledged.insert(key, ack);
+        self.ack_order.push_back((key, now));
+    }
+}
+
+/// Coalesce identical public submissions and suppress rapid resends of acknowledged bodies.
+#[derive(Clone, Default)]
+struct SendTxCooldown {
+    state: Arc<StdMutex<SendTxCooldownState>>,
+}
+
+enum SendTxAdmission<'a> {
+    Cached(Acknowledged),
+    Follower(watch::Receiver<SendTxOutcome>),
+    Leader(SendTxClaim<'a>),
+}
+
+impl SendTxCooldown {
+    const COOLDOWN: Duration = Duration::from_secs(60);
+    // Bound pending and completed entries independently so failed submissions cannot evict Acks.
+    const MAX_ENTRIES: usize = 16_384;
+
+    fn acquire(&self, key: SendTxKey) -> std::result::Result<SendTxAdmission<'_>, Status> {
+        let mut state = self.state.lock().expect("send_tx cooldown mutex poisoned");
+        state.expire_acks(time::Instant::now());
+        if let Some(&ack) = state.acknowledged.get(&key) {
+            return Ok(SendTxAdmission::Cached(ack));
+        }
+        if let Some(pending) = state.in_flight.get_mut(&key) {
+            let receiver = match pending {
+                Some(sender) => sender.subscribe(),
+                None => {
+                    // Allocate a response channel only when the first follower arrives.
+                    let (sender, receiver) = watch::channel(None);
+                    *pending = Some(sender);
+                    receiver
+                }
+            };
+            return Ok(SendTxAdmission::Follower(receiver));
+        }
+        if state.in_flight.len() == Self::MAX_ENTRIES {
+            return Err(Status::resource_exhausted(
+                "too many active transaction submissions",
+            ));
+        }
+        state.in_flight.insert(key, None);
+        Ok(SendTxAdmission::Leader(SendTxClaim {
+            state: Some(&self.state),
+            key,
+        }))
+    }
+}
+
+struct SendTxClaim<'a> {
+    state: Option<&'a StdMutex<SendTxCooldownState>>,
+    key: SendTxKey,
+}
+
+impl SendTxClaim<'_> {
+    fn complete(mut self, response: &WalletSendTransactionResponse) {
+        let pending = {
+            let mut state = self
+                .state
+                .take()
+                .expect("send_tx claim already completed")
+                .lock()
+                .expect("send_tx cooldown mutex poisoned");
+            let pending = state
+                .in_flight
+                .remove(&self.key)
+                .expect("send_tx claim has an in-flight entry");
+            if let Some(wallet_send_transaction_response::Result::Ack(ack)) = &response.result {
+                state.cache_ack(self.key, *ack);
+            }
+            pending
+        };
+        if let Some(sender) = pending.filter(|sender| sender.receiver_count() > 0) {
+            let _ = sender.send(Some(response.clone()));
+        }
+    }
+}
+
+impl Drop for SendTxClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state {
+            let pending = state
+                .lock()
+                .expect("send_tx cooldown mutex poisoned")
+                .in_flight
+                .remove(&self.key);
+            // Closing the channel without a response tells followers to retry.
+            drop(pending);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PublicNockchainGrpcServer {
     handle: Arc<dyn BalanceHandle>,
@@ -203,6 +356,7 @@ pub struct PublicNockchainGrpcServer {
     metrics: Arc<NockchainGrpcApiMetrics>,
     heaviest_chain: Arc<RwLock<Option<HeaviestChainSnapshot>>>,
     balance_inflight: BalanceInflight,
+    send_tx_cooldown: SendTxCooldown,
 }
 
 #[derive(Clone)]
@@ -226,6 +380,7 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            send_tx_cooldown: SendTxCooldown::default(),
         }
     }
 
@@ -242,6 +397,7 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            send_tx_cooldown: SendTxCooldown::default(),
         }
     }
 
@@ -335,6 +491,43 @@ impl PublicNockchainGrpcServer {
             details: None,
         };
         T::from(error_status)
+    }
+
+    async fn poke_wallet_transaction(
+        &self,
+        tx_id: v0::Hash,
+        payload: NounSlab,
+    ) -> WalletSendTransactionResponse {
+        use wallet_send_transaction_response::Result::{Ack, Error};
+
+        let result = match grpc_wire_to_nockapp(&create_public_grpc_wire()) {
+            Ok(wire) => {
+                let observer = transaction_poke_observer(tx_id);
+                let started = Instant::now();
+                let poke_result = self.handle.poke(wire, payload, observer).await;
+                self.metrics
+                    .send_tx_poke_time
+                    .add_timing(&started.elapsed());
+                match poke_result {
+                    Ok(PokeResult::Ack) => Ack(Acknowledged {}),
+                    Ok(PokeResult::Nack) => {
+                        self.metrics.send_tx_error_poke_failed.increment();
+                        Error(self.build_error_response(NockAppGrpcError::PokeFailed))
+                    }
+                    Err(e) => {
+                        self.metrics.send_tx_error_nockapp.increment();
+                        Error(self.build_error_response(NockAppGrpcError::NockApp(e)))
+                    }
+                }
+            }
+            Err(e) => {
+                self.metrics.send_tx_error_internal.increment();
+                Error(self.build_error_response(e))
+            }
+        };
+        WalletSendTransactionResponse {
+            result: Some(result),
+        }
     }
 
     #[tracing::instrument(name = "public_nockchain.peek_heaviest_chain_path", skip(self))]
@@ -1400,6 +1593,8 @@ impl NockchainService for PublicNockchainGrpcServer {
         &self,
         request: Request<WalletSendTransactionRequest>,
     ) -> std::result::Result<Response<WalletSendTransactionResponse>, Status> {
+        use wallet_send_transaction_response::Result::Ack;
+
         let remote_addr = request.remote_addr();
         let x_forwarded_for = request
             .metadata()
@@ -1413,7 +1608,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             "WalletSendTransaction tx_id={:?} client_ip={:?} x_forwarded_for={:?}",
             req.tx_id, remote_addr, x_forwarded_for
         );
-        let tx_id_pb = match req.tx_id.clone() {
+        let tx_id_pb = match req.tx_id {
             Some(id) => id,
             None => {
                 self.metrics
@@ -1432,7 +1627,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let raw_tx_pb = match req.raw_tx.clone() {
+        let raw_tx_pb = match req.raw_tx {
             Some(raw) => raw,
             None => {
                 self.metrics
@@ -1451,7 +1646,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let tx_id_domain: v0::Hash = match tx_id_pb.clone().try_into() {
+        let tx_id_domain: v0::Hash = match tx_id_pb.try_into() {
             Ok(id) => id,
             Err(_) => {
                 self.metrics
@@ -1470,7 +1665,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let raw_tx: v1::RawTx = match raw_tx_pb.clone().try_into() {
+        let raw_tx: v1::RawTx = match raw_tx_pb.try_into() {
             Ok(tx) => tx,
             Err(e) => {
                 self.metrics
@@ -1506,68 +1701,46 @@ impl NockchainService for PublicNockchainGrpcServer {
         }
 
         let mut payload_slab = NounSlab::new();
-        let fact = nockapp::utils::make_tas(&mut payload_slab, "fact").as_noun();
-        let heard_tx = nockapp::utils::make_tas(&mut payload_slab, "heard-tx").as_noun();
-        let zero = nockvm::noun::D(0);
         let raw_noun = raw_tx.to_noun(&mut payload_slab);
-        let heard_cell = nockvm::noun::T(&mut payload_slab, &[heard_tx, raw_noun]);
-        let cause = nockvm::noun::T(&mut payload_slab, &[fact, zero, heard_cell]);
-        payload_slab.set_root(cause);
-
-        let wire = match grpc_wire_to_nockapp(&create_grpc_wire()) {
-            Ok(w) => w,
-            Err(e) => {
-                let err = self.build_error_response::<ErrorStatus>(e);
-                self.metrics.send_tx_error_internal.increment();
-                return timed_return(
-                    &metrics.send_tx_error,
-                    request_start,
-                    Ok(Response::new(WalletSendTransactionResponse {
-                        result: Some(wallet_send_transaction_response::Result::Error(err)),
-                    })),
-                );
+        drop(raw_tx);
+        let key = send_tx_body_key(raw_noun.in_space(&payload_slab.noun_space()));
+        let response = match self.send_tx_cooldown.acquire(key) {
+            Ok(SendTxAdmission::Cached(ack)) => Ok(WalletSendTransactionResponse {
+                result: Some(Ack(ack)),
+            }),
+            Ok(SendTxAdmission::Follower(mut pending)) => {
+                drop(payload_slab);
+                pending
+                    .wait_for(Option::is_some)
+                    .await
+                    .map(|response| {
+                        response
+                            .as_ref()
+                            .expect("send_tx response is ready")
+                            .clone()
+                    })
+                    .map_err(|_| Status::unavailable("transaction submission was cancelled; retry"))
             }
+            Ok(SendTxAdmission::Leader(claim)) => {
+                let fact = nockapp::utils::make_tas(&mut payload_slab, "fact").as_noun();
+                let heard_tx = nockapp::utils::make_tas(&mut payload_slab, "heard-tx").as_noun();
+                let heard_cell = nockvm::noun::T(&mut payload_slab, &[heard_tx, raw_noun]);
+                let cause = nockvm::noun::T(&mut payload_slab, &[fact, SIG, heard_cell]);
+                payload_slab.set_root(cause);
+
+                let response = self
+                    .poke_wallet_transaction(tx_id_domain, payload_slab)
+                    .await;
+                claim.complete(&response);
+                Ok(response)
+            }
+            Err(status) => Err(status),
         };
-
-        let observer = transaction_poke_observer(tx_id_domain);
-        let started_poke = Instant::now();
-        let poke_result = self.handle.poke(wire, payload_slab, observer).await;
-        metrics
-            .send_tx_poke_time
-            .add_timing(&started_poke.elapsed());
-        match poke_result {
-            Ok(nockapp::driver::PokeResult::Ack) => timed_return(
-                &metrics.send_tx_success,
-                request_start,
-                Ok(Response::new(WalletSendTransactionResponse {
-                    result: Some(wallet_send_transaction_response::Result::Ack(
-                        Acknowledged {},
-                    )),
-                })),
-            ),
-            Ok(nockapp::driver::PokeResult::Nack) => {
-                self.metrics.send_tx_error_poke_failed.increment();
-                let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::PokeFailed);
-                timed_return(
-                    &metrics.send_tx_error,
-                    request_start,
-                    Ok(Response::new(WalletSendTransactionResponse {
-                        result: Some(wallet_send_transaction_response::Result::Error(err)),
-                    })),
-                )
-            }
-            Err(e) => {
-                self.metrics.send_tx_error_nockapp.increment();
-                let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::NockApp(e));
-                timed_return(
-                    &metrics.send_tx_error,
-                    request_start,
-                    Ok(Response::new(WalletSendTransactionResponse {
-                        result: Some(wallet_send_transaction_response::Result::Error(err)),
-                    })),
-                )
-            }
-        }
+        let metric = match &response {
+            Ok(response) if matches!(&response.result, Some(Ack(_))) => &metrics.send_tx_success,
+            _ => &metrics.send_tx_error,
+        };
+        timed_return(metric, request_start, response.map(Response::new))
     }
 
     async fn transaction_accepted(
@@ -2198,6 +2371,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    use futures::FutureExt;
     use nockapp_grpc_proto::pb::common::v1::Base58Hash;
     use nockchain_libp2p_io::peer_stats::{
         PeerReqResGeneration as TransportPeerReqResGeneration,
@@ -2206,6 +2380,7 @@ mod tests {
     };
     use nockchain_math::crypto::cheetah::A_GEN;
     use nockchain_types::v1::Hash;
+    use tokio::sync::{mpsc, oneshot};
     use tracing_subscriber::prelude::*;
 
     use super::*;
@@ -3725,5 +3900,352 @@ mod tests {
         let noun = Some(Some(update.clone())).to_noun(&mut slab);
         slab.set_root(noun);
         slab
+    }
+
+    fn wallet_send_request(spends: Vec<(v1::Name, v1::Spend)>) -> WalletSendTransactionRequest {
+        let tx_id = v1::Hash::from_limbs(&[11, 22, 33, 44, 55]);
+        let raw_tx = v1::RawTx {
+            version: v1::Version::V1,
+            id: tx_id.clone(),
+            spends: v1::Spends(spends),
+        };
+        WalletSendTransactionRequest {
+            tx_id: Some(tx_id.into()),
+            raw_tx: Some(raw_tx.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_tags_public_wire_and_coalesces_rapid_resends() {
+        struct RecordingPokeHandle {
+            wires: StdMutex<Vec<WireRepr>>,
+        }
+
+        #[async_trait]
+        impl BalanceHandle for RecordingPokeHandle {
+            async fn peek(
+                &self,
+                _path: NounSlab,
+            ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError>
+            {
+                Ok(None)
+            }
+
+            async fn poke(
+                &self,
+                wire: WireRepr,
+                _payload: NounSlab,
+                _observer: Option<NativePokeObserver>,
+            ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError>
+            {
+                self.wires.lock().expect("wires mutex").push(wire);
+                Ok(PokeResult::Ack)
+            }
+        }
+
+        let handle = Arc::new(RecordingPokeHandle {
+            wires: StdMutex::new(Vec::new()),
+        });
+        let server = PublicNockchainGrpcServer::with_handle(handle.clone());
+
+        let req = wallet_send_request(Vec::new());
+
+        let first = server
+            .wallet_send_transaction(Request::new(req.clone()))
+            .await
+            .expect("first send_tx rpc")
+            .into_inner();
+        assert!(matches!(
+            first.result,
+            Some(wallet_send_transaction_response::Result::Ack(_))
+        ));
+
+        let second = server
+            .wallet_send_transaction(Request::new(req))
+            .await
+            .expect("second send_tx rpc")
+            .into_inner();
+        assert!(matches!(
+            second.result,
+            Some(wallet_send_transaction_response::Result::Ack(_))
+        ));
+
+        let recorded = handle.wires.lock().expect("wires mutex");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "rapid duplicate public WalletSendTransaction must not re-poke the kernel"
+        );
+        assert_eq!(
+            recorded[0].tags.first(),
+            Some(&nockapp::wire::WireTag::String("public".to_string())),
+            "public WalletSendTransaction must tag its poke wire with %public so the kernel does not treat it as local operator resend"
+        );
+    }
+
+    struct ControlledPokeHandle(mpsc::UnboundedSender<oneshot::Sender<PokeResult>>);
+
+    #[async_trait]
+    impl BalanceHandle for ControlledPokeHandle {
+        async fn peek(
+            &self,
+            _path: NounSlab,
+        ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError> {
+            Ok(None)
+        }
+
+        async fn poke(
+            &self,
+            _wire: WireRepr,
+            _payload: NounSlab,
+            _observer: Option<NativePokeObserver>,
+        ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError> {
+            let (result, wait_for_result) = oneshot::channel();
+            self.0.send(result).expect("test poke receiver");
+            Ok(wait_for_result.await.expect("test poke result"))
+        }
+    }
+
+    fn wallet_send_test_server() -> (
+        PublicNockchainGrpcServer,
+        mpsc::UnboundedReceiver<oneshot::Sender<PokeResult>>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (
+            PublicNockchainGrpcServer::with_handle(Arc::new(ControlledPokeHandle(sender))),
+            receiver,
+        )
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_shares_nack_then_retries_and_shares_ack() {
+        use wallet_send_transaction_response::Result::{Ack, Error};
+
+        let (server, mut pokes) = wallet_send_test_server();
+        let request = wallet_send_request(Vec::new());
+        for outcome in [PokeResult::Nack, PokeResult::Ack] {
+            let mut leader =
+                std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
+            assert!(futures::poll!(leader.as_mut()).is_pending());
+            let poke = pokes.try_recv().expect("leader submitted a poke");
+
+            let mut follower =
+                std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
+            assert!(futures::poll!(follower.as_mut()).is_pending());
+            assert!(matches!(
+                pokes.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+
+            let expect_ack = matches!(&outcome, PokeResult::Ack);
+            poke.send(outcome).expect("leader is waiting on the poke");
+            let leader = leader
+                .now_or_never()
+                .expect("leader received poke result")
+                .expect("leader returned a response")
+                .into_inner();
+            let follower = follower
+                .now_or_never()
+                .expect("follower received leader result")
+                .expect("follower returned a response")
+                .into_inner();
+            assert_eq!(follower, leader);
+            match leader.result {
+                Some(Ack(_)) if expect_ack => {}
+                Some(Error(err)) if !expect_ack => {
+                    assert_eq!(err.code, ErrorCode::PokeFailed as i32)
+                }
+                other => panic!("unexpected send_tx result: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_releases_cancelled_leader_and_wakes_follower() {
+        let (server, mut pokes) = wallet_send_test_server();
+        let request = wallet_send_request(Vec::new());
+        let mut leader = Box::pin(server.wallet_send_transaction(Request::new(request.clone())));
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        let _pending_poke = pokes.try_recv().expect("leader submitted a poke");
+
+        let mut follower =
+            std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
+        assert!(futures::poll!(follower.as_mut()).is_pending());
+        drop(leader);
+        let status = follower
+            .now_or_never()
+            .expect("cancellation resolved the follower")
+            .expect_err("follower should receive a retryable status");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+
+        let mut retry = std::pin::pin!(server.wallet_send_transaction(Request::new(request)));
+        assert!(futures::poll!(retry.as_mut()).is_pending());
+        pokes
+            .try_recv()
+            .expect("cancellation released the claim for a new poke")
+            .send(PokeResult::Ack)
+            .expect("retry is waiting on the poke");
+        let response = retry
+            .now_or_never()
+            .expect("retry received poke result")
+            .expect("retry returned a response")
+            .into_inner();
+        assert!(matches!(
+            response.result,
+            Some(wallet_send_transaction_response::Result::Ack(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_keys_cooldown_by_canonical_body() {
+        let (server, mut pokes) = wallet_send_test_server();
+        let spend = |seed, axis| {
+            let hash = v1::Hash::from_limbs(&[seed, 2, 3, 4, 5]);
+            (
+                v1::Name::new(hash.clone(), hash.clone()),
+                v1::Spend::Witness(v1::Spend1 {
+                    witness: v1::Witness::new(
+                        v1::LockMerkleProof::new_stub(
+                            v1::SpendCondition::new(vec![v1::LockPrimitive::Burn]),
+                            axis,
+                            v1::MerkleProof {
+                                root: hash,
+                                path: Vec::new(),
+                            },
+                        ),
+                        v1::PkhSignature(Vec::new()),
+                        Vec::new(),
+                    ),
+                    seeds: v1::Seeds(Vec::new()),
+                    fee: v1::Nicks(7),
+                }),
+            )
+        };
+        let first = wallet_send_request(vec![spend(1, 2), spend(2, 2)]);
+        let mut first = std::pin::pin!(server.wallet_send_transaction(Request::new(first)));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        pokes
+            .try_recv()
+            .expect("first body submitted a poke")
+            .send(PokeResult::Ack)
+            .expect("first body is waiting on the poke");
+        let ack = first
+            .now_or_never()
+            .expect("first body received poke result")
+            .expect("first body returned a response")
+            .into_inner();
+
+        let reordered = wallet_send_request(vec![spend(2, 2), spend(1, 2)]);
+        let cached = server
+            .wallet_send_transaction(Request::new(reordered))
+            .now_or_never()
+            .expect("reordered map must use the same cooldown entry")
+            .expect("cached response")
+            .into_inner();
+        assert_eq!(cached, ack);
+
+        // The same advertised ID and a changed stub axis must not share an Ack.
+        let changed = wallet_send_request(vec![spend(1, 3), spend(2, 2)]);
+        let mut changed = std::pin::pin!(server.wallet_send_transaction(Request::new(changed)));
+        assert!(futures::poll!(changed.as_mut()).is_pending());
+        pokes
+            .try_recv()
+            .expect("different body submitted a new poke")
+            .send(PokeResult::Nack)
+            .expect("different body is waiting on the poke");
+        let response = changed
+            .now_or_never()
+            .expect("different body received poke result")
+            .expect("different body returned a response")
+            .into_inner();
+        assert!(matches!(
+            response.result,
+            Some(wallet_send_transaction_response::Result::Error(err))
+                if err.code == ErrorCode::PokeFailed as i32
+        ));
+    }
+
+    fn claim_send_tx(cooldown: &SendTxCooldown, key: SendTxKey) -> SendTxClaim<'_> {
+        match cooldown.acquire(key).expect("send_tx admission") {
+            SendTxAdmission::Leader(claim) => claim,
+            _ => panic!("expected a new send_tx claim"),
+        }
+    }
+
+    fn send_tx_ack() -> WalletSendTransactionResponse {
+        WalletSendTransactionResponse {
+            result: Some(wallet_send_transaction_response::Result::Ack(
+                Acknowledged {},
+            )),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_tx_cooldown_lasts_from_ack_not_claim() {
+        let cooldown = SendTxCooldown::default();
+        let key = [0; blake3::OUT_LEN];
+        let claim = claim_send_tx(&cooldown, key);
+        time::advance(SendTxCooldown::COOLDOWN).await;
+        assert!(matches!(
+            cooldown.acquire(key),
+            Ok(SendTxAdmission::Follower(_))
+        ));
+        claim.complete(&send_tx_ack());
+
+        time::advance(SendTxCooldown::COOLDOWN - Duration::from_secs(1)).await;
+        assert!(matches!(
+            cooldown.acquire(key),
+            Ok(SendTxAdmission::Cached(_))
+        ));
+        time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            cooldown.acquire(key),
+            Ok(SendTxAdmission::Leader(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_tx_cooldown_bounds_claims_and_evicts_oldest_ack() {
+        let cooldown = SendTxCooldown::default();
+        let key = |index: usize| {
+            let mut key = [0; blake3::OUT_LEN];
+            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            key
+        };
+        let claims: Vec<_> = (0..SendTxCooldown::MAX_ENTRIES)
+            .map(|index| claim_send_tx(&cooldown, key(index)))
+            .collect();
+        let overflow = key(SendTxCooldown::MAX_ENTRIES);
+        assert!(matches!(
+            cooldown.acquire(overflow),
+            Err(status) if status.code() == tonic::Code::ResourceExhausted
+        ));
+        assert!(matches!(
+            cooldown.acquire(key(0)),
+            Ok(SendTxAdmission::Follower(_))
+        ));
+
+        let ack = send_tx_ack();
+        for claim in claims {
+            claim.complete(&ack);
+        }
+        drop(claim_send_tx(&cooldown, overflow));
+        assert!(matches!(
+            cooldown.acquire(key(0)),
+            Ok(SendTxAdmission::Cached(_))
+        ));
+        claim_send_tx(&cooldown, overflow).complete(&ack);
+        assert!(matches!(
+            cooldown.acquire(key(0)),
+            Ok(SendTxAdmission::Leader(_))
+        ));
+        assert!(matches!(
+            cooldown.acquire(key(1)),
+            Ok(SendTxAdmission::Cached(_))
+        ));
+        assert!(matches!(
+            cooldown.acquire(overflow),
+            Ok(SendTxAdmission::Cached(_))
+        ));
     }
 }
