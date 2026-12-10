@@ -34,11 +34,34 @@ sudo sysctl -p /etc/sysctl.d/99-overcommit.conf
 ```
 
 Before connecting to a network, check the [protocol activation and deployment
-requirements](docs/protocol/README.md). For a non-mining node:
+requirements](docs/protocol/README.md). In normal operation the node requires a
+private gRPC operator token even when you are not mining. Export
+`NOCKCHAIN_PRIVATE_GRPC_AUTH_TOKEN` before starting the node, as described in
+the [private gRPC deployment guide](docs/AI_POW_CUTOVER.md#private-grpc-operator-and-miner-access).
+For a non-mining node:
 
 ```sh
 bash scripts/run_nockchain_node.sh
 ```
+
+For ZK-PoW mining, also install the standalone miner:
+
+```sh
+make install-zk-pow-mine
+```
+
+Set `MINING_PKH` in `.env` to your v1 payout address. Start the node first and
+wait for it to finish starting; the verifier setup table can take a while to
+build on the first run. Then start the miner in a second terminal:
+
+```sh
+bash scripts/run_nockchain_miner.sh
+```
+
+The miner connects to the node's private gRPC endpoint at `127.0.0.1:5555` by
+default. See the [ZK miner guide](crates/apps/zk-pow-miner/README.md#network-deployment)
+for miner credentials. AI-PoW uses the separate
+[`ai-pow-mine` binary](crates/apps/ai-pow-miner/README.md).
 
 Use a fresh working directory for launch, not state left by fakenet testing.
 See the [node guide](crates/apps/nockchain/README.md#operations) for mining, local

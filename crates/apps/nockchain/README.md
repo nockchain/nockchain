@@ -67,35 +67,52 @@ nockchain-wallet export-keys
 
 Key generation prints private material and a seed phrase; protect terminal output
 and the exported `keys.export`. Restore with `nockchain-wallet import-keys --file
-keys.export`. Set `MINING_PKH=<v1-base58-address>` in `.env`, then run:
+`keys.export`.
+
+Install the standalone ZK-PoW miner with `make install-zk-pow-mine` and set
+`MINING_PKH=<v1-base58-address>` in `.env`. Start the node first with
+`bash scripts/run_nockchain_node.sh` and wait for initialization to finish,
+including verifier setup on first boot. Then run the miner in another terminal:
 
 ```sh
 bash scripts/run_nockchain_miner.sh
 ```
 
-A pkh is a public-key hash; v1 pkhs use base58. Multiple miners may use the same
-pkh. Coinbase outputs are spendable by the configured `MINING_PKH`. To change the
-recipient, update `.env`; generate a new key only if you want a new address. See
-the [wallet guide](../nockchain-wallet/README.md) for watch-only identifiers and
-key management. Check notes with `nockchain-wallet list-notes-by-address <address>`.
+The default miner endpoint is the node's private gRPC listener at
+`127.0.0.1:5555`. Public gRPC is off by default; if you enable it with
+`--bind-public-grpc-addr`, use a separate port. Follow the
+[private gRPC deployment guide](../../../docs/AI_POW_CUTOVER.md#private-grpc-operator-and-miner-access)
+to configure credentials for both processes. The
+[AI-PoW miner](../ai-pow-miner/README.md) runs separately from the ZK-PoW miner.
+
+A pkh is a public-key hash; v1 pkhs use base58. Self-managed miners on the same
+node must use the same pkh. To change the self-managed payout, update `.env` and
+restart the miners; generate a new key only if you want a new address.
+Restricted miners use operator-approved payees. See the
+[wallet guide](../nockchain-wallet/README.md) for watch-only identifiers and key
+management. Check notes with `nockchain-wallet list-notes-by-address <address>`.
 
 ### Local fakenet
 
-Use separate working directories for each instance so their checkpoint/state
-files cannot collide. From the repository root:
+Run the fakenet hub and standalone ZK miner from the repository root as shown
+below. This example opts out of private gRPC authentication on the hub for
+single-user local development only; any local process can then act as operator.
+On a shared host, use the [credential setup above](#mining-and-keys) instead.
 
 ```sh
-mkdir fakenet-hub fakenet-node
+mkdir fakenet-hub fakenet-miner
 cp .env fakenet-hub/
-cp .env fakenet-node/
-(cd fakenet-hub && bash ../scripts/run_nockchain_node_fakenet.sh)
-# In a second terminal:
-(cd fakenet-node && bash ../scripts/run_nockchain_miner_fakenet.sh)
+cp .env fakenet-miner/
+(cd fakenet-hub && NOCKCHAIN_ALLOW_UNAUTHENTICATED_PRIVATE_GRPC=1 \
+  bash ../scripts/run_nockchain_node_fakenet.sh)
+# After the node has finished starting, in a second terminal:
+(cd fakenet-miner && bash ../scripts/run_nockchain_miner_fakenet.sh)
 ```
 
-The hub binds a fixed multiaddr; the miner script uses it as the initial peer.
-Additional miner instances need their own working directories. Do not reuse this
-state for mainnet.
+The hub enables public gRPC on `127.0.0.1:5555` and private gRPC on
+`127.0.0.1:5556`; the miner connects to the private listener, not to a P2P
+peer. The hub's public port conflicts with a default node's private port, so
+stop that node before running this example. Do not reuse fakenet state for mainnet.
 
 ### Networking and diagnostics
 
@@ -111,10 +128,10 @@ forwarding, and logs. An outgoing dial failure can mean an offline peer, a
 connection limit, or an IP block; a failed dial or handshake timeout does not
 necessarily mean the node has no other connections.
 
-- Mining activity includes `%mining-on` log entries.
+- `new candidate; superseding stale work` in the ZK miner log means the miner received work from the node.
 - In `block <id> added to validated blocks at <height>`, the final number is the block height.
 - For startup failures, check port availability, `.env`, existing node state, and filesystem permissions. Preserve state before changing it; use the [PMA recovery guide](../../../docs/pma/DURABILITY-OPERATIONS.md).
-- For mining failures, check `MINING_PKH`, the `--mine` flag, connected peers, and available resources.
+- For mining failures, check `MINING_PKH`, the miner logs, the private gRPC endpoint and credentials, and available resources.
 - For wallet failures, check imported keys, endpoint/socket connectivity, and file permissions.
 
 Set logging with `RUST_LOG`, either in the shell or in `.env` when using the scripts:
