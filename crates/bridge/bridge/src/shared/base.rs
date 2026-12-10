@@ -42,7 +42,9 @@ fn is_rate_limit_error<E: std::fmt::Display>(e: &E) -> bool {
     s.contains("rate limit") || s.contains("-32005")
 }
 
-use crate::deposit::types::{BaseDepositSettlementEntry, DepositSettlement, DepositSettlementData};
+use crate::deposit::types::{
+    BaseDepositSettlementEntry, DepositDomain, DepositSettlement, DepositSettlementData,
+};
 use crate::shared::types::{
     zero_tip5_hash, AtomBytes, BaseBlockRef, BaseEvent, BaseEventContent, BaseEventId, EthAddress,
     NullTag, Tip5Hash,
@@ -265,6 +267,7 @@ struct BaseBridgeDeps {
 }
 
 struct BaseBridgeContracts {
+    chain_id: u64,
     inbox_contract_address: Address,
     nock_contract_address: Address,
 }
@@ -295,6 +298,7 @@ impl BaseBridge {
         stop: StopHandle,
     ) -> Result<Self, BridgeError> {
         let signer = {
+            let private_key = zeroize::Zeroizing::new(private_key);
             let key = private_key.strip_prefix("0x").unwrap_or(&private_key);
             PrivateKeySigner::from_str(key)?
         };
@@ -355,6 +359,12 @@ impl BaseBridge {
             }
         };
 
+        let chain_id = provider.get_chain_id().await.map_err(|err| {
+            BridgeError::Runtime(format!(
+                "could not read Base chain id for deposit domain: {err}"
+            ))
+        })?;
+
         Ok(Self {
             deps: BaseBridgeDeps {
                 provider,
@@ -363,6 +373,7 @@ impl BaseBridge {
                 stop,
             },
             contracts: BaseBridgeContracts {
+                chain_id,
                 inbox_contract_address,
                 nock_contract_address,
             },
@@ -379,6 +390,12 @@ impl BaseBridge {
 
     pub(crate) fn inbox_contract_address(&self) -> Address {
         self.contracts.inbox_contract_address
+    }
+
+    pub fn deposit_domain(&self) -> DepositDomain {
+        DepositDomain::new(
+            self.contracts.chain_id, self.contracts.inbox_contract_address,
+        )
     }
 
     pub(crate) fn default_signer_address(&self) -> Address {

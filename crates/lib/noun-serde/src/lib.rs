@@ -153,10 +153,14 @@ impl NounEncode for UBig {
 impl NounDecode for u32 {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
         match noun.in_space(space).as_atom() {
-            Ok(atom) => atom
-                .as_u64()
-                .map(|x| x as u32)
-                .map_err(|_| NounDecodeError::Custom("Atom too large for u32".into())),
+            Ok(atom) => {
+                let value = atom
+                    .as_u64()
+                    .map_err(|_| NounDecodeError::Custom("Atom too large for u32".into()))?;
+                u32::try_from(value).map_err(|_| {
+                    NounDecodeError::Custom(format!("Atom value {value} exceeds u32::MAX"))
+                })
+            }
             Err(_) => Err(NounDecodeError::ExpectedAtom),
         }
     }
@@ -474,8 +478,66 @@ impl NounEncode for Vec<u8> {
 impl NounDecode for Vec<u8> {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
         let nums = Vec::<u64>::from_noun(noun, space)?;
-        Ok(nums.into_iter().map(|x| x as u8).collect())
+        nums.into_iter()
+            .map(|x| {
+                u8::try_from(x).map_err(|_| {
+                    NounDecodeError::Custom(format!("Byte list element {x} exceeds u8::MAX"))
+                })
+            })
+            .collect()
     }
+}
+
+/// Deterministic total structural order over nouns in `space`.
+///
+/// Atoms sort before cells; atoms sort by unsigned integer value; cells sort
+/// lexicographically by head then tail. Iterative so deep nouns cannot overflow
+/// the Rust call stack.
+fn cmp_noun_in_space(a: &Noun, b: &Noun, space: &NounSpace) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut work = vec![(*a, *b)];
+    while let Some((lhs, rhs)) = work.pop() {
+        if unsafe { lhs.raw_equals(&rhs) } {
+            continue;
+        }
+        match (lhs.in_space(space).as_atom(), rhs.in_space(space).as_atom()) {
+            (Ok(la), Ok(ra)) => {
+                let lb = la.as_ne_bytes();
+                let rb = ra.as_ne_bytes();
+                let lb = &lb[..lb
+                    .iter()
+                    .rposition(|&byte| byte != 0)
+                    .map_or(0, |idx| idx + 1)];
+                let rb = &rb[..rb
+                    .iter()
+                    .rposition(|&byte| byte != 0)
+                    .map_or(0, |idx| idx + 1)];
+                let ord = lb
+                    .len()
+                    .cmp(&rb.len())
+                    .then_with(|| lb.iter().rev().cmp(rb.iter().rev()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Ok(_), Err(_)) => return Ordering::Less,
+            (Err(_), Ok(_)) => return Ordering::Greater,
+            (Err(_), Err(_)) => {
+                let lc = lhs
+                    .in_space(space)
+                    .as_cell()
+                    .expect("non-atom noun must be a cell");
+                let rc = rhs
+                    .in_space(space)
+                    .as_cell()
+                    .expect("non-atom noun must be a cell");
+                work.push((lc.tail().noun(), rc.tail().noun()));
+                work.push((lc.head().noun(), rc.head().noun()));
+            }
+        }
+    }
+    Ordering::Equal
 }
 
 /// Implements noun encoding for HashMap types.
@@ -542,10 +604,15 @@ where
             T(allocator, &[node, left, right])
         }
 
-        let encoded: Vec<_> = entries
+        let mut encoded: Vec<_> = entries
             .iter()
             .map(|(k, v)| (k.to_noun(allocator), v.to_noun(allocator)))
             .collect();
+
+        let space = allocator.noun_space();
+        encoded.sort_by(|(ka, va), (kb, vb)| {
+            cmp_noun_in_space(ka, kb, &space).then_with(|| cmp_noun_in_space(va, vb, &space))
+        });
 
         let refs: Vec<_> = encoded.iter().map(|(k, v)| (k, v)).collect();
         build_tree(allocator, &refs)
@@ -1643,6 +1710,61 @@ mod btreemap_tests {
         assert_eq!(decoded.get(&0), Some(&100u64));
         assert_eq!(decoded.get(&1), Some(&200u64));
         assert_eq!(decoded.get(&2), Some(&300u64));
+    }
+
+    #[test]
+    fn u32_from_noun_rejects_values_above_u32_max() {
+        let mut stack = StackGuard::new(1024 * 1024);
+        let space = stack.noun_space();
+
+        let overflow = Atom::new(&mut *stack, (1u64 << 32) + 5).as_noun();
+        assert!(
+            u32::from_noun(&overflow, &space).is_err(),
+            "u32::from_noun must reject atoms above u32::MAX"
+        );
+
+        let max_valid = Atom::new(&mut *stack, u32::MAX as u64).as_noun();
+        assert_eq!(
+            u32::from_noun(&max_valid, &space).expect("u32 max"),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn vec_u8_from_noun_rejects_element_above_u8_max() {
+        let mut stack = StackGuard::new(1024 * 1024);
+        let space = stack.noun_space();
+
+        let elem = Atom::new(&mut *stack, 300).as_noun();
+        let list = T(&mut *stack, &[elem, D(0)]);
+        assert!(
+            Vec::<u8>::from_noun(&list, &space).is_err(),
+            "Vec<u8>::from_noun must reject elements above u8::MAX"
+        );
+    }
+
+    #[test]
+    fn hashmap_to_noun_is_deterministic_across_hash_states() {
+        let mut baseline_jam: Option<Vec<u8>> = None;
+        for round in 0..16u64 {
+            let mut map = HashMap::new();
+            for i in 0..16u64 {
+                let k = (i.wrapping_add(round)) % 16;
+                map.insert(k, k * 10);
+            }
+            let mut stack = StackGuard::new(1024 * 1024);
+            let encoded = map.to_noun(&mut *stack);
+            let jammed = nockvm::serialization::jam(&mut stack, encoded);
+            let space = stack.noun_space();
+            let bytes = jammed.in_space(&space).as_ne_bytes().to_vec();
+            match &baseline_jam {
+                None => baseline_jam = Some(bytes),
+                Some(expected) => assert_eq!(
+                    &bytes, expected,
+                    "HashMap::to_noun must produce canonical deterministic output across hash states"
+                ),
+            }
+        }
     }
 }
 impl NounEncode for Bytes {

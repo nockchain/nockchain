@@ -998,14 +998,20 @@
               acc=felt
           ==
       ^-  [felt @]
-      %+  roll  (range width)
-      |=  [i=@ acc=_acc num=_num]
-      :_  +(num)
-      %+  fadd  acc
-      %+  fmul  (~(snag fop weights) num)
-      %+  fdiv
-        (fsub (lift (snag i elems)) (~(snag fop evals) num))
-      denom
+      ?:  =(0 width)
+        [acc num]
+      =/  inv-denom=felt  (finv denom)
+      =/  rem=@  width
+      |-  ^-  [felt @]
+      ?:  =(0 rem)
+        [acc num]
+      ?~  elems  !!
+      =/  term=felt
+        %+  fmul  (~(snag fop weights) num)
+        %+  fmul
+          (fsub (lift i.elems) (~(snag fop evals) num))
+        inv-denom
+      $(rem (dec rem), elems t.elems, acc (fadd acc term), num +(num))
     --  ::+evaluate-deep
   ::
   ::  verify a list of merkle proofs in a random order. This is to guard against DDOS attacks.

@@ -10,13 +10,14 @@ use nockchain_types::tx_engine::common::{Hash as NockPkh, SchnorrPubkey};
 use nockchain_types::v1::{Lock, LockPrimitive, Pkh, SpendCondition};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::shared::errors::BridgeError;
 use crate::shared::types::{
     AtomBytes, BridgeConstants, NodeConfig, NodeInfo, SchnorrSecretKey, Tip5Hash,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BridgeConfigToml {
     pub node_id: u64,
     pub base_ws_url: String,
@@ -79,6 +80,23 @@ pub struct BridgeConfigToml {
     /// Optional bridge constants (defaults applied if omitted)
     #[serde(default)]
     pub constants: Option<BridgeConstantsToml>,
+}
+
+impl std::fmt::Debug for BridgeConfigToml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeConfigToml")
+            .field("node_id", &self.node_id)
+            .field("my_eth_key", &"<redacted>")
+            .field("my_nock_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for BridgeConfigToml {
+    fn drop(&mut self) {
+        self.my_eth_key.zeroize();
+        self.my_nock_key.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,19 +352,18 @@ struct DeploymentsAddresses {
 impl BridgeConfigToml {
     /// Loads and parses a bridge config TOML file from disk.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, BridgeError> {
-        let contents = fs::read_to_string(path.as_ref()).map_err(|e| {
+        let contents = Zeroizing::new(fs::read_to_string(path.as_ref()).map_err(|e| {
             BridgeError::Config(format!(
                 "Failed to read config file at {}: {}",
                 path.as_ref().display(),
                 e
             ))
-        })?;
+        })?);
 
-        toml::from_str(&contents).map_err(|e| {
+        toml::from_str(&contents).map_err(|_| {
             BridgeError::Config(format!(
-                "Failed to parse TOML config at {}: {}",
-                path.as_ref().display(),
-                e
+                "Failed to parse TOML config at {}",
+                path.as_ref().display()
             ))
         })
     }
@@ -886,6 +903,31 @@ pub fn default_config_path() -> Result<PathBuf, BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_config_debug_redacts_both_private_keys() {
+        let mut config: BridgeConfigToml =
+            toml::from_str(include_str!("../../bridge-conf.example.toml"))
+                .expect("example bridge config must parse");
+        config.my_eth_key = "private-ethereum-key-sentinel".to_string();
+        config.my_nock_key = "private-nock-key-sentinel".to_string();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("private-ethereum-key-sentinel"));
+        assert!(!debug.contains("private-nock-key-sentinel"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn malformed_bridge_config_error_does_not_echo_private_key() {
+        let file = tempfile::NamedTempFile::new().expect("temporary bridge config");
+        std::fs::write(
+            file.path(),
+            "my_eth_key = 'private-key-error-sentinel'\n[invalid\n",
+        )
+        .expect("write malformed bridge config");
+        let error = BridgeConfigToml::from_file(file.path()).expect_err("config must fail");
+        assert!(!error.to_string().contains("private-key-error-sentinel"));
+    }
 
     #[test]
     fn sequencer_journal_defaults_enabled() {

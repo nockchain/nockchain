@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tonic::Request;
 
@@ -14,6 +16,7 @@ use crate::shared::ingress::proto::{
     SequencerRegisterWithdrawalRequest, SequencerReservedWithdrawalInputsRequest,
     SequencerSubmitProposalRequest, WithdrawalCommitCertificate,
 };
+use crate::shared::signing::BridgeSigner;
 use crate::withdrawal::proposals::TrackedWithdrawalRequest;
 use crate::withdrawal::sequencer::store::cue_transaction;
 use crate::withdrawal::submission::{
@@ -22,23 +25,29 @@ use crate::withdrawal::submission::{
     WithdrawalSequencerSubmitOutcome,
 };
 use crate::withdrawal::transport::{
-    note_name_from_proto, proposal_to_proto, snapshot_from_proto, withdrawal_id_from_proto,
-    withdrawal_id_to_proto,
+    compute_precanonical_handoff_digest, note_name_from_proto, proposal_to_proto,
+    snapshot_from_proto, withdrawal_id_from_proto, withdrawal_id_to_proto,
 };
 use crate::withdrawal::types::{
     WithdrawalId, WithdrawalProposalData, WithdrawalSequencerProposalArtifacts,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GrpcWithdrawalSequencerClient {
     endpoint: String,
+    local_node_id: u64,
+    signer: Arc<BridgeSigner>,
 }
 
 impl GrpcWithdrawalSequencerClient {
     /// Builds a gRPC sequencer client pointed at the API-node-hosted sequencer
     /// service.
-    pub fn new(endpoint: String) -> Self {
-        Self { endpoint }
+    pub fn new(endpoint: String, local_node_id: u64, signer: Arc<BridgeSigner>) -> Self {
+        Self {
+            endpoint,
+            local_node_id,
+            signer,
+        }
     }
 
     /// Opens a fresh gRPC connection to the withdrawal sequencer.
@@ -108,6 +117,10 @@ impl WithdrawalSequencerPort for GrpcWithdrawalSequencerClient {
         turn_started_base_height: u64,
     ) -> Result<(), BridgeError> {
         let mut client = self.connect().await?;
+        let digest = compute_precanonical_handoff_digest(
+            id, epoch, next_handoff_index, turn_started_base_height, self.local_node_id,
+        );
+        let signature = self.signer.sign_hash(&digest).await?;
         let response = client
             .advance_precanonical_handoff(Request::new(
                 SequencerAdvancePrecanonicalHandoffRequest {
@@ -115,6 +128,8 @@ impl WithdrawalSequencerPort for GrpcWithdrawalSequencerClient {
                     epoch,
                     next_handoff_index,
                     turn_started_base_height,
+                    caller_node_id: self.local_node_id,
+                    signature: signature.as_bytes().to_vec(),
                 },
             ))
             .await

@@ -13,6 +13,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use zeroize::Zeroize;
 
 use crate::observability::metrics;
 use crate::shared::errors::BridgeError;
@@ -421,6 +422,13 @@ pub struct ObjectStoreSequencerJournalConfig {
     pub signing_key: String,
 }
 
+impl Drop for ObjectStoreSequencerJournalConfig {
+    fn drop(&mut self) {
+        self.secret_access_key.zeroize();
+        self.signing_key.zeroize();
+    }
+}
+
 #[derive(Clone)]
 pub struct ObjectStoreSequencerJournal {
     config: ObjectStoreSequencerJournalConfig,
@@ -731,7 +739,7 @@ fn test_journal_signer() -> SequencerJournalSigner {
 }
 
 impl ObjectStoreSequencerJournal {
-    pub fn new(config: ObjectStoreSequencerJournalConfig) -> Result<Self, BridgeError> {
+    pub fn new(mut config: ObjectStoreSequencerJournalConfig) -> Result<Self, BridgeError> {
         if config.endpoint.trim().is_empty() {
             return Err(BridgeError::Config(
                 "sequencer journal object-store endpoint cannot be empty".to_string(),
@@ -786,6 +794,10 @@ impl ObjectStoreSequencerJournal {
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
             .build();
         let client = S3Client::from_conf(s3_config);
+        // The client and signer own the credentials they need. Do not also
+        // retain plaintext copies in the journal's long-lived config.
+        config.secret_access_key.zeroize();
+        config.signing_key.zeroize();
         Ok(Self {
             config,
             client,
@@ -1876,6 +1888,25 @@ mod tests {
 
     use super::{r2_test_support as r2, *};
     use crate::observability::metrics::BridgeHealthMetrics;
+
+    #[test]
+    fn object_store_journal_does_not_retain_redundant_key_strings() {
+        let verifier_address = test_journal_signer().verifier_address().to_string();
+        let config = ObjectStoreSequencerJournalConfig {
+            endpoint: "http://127.0.0.1:9000".to_string(),
+            bucket: "test-journal".to_string(),
+            region: "auto".to_string(),
+            prefix: "test".to_string(),
+            journal_id: "test".to_string(),
+            access_key_id: "access-id".to_string(),
+            secret_access_key: "secret-access-key-sentinel".to_string(),
+            verifier_address,
+            signing_key: TEST_JOURNAL_SIGNING_KEY.to_string(),
+        };
+        let journal = ObjectStoreSequencerJournal::new(config).expect("construct journal");
+        assert!(journal.config.secret_access_key.is_empty());
+        assert!(journal.config.signing_key.is_empty());
+    }
 
     #[derive(Clone)]
     struct StaticSequencerJournal {

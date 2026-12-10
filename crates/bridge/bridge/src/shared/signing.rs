@@ -7,6 +7,7 @@ use alloy::signers::Signer;
 use nockapp::nockapp::wire::{Wire, WireRepr};
 use nockvm::noun::{Noun, NounSpace};
 use noun_serde::NounDecode;
+use zeroize::Zeroizing;
 
 use crate::shared::errors::BridgeError;
 use crate::shared::types::{NodeConfig, NounDigest};
@@ -19,6 +20,7 @@ pub struct EthereumSigner {
 impl EthereumSigner {
     /// Create a new Ethereum signer from a private key
     pub fn new(private_key: String) -> Result<Self, BridgeError> {
+        let private_key = Zeroizing::new(private_key);
         let key = private_key.strip_prefix("0x").unwrap_or(&private_key);
         let wallet = PrivateKeySigner::from_str(key)?;
 

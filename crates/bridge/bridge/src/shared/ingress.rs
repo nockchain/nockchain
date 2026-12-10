@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
+use prost::Message;
 use tonic::{async_trait, Request, Response, Status};
 use tonic_reflection::server::Builder as ReflectionBuilder;
 use tracing::{debug, info, warn};
@@ -16,6 +17,9 @@ use crate::shared::runtime::BridgeRuntimeHandle;
 use crate::shared::signing::BridgeSigner;
 use crate::shared::stop::StopHandle;
 use crate::withdrawal::transport::WithdrawalProposalTransport;
+
+const MAX_STOP_REASON_BYTES: usize = 1024;
+const MAX_STOP_AGE_SECS: u64 = 300;
 
 pub mod proto {
     #[cfg(feature = "bazel_build")]
@@ -40,49 +44,69 @@ use proto::{
 
 use crate::observability::status::proto::bridge_status_server::BridgeStatusServer;
 
+fn stop_broadcast_hash(msg: &StopBroadcast) -> [u8; 32] {
+    let mut signed = msg.clone();
+    signed.signature.clear();
+    let mut bytes = b"nockchain:bridge-stop:v1".to_vec();
+    bytes.extend_from_slice(&signed.encode_to_vec());
+    crate::shared::types::keccak256(&bytes)
+}
+
 /// Broadcasts a stop message to all configured peer bridges in a fire-and-
 /// forget fashion.
 pub fn spawn_broadcast_stop_to_peers(
     peers: &[crate::observability::health::PeerEndpoint],
-    msg: StopBroadcast,
+    mut msg: StopBroadcast,
+    signer: Arc<BridgeSigner>,
     component: &'static str,
 ) {
     use tracing::{info, warn};
 
     use crate::shared::ingress::proto::bridge_ingress_client::BridgeIngressClient;
 
-    for peer in peers {
-        let addr = peer.address.clone();
-        let peer_id = peer.node_id;
-        let msg = msg.clone();
-        // Note: there is no retry logic here, we fire-and-forget.
-        tokio::spawn(async move {
-            match BridgeIngressClient::connect(addr.clone()).await {
-                Ok(mut client) => match client.broadcast_stop(msg).await {
-                    Ok(_) => {
-                        info!(component, peer_node_id = peer_id, "broadcast stop to peer");
-                    }
+    let peers = peers.to_vec();
+    tokio::spawn(async move {
+        let signature = match signer.sign_hash(&stop_broadcast_hash(&msg)).await {
+            Ok(signature) => signature,
+            Err(err) => {
+                warn!(component, error=%err, "failed to sign stop broadcast");
+                return;
+            }
+        };
+        msg.signature = signature.as_bytes().to_vec();
+        for peer in peers {
+            let addr = peer.address;
+            let peer_id = peer.node_id;
+            let msg = msg.clone();
+            // Note: there is no retry logic here, we fire-and-forget.
+            tokio::spawn(async move {
+                match BridgeIngressClient::connect(addr.clone()).await {
+                    Ok(mut client) => match client.broadcast_stop(msg).await {
+                        Ok(_) => {
+                            info!(component, peer_node_id = peer_id, "broadcast stop to peer");
+                        }
+                        Err(e) => {
+                            warn!(
+                                component,
+                                peer_node_id=peer_id,
+                                error=%e,
+                                "failed to broadcast stop to peer"
+                            );
+                        }
+                    },
                     Err(e) => {
                         warn!(
                             component,
                             peer_node_id=peer_id,
+                            peer_address=%addr,
                             error=%e,
-                            "failed to broadcast stop to peer"
+                            "failed to connect to peer for stop broadcast"
                         );
                     }
-                },
-                Err(e) => {
-                    warn!(
-                        component,
-                        peer_node_id=peer_id,
-                        peer_address=%addr,
-                        error=%e,
-                        "failed to connect to peer for stop broadcast"
-                    );
                 }
-            }
-        });
-    }
+            });
+        }
+    });
 }
 
 struct IngressRuntimeDeps {
@@ -293,9 +317,15 @@ impl IngressService {
             last_nock_hash,
             last_nock_height,
             timestamp,
+            signature: Vec::new(),
         };
 
-        spawn_broadcast_stop_to_peers(self.peers.peers.as_ref(), msg, "bridge.ingress");
+        spawn_broadcast_stop_to_peers(
+            self.peers.peers.as_ref(),
+            msg,
+            self.deps.deposit_signer.clone(),
+            "bridge.ingress",
+        );
     }
 }
 
@@ -463,6 +493,32 @@ impl BridgeIngress for IngressService {
         request: Request<StopBroadcast>,
     ) -> Result<Response<StopBroadcastResponse>, Status> {
         let req = request.into_inner();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if req.reason.len() > MAX_STOP_REASON_BYTES
+            || req.timestamp > now.saturating_add(30)
+            || now.saturating_sub(req.timestamp) > MAX_STOP_AGE_SECS
+        {
+            return Err(Status::invalid_argument("invalid stop broadcast fields"));
+        }
+        let authorized: std::collections::HashSet<Address> = self
+            .peers
+            .deposit_signer_address_to_node_id
+            .keys()
+            .copied()
+            .collect();
+        let signer = crate::shared::signing::verify_bridge_signature(
+            &stop_broadcast_hash(&req),
+            &req.signature,
+            &authorized,
+        )
+        .ok_or_else(|| Status::permission_denied("unauthorized stop broadcast"))?;
+        if self.peers.deposit_signer_address_to_node_id.get(&signer) != Some(&req.sender_node_id) {
+            return Err(Status::permission_denied("stop sender identity mismatch"));
+        }
 
         let last_base_hash_src = match req.last_base_hash.as_ref() {
             Some(bytes) => bytes.as_slice(),
@@ -701,7 +757,7 @@ mod tests {
         SignatureData as DepositSignatureData,
     };
     use crate::deposit::log::{DepositLog, DepositLogEntry};
-    use crate::deposit::types::{DepositId, NockDepositRequestData};
+    use crate::deposit::types::{DepositDomain, DepositId, NockDepositRequestData};
     use crate::observability::health::SharedHealthState;
     use crate::observability::tui::types::Proposal;
     use crate::shared::config::NonceEpochConfig;
@@ -710,6 +766,10 @@ mod tests {
         EventEnvelope,
     };
     use crate::shared::types::{EthAddress, Tip5Hash};
+
+    fn test_domain() -> DepositDomain {
+        DepositDomain::new(8454, Address::from([0x11; 20]))
+    }
 
     // Test private key (same as in signing.rs tests)
     const TEST_PRIVATE_KEY: &str =
@@ -779,7 +839,8 @@ mod tests {
             address_map: HashMap<Address, u64>,
         ) -> Result<Self, BridgeError> {
             let (_runtime_task, runtime_handle) = make_runtime();
-            let deposit_proposal_cache = Arc::new(DepositProposalCache::new());
+            let deposit_proposal_cache =
+                Arc::new(DepositProposalCache::new_for_deployment(test_domain()));
             let bridge_status = test_bridge_status();
             let (stop_controller, _stop_handle) = crate::shared::stop::StopController::new();
             let data_dir = tempfile::tempdir()
@@ -836,7 +897,7 @@ mod tests {
         }
 
         async fn sign_deposit_request(&self, req: &NockDepositRequestData) -> Vec<u8> {
-            let hash = req.compute_proposal_hash();
+            let hash = req.compute_domain_proposal_hash(test_domain());
             self.deposit_signer
                 .sign_hash(&hash)
                 .await
@@ -852,7 +913,7 @@ mod tests {
             is_mine: bool,
         ) -> DepositSignatureAddResult {
             let deposit_id = DepositId::from_effect_payload(req);
-            let proposal_hash = req.compute_proposal_hash();
+            let proposal_hash = req.compute_domain_proposal_hash(test_domain());
             self.deposit_proposal_cache
                 .add_signature(
                     &deposit_id,
@@ -966,7 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn health_check_reports_node_details() -> Result<(), BridgeError> {
         let (_task, runtime_handle) = make_runtime();
-        let cache = Arc::new(DepositProposalCache::new());
+        let cache = Arc::new(DepositProposalCache::new_for_deployment(test_domain()));
         let (stop_controller, _stop_handle) = crate::shared::stop::StopController::new();
         let service = IngressService::new(
             3,
@@ -1004,11 +1065,130 @@ mod tests {
             last_nock_hash: None,
             last_nock_height: None,
             timestamp: 0,
+            signature: Vec::new(),
         };
         assert!(msg.last_base_hash.is_none());
         assert!(msg.last_base_height.is_none());
         assert!(msg.last_nock_hash.is_none());
         assert!(msg.last_nock_height.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_broadcast_requires_configured_peer_signature() -> Result<(), BridgeError> {
+        let local = test_bridge_signer_for(TEST_PRIVATE_KEYS[0]);
+        let peer = test_bridge_signer_for(TEST_PRIVATE_KEYS[1]);
+        let mut address_map = HashMap::new();
+        address_map.insert(peer.address(), 1);
+        let node = TestNode::new(0, local, address_map).await?;
+        let stop = node.service.control.stop_controller.handle();
+        let mut msg = StopBroadcast {
+            sender_node_id: 1,
+            reason: "peer safety stop".into(),
+            last_base_hash: Some(vec![0; 40]),
+            last_base_height: Some(0),
+            last_nock_hash: Some(vec![0; 40]),
+            last_nock_height: Some(0),
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            signature: Vec::new(),
+        };
+
+        let unauthenticated = node
+            .service
+            .broadcast_stop(Request::new(msg.clone()))
+            .await
+            .expect_err("unsigned stop must fail");
+        assert_eq!(unauthenticated.code(), tonic::Code::PermissionDenied);
+        assert!(!stop.is_stopped());
+
+        msg.signature = peer
+            .sign_hash(&stop_broadcast_hash(&msg))
+            .await?
+            .as_bytes()
+            .to_vec();
+        let accepted = node
+            .service
+            .broadcast_stop(Request::new(msg))
+            .await
+            .expect("authorized stop should be accepted");
+        assert!(accepted.into_inner().accepted);
+        assert!(stop.is_stopped());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconfigured_deposit_signatures_never_enter_pending_cache() -> Result<(), BridgeError>
+    {
+        let self_signer = test_bridge_signer_for(TEST_PRIVATE_KEYS[0]);
+        let peer_signer = test_bridge_signer_for(TEST_PRIVATE_KEYS[1]);
+        let node = TestNode::new(0, self_signer, HashMap::new()).await?;
+        let entry = make_entry(10, 7, 0x11, 1000);
+        node.insert_entries(&[entry]).await;
+        let req = node
+            .build_deposit_request(
+                &NonceEpochConfig {
+                    base: 0,
+                    start_height: 0,
+                    start_tx_id: None,
+                },
+                1,
+            )
+            .await;
+        let hash = req.compute_domain_proposal_hash(test_domain());
+        let signature = peer_signer.sign_hash(&hash).await?.as_bytes().to_vec();
+        let msg = make_deposit_signature_broadcast(
+            &DepositId::from_effect_payload(&req),
+            hash,
+            signature,
+            peer_signer.address(),
+        );
+
+        assert!(!node.broadcast_deposit_signature(msg).await);
+        assert_eq!(
+            node.deposit_proposal_cache
+                .metrics_snapshot()
+                .map_err(BridgeError::Runtime)?
+                .pending_signature_total,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_confirmation_cannot_mark_deposit_settled() -> Result<(), BridgeError> {
+        let signer = test_bridge_signer_for(TEST_PRIVATE_KEYS[0]);
+        let node = TestNode::new(0, signer, HashMap::new()).await?;
+        node.insert_entries(&[make_entry(10, 77, 0x33, 1000)]).await;
+        let req = node
+            .build_deposit_request(
+                &NonceEpochConfig {
+                    base: 0,
+                    start_height: 0,
+                    start_tx_id: None,
+                },
+                1,
+            )
+            .await;
+        let deposit_id = DepositId::from_effect_payload(&req);
+        let signature = node.sign_deposit_request(&req).await;
+        node.add_deposit_signature(&req, signature, true);
+
+        let response = node
+            .service
+            .broadcast_deposit_confirmation(Request::new(DepositConfirmationBroadcast {
+                deposit_id: deposit_id.to_bytes(),
+                proposal_hash: req.compute_domain_proposal_hash(test_domain()).to_vec(),
+                tx_hash: vec![7; 32],
+                block_number: 100,
+                timestamp: 0,
+            }))
+            .await
+            .expect("confirmation hint should be parsed");
+        assert!(response.into_inner().accepted);
+        assert!(!node.deposit_proposal_cache.is_confirmed(&deposit_id));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1053,8 +1233,14 @@ mod tests {
         let req2 = nodes[2].build_deposit_request(&epoch, next_nonce).await;
 
         assert_eq!(req0.tx_id, entry_a.tx_id);
-        assert_eq!(req0.compute_proposal_hash(), req1.compute_proposal_hash());
-        assert_eq!(req0.compute_proposal_hash(), req2.compute_proposal_hash());
+        assert_eq!(
+            req0.compute_domain_proposal_hash(test_domain()),
+            req1.compute_domain_proposal_hash(test_domain())
+        );
+        assert_eq!(
+            req0.compute_domain_proposal_hash(test_domain()),
+            req2.compute_domain_proposal_hash(test_domain())
+        );
 
         let deposit_id = DepositId::from_effect_payload(&req0);
         let sig0 = nodes[0].sign_deposit_request(&req0).await;
@@ -1062,7 +1248,7 @@ mod tests {
 
         let msg0 = make_deposit_signature_broadcast(
             &deposit_id,
-            req0.compute_proposal_hash(),
+            req0.compute_domain_proposal_hash(test_domain()),
             sig0,
             nodes[0].deposit_signer.address(),
         );
@@ -1083,7 +1269,7 @@ mod tests {
 
         let msg1 = make_deposit_signature_broadcast(
             &deposit_id,
-            req1.compute_proposal_hash(),
+            req1.compute_domain_proposal_hash(test_domain()),
             sig1,
             nodes[1].deposit_signer.address(),
         );
@@ -1092,7 +1278,7 @@ mod tests {
 
         let msg2 = make_deposit_signature_broadcast(
             &deposit_id,
-            req2.compute_proposal_hash(),
+            req2.compute_domain_proposal_hash(test_domain()),
             sig2,
             nodes[2].deposit_signer.address(),
         );
@@ -1130,14 +1316,14 @@ mod tests {
         node.add_deposit_signature(&req, receiver_sig, true);
 
         let sender_sig = sender
-            .sign_hash(&req.compute_proposal_hash())
+            .sign_hash(&req.compute_domain_proposal_hash(test_domain()))
             .await
             .expect("sender signing failed")
             .as_bytes()
             .to_vec();
         let msg = make_deposit_signature_broadcast(
             &deposit_id,
-            req.compute_proposal_hash(),
+            req.compute_domain_proposal_hash(test_domain()),
             sender_sig,
             sender.address(),
         );
@@ -1190,7 +1376,7 @@ mod tests {
         let next_nonce = epoch.first_epoch_nonce();
         let req = node.build_deposit_request(&epoch, next_nonce).await;
         let deposit_id = DepositId::from_effect_payload(&req);
-        let proposal_hash = req.compute_proposal_hash();
+        let proposal_hash = req.compute_domain_proposal_hash(test_domain());
         let proposal_hash_hex = encode(proposal_hash);
 
         // Queue a peer signature while the proposal is still unknown locally.
@@ -1323,7 +1509,7 @@ mod tests {
         let sig0 = nodes[0].sign_deposit_request(&req0).await;
         let msg0 = make_deposit_signature_broadcast(
             &deposit_id,
-            req0.compute_proposal_hash(),
+            req0.compute_domain_proposal_hash(test_domain()),
             sig0,
             nodes[0].deposit_signer.address(),
         );

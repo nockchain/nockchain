@@ -99,7 +99,12 @@ impl NounDecode for BigNum {
                             .map_err(|_| {
                                 NounDecodeError::Custom("BigNum: chunk too large for u64".into())
                             })?;
-                        chunks.push(chunk as u32);
+                        let chunk_u32 = u32::try_from(chunk).map_err(|_| {
+                            NounDecodeError::Custom(format!(
+                                "BigNum: chunk {chunk} exceeds u32::MAX"
+                            ))
+                        })?;
+                        chunks.push(chunk_u32);
                         current = list_cell.tail();
                     }
                     // current should now be 0 (end of list)
@@ -168,6 +173,40 @@ impl NounEncode for CoinbaseSplit {
     }
 }
 
+fn is_valid_zmap_tree(root: &Noun, space: &NounSpace) -> bool {
+    const MAX_ZMAP_NODES: usize = 16_384;
+    let mut stack = vec![*root];
+    let mut visited = 0usize;
+
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_ZMAP_NODES {
+            return false;
+        }
+        let handle = node.in_space(space);
+        if let Ok(atom) = handle.as_atom() {
+            if atom.as_u64() == Ok(0) {
+                continue;
+            }
+            return false;
+        }
+        let Ok(cell) = handle.as_cell() else {
+            return false;
+        };
+        // Every non-empty Hoon map node has the shape [[key value] [left right]].
+        if cell.head().as_cell().is_err() {
+            return false;
+        }
+        let Ok(children) = cell.tail().as_cell() else {
+            return false;
+        };
+        stack.push(children.tail().noun());
+        stack.push(children.head().noun());
+    }
+
+    true
+}
+
 impl NounDecode for CoinbaseSplit {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
         // Check if it's a tagged cell [%0 data] or [%1 data]
@@ -181,20 +220,30 @@ impl NounDecode for CoinbaseSplit {
                             return Ok(CoinbaseSplit::V0(bytes));
                         }
                         1 => {
-                            // V1: [%1 z-map] - we skip parsing the map for now
-                            return Ok(CoinbaseSplit::V1);
+                            // V1: [%1 z-map]. Only claim V1 when the tail is a valid z-map;
+                            // an untagged V0 byte list starting with byte 1 (e.g. [1 [2 [3 0]]])
+                            // falls through to the Vec<u8> decoder below.
+                            let tail = cell.in_space(space).tail().noun();
+                            if is_valid_zmap_tree(&tail, space) {
+                                return Ok(CoinbaseSplit::V1);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
         }
-        // Fallback: try to decode as raw byte list (untagged v0)
+        // Untagged v0 byte list (includes empty atom 0)
         if let Ok(bytes) = Vec::<u8>::from_noun(noun, space) {
             return Ok(CoinbaseSplit::V0(bytes));
         }
-        // If all else fails, treat as v1 (unknown structure)
-        Ok(CoinbaseSplit::V1)
+        // Untagged non-empty v1/v0 z-map tree
+        if is_valid_zmap_tree(noun, space) {
+            return Ok(CoinbaseSplit::V1);
+        }
+        Err(NounDecodeError::Custom(
+            "CoinbaseSplit: invalid noun structure".into(),
+        ))
     }
 }
 
@@ -576,5 +625,64 @@ mod tests {
         let decoded = Page::from_noun(&noun, &space).expect("page should decode");
 
         assert_eq!(decoded.pow, Some(proof_bytes));
+    }
+
+    #[test]
+    fn bignum_from_noun_rejects_chunk_above_u32_max() {
+        let mut slab: NounSlab = NounSlab::new();
+        let bn_tag = nockvm::noun::D(28258);
+        let overflow_chunk = Atom::new(&mut slab, (1u64 << 32) + 7).as_noun();
+        let list = nockvm::noun::T(&mut slab, &[overflow_chunk, nockvm::noun::D(0)]);
+        let noun = nockvm::noun::T(&mut slab, &[bn_tag, list]);
+        let space = slab.noun_space();
+
+        assert!(
+            BigNum::from_noun(&noun, &space).is_err(),
+            "BigNum::from_noun must reject u32 chunks exceeding u32::MAX"
+        );
+    }
+
+    #[test]
+    fn coinbase_split_from_noun_rejects_malformed_nouns() {
+        let mut slab: NounSlab = NounSlab::new();
+        let non_zero_atom = nockvm::noun::D(42);
+        let bad_v1_payload = nockvm::noun::T(&mut slab, &[nockvm::noun::D(1), nockvm::noun::D(42)]);
+        let bad_tag = nockvm::noun::T(&mut slab, &[nockvm::noun::D(999), nockvm::noun::D(0)]);
+        let bad_flat_pair =
+            nockvm::noun::T(&mut slab, &[nockvm::noun::D(300), nockvm::noun::D(400)]);
+        let valid_v1_empty = nockvm::noun::T(&mut slab, &[nockvm::noun::D(1), nockvm::noun::D(0)]);
+        let kv = nockvm::noun::T(&mut slab, &[nockvm::noun::D(7), nockvm::noun::D(100)]);
+        let valid_zmap = nockvm::noun::T(&mut slab, &[kv, nockvm::noun::D(0), nockvm::noun::D(0)]);
+        let valid_v1_tagged_zmap = nockvm::noun::T(&mut slab, &[nockvm::noun::D(1), valid_zmap]);
+        let space = slab.noun_space();
+
+        assert!(
+            CoinbaseSplit::from_noun(&non_zero_atom, &space).is_err(),
+            "non-zero atom must fail CoinbaseSplit decode"
+        );
+        assert!(
+            CoinbaseSplit::from_noun(&bad_v1_payload, &space).is_err(),
+            "[%1 42] must fail CoinbaseSplit decode"
+        );
+        assert!(
+            CoinbaseSplit::from_noun(&bad_tag, &space).is_err(),
+            "[999 ~] must fail CoinbaseSplit decode"
+        );
+        assert!(
+            CoinbaseSplit::from_noun(&bad_flat_pair, &space).is_err(),
+            "[300 400] must fail CoinbaseSplit decode"
+        );
+        assert_eq!(
+            CoinbaseSplit::from_noun(&valid_v1_empty, &space).expect("v1 empty"),
+            CoinbaseSplit::V1
+        );
+        assert_eq!(
+            CoinbaseSplit::from_noun(&valid_v1_tagged_zmap, &space).expect("v1 tagged zmap"),
+            CoinbaseSplit::V1
+        );
+        assert_eq!(
+            CoinbaseSplit::from_noun(&valid_zmap, &space).expect("v1 zmap"),
+            CoinbaseSplit::V1
+        );
     }
 }

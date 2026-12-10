@@ -627,6 +627,7 @@ struct AcceptedEventMetadata {
 struct AcceptedPoke {
     effects: Noun,
     durable_event: Option<EventLogEntry>,
+    state_changed: bool,
 }
 
 // Actions to request of the serf thread
@@ -1350,7 +1351,11 @@ fn serf_loop<C: SerfCheckpoint>(
                         Ok(accepted_poke) => {
                             let mut slab = NounSlab::new();
                             slab.copy_into(accepted_poke.effects, &space);
-                            (Ok(slab), true, accepted_poke.durable_event)
+                            (
+                                Ok(slab),
+                                accepted_poke.state_changed,
+                                accepted_poke.durable_event,
+                            )
                         }
                         Err(err) => (Err(err), false, None),
                     };
@@ -2208,11 +2213,8 @@ impl Serf {
     ///
     /// Result containing the poke response or an error.
     #[tracing::instrument(level = "info", skip_all)]
-    fn do_poke(
-        &mut self,
-        job: Noun,
-        metadata: Option<&AcceptedEventMetadata>,
-    ) -> Result<AcceptedPoke> {
+    fn do_poke(&mut self, job: Noun, wire: &WireRepr, cause: Noun) -> Result<AcceptedPoke> {
+        let prev_arvo = self.arvo;
         let space = self.context.stack.noun_space();
         match self.soft(job, POKE_AXIS, Some("poke".to_string())) {
             Ok(res) => {
@@ -2221,20 +2223,37 @@ impl Serf {
                     .as_cell()
                     .expect("serf: poke: +slam returned atom");
                 let fec = cell.head().noun();
+                let next_arvo = cell.tail().noun();
+                let state_unchanged = unsafe { next_arvo.raw_equals(&prev_arvo) }
+                    || nockvm::ext::noun_equality(
+                        next_arvo.in_space(&space),
+                        prev_arvo.in_space(&space),
+                    );
+                if state_unchanged {
+                    self.context.scry_stack = D(0);
+                    return Ok(AcceptedPoke {
+                        effects: fec,
+                        durable_event: None,
+                        state_changed: false,
+                    });
+                }
+                let metadata = self.prepare_accepted_event_metadata(wire, cause)?;
                 let eve = self.event_num.load(Ordering::SeqCst);
 
                 unsafe {
-                    self.event_update(eve + 1, cell.tail().noun());
+                    self.event_update(eve + 1, next_arvo);
                 }
                 let durable_event = metadata
+                    .as_ref()
                     .map(|metadata| self.capture_accepted_event(job, eve + 1, metadata))
                     .transpose()?;
                 Ok(AcceptedPoke {
                     effects: fec,
                     durable_event,
+                    state_changed: true,
                 })
             }
-            Err(goof) => self.poke_swap(job, goof, metadata),
+            Err(goof) => self.poke_swap(job, goof, wire, cause),
         }
     }
 
@@ -2359,8 +2378,10 @@ impl Serf {
         &mut self,
         job: Noun,
         goof: Noun,
-        metadata: Option<&AcceptedEventMetadata>,
+        wire_repr: &WireRepr,
+        cause: Noun,
     ) -> Result<AcceptedPoke> {
+        let prev_arvo = self.arvo;
         let stack = &mut self.context.stack;
         let space = stack.noun_space();
         self.context.cache = Hamt::<Noun>::new(stack);
@@ -2397,17 +2418,34 @@ impl Serf {
                     .as_cell()
                     .expect("serf: poke: crud +slam returned atom");
                 let fec = cell.head().noun();
+                let next_arvo = cell.tail().noun();
+                let state_unchanged = unsafe { next_arvo.raw_equals(&prev_arvo) }
+                    || nockvm::ext::noun_equality(
+                        next_arvo.in_space(&space),
+                        prev_arvo.in_space(&space),
+                    );
+                if state_unchanged {
+                    self.context.scry_stack = D(0);
+                    return Ok(AcceptedPoke {
+                        effects: fec,
+                        durable_event: None,
+                        state_changed: false,
+                    });
+                }
+                let metadata = self.prepare_accepted_event_metadata(wire_repr, cause)?;
                 let eve = self.event_num.load(Ordering::SeqCst);
 
                 unsafe {
-                    self.event_update(eve + 1, cell.tail().noun());
+                    self.event_update(eve + 1, next_arvo);
                 }
                 let durable_event = metadata
+                    .as_ref()
                     .map(|metadata| self.capture_accepted_event(ovo, eve + 1, metadata))
                     .transpose()?;
                 Ok(AcceptedPoke {
                     effects: fec,
                     durable_event,
+                    state_changed: true,
                 })
             }
             Err(goof_crud) => {
@@ -2471,7 +2509,6 @@ impl Serf {
         src = %wire.source
     ))]
     fn poke(&mut self, wire: WireRepr, cause: Noun) -> Result<AcceptedPoke> {
-        let metadata = self.prepare_accepted_event_metadata(&wire, cause)?;
         let random_bytes = rand::random::<u64>();
         let bytes = random_bytes.as_bytes()?;
         let eny: Atom = Atom::from_bytes(&mut self.context.stack, &bytes);
@@ -2485,13 +2522,13 @@ impl Serf {
 
         let event_num = D(self.event_num.load(Ordering::SeqCst) + 1);
         let base_wire_noun = wire_to_noun(&mut self.context.stack, &wire);
-        let wire = T(&mut self.context.stack, &[D(tas!(b"poke")), base_wire_noun]);
+        let wire_noun = T(&mut self.context.stack, &[D(tas!(b"poke")), base_wire_noun]);
         let poke = T(
             &mut self.context.stack,
-            &[event_num, wire, eny.as_noun(), our.as_noun(), now.as_noun(), cause],
+            &[event_num, wire_noun, eny.as_noun(), our.as_noun(), now.as_noun(), cause],
         );
 
-        self.do_poke(poke, metadata.as_ref())
+        self.do_poke(poke, &wire, cause)
     }
 
     fn prepare_accepted_event_metadata(

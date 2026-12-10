@@ -1543,7 +1543,10 @@ pub fn derive_noun_decode(input: TokenStream) -> TokenStream {
                             if field_count == 0 {
                                 quote! {
                                     if #tag_match_expr {
-                                        return Ok(Self::#variant_name);
+                                        if noun.is_atom() {
+                                            return Ok(Self::#variant_name);
+                                        }
+                                        return Err(::noun_serde::NounDecodeError::InvalidEnumData);
                                     }
                                 }
                             } else if field_count == 1 {
@@ -1607,7 +1610,10 @@ pub fn derive_noun_decode(input: TokenStream) -> TokenStream {
                         Fields::Unit => {
                             quote! {
                                 if #tag_match_expr {
-                                    return Ok(Self::#variant_name);
+                                    if noun.is_atom() {
+                                        return Ok(Self::#variant_name);
+                                    }
+                                    return Err(::noun_serde::NounDecodeError::InvalidEnumData);
                                 }
                             }
                         }

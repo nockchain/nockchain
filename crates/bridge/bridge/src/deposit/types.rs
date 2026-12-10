@@ -1,4 +1,4 @@
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use nockchain_types::tx_engine::common::Hash as Tip5Hash;
 use nockchain_types::v1::Name;
 use nockchain_types::EthAddress;
@@ -114,13 +114,27 @@ const NOCK_BASE_UNIT: u128 = 10_000_000_000_000_000;
 /// 1 nick = 10^16 / 65,536 = 152,587,890,625 NOCK base units.
 const NOCK_BASE_PER_NICK: u128 = NOCK_BASE_UNIT / NICKS_PER_NOCK;
 
-/// Compute proposal hash:
-/// `keccak256(abi.encodePacked(txId[0..4], name_first[0..4], name_last[0..4], recipient, amount, blockHeight, asOf[0..4], nonce))`
-///
-/// NOTE: `amount` is in nicks (Nockchain internal units), but the hash is computed
-/// with the amount converted to NOCK base units to match the Solidity contract.
+/// The Base deployment for which deposit signatures are valid. `inbox_address`
+/// is the proxy address used by `address(this)` in MessageInbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepositDomain {
+    pub chain_id: u64,
+    pub inbox_address: Address,
+}
+
+impl DepositDomain {
+    pub fn new(chain_id: u64, inbox_address: Address) -> Self {
+        Self {
+            chain_id,
+            inbox_address,
+        }
+    }
+}
+
+/// Encode the deposit fields exactly as Solidity's packed hash payload. The
+/// amount is converted from nicks into NOCK base units here.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_proposal_hash(
+fn proposal_preimage(
     tx_id: &[u64; 5],
     name_first: &[u64; 5],
     name_last: &[u64; 5],
@@ -129,7 +143,7 @@ pub fn compute_proposal_hash(
     block_height: u64,
     as_of: &[u64; 5],
     nonce: u64,
-) -> [u8; 32] {
+) -> Vec<u8> {
     let mut encoded = Vec::new();
 
     for limb in tx_id {
@@ -156,6 +170,29 @@ pub fn compute_proposal_hash(
     let nonce_u256 = U256::from(nonce);
     encoded.extend_from_slice(&nonce_u256.to_be_bytes::<32>());
 
+    encoded
+}
+
+/// Hash a deposit for exactly one Base chain and MessageInbox deployment.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_domain_proposal_hash(
+    domain: DepositDomain,
+    tx_id: &[u64; 5],
+    name_first: &[u64; 5],
+    name_last: &[u64; 5],
+    recipient: &[u8; 20],
+    amount: u64,
+    block_height: u64,
+    as_of: &[u64; 5],
+    nonce: u64,
+) -> [u8; 32] {
+    let mut encoded = Vec::with_capacity(21 + 32 + 20 + 276);
+    encoded.extend_from_slice(b"NOCKCHAIN_DEPOSIT_V2");
+    encoded.extend_from_slice(&U256::from(domain.chain_id).to_be_bytes::<32>());
+    encoded.extend_from_slice(domain.inbox_address.as_slice());
+    encoded.extend_from_slice(&proposal_preimage(
+        tx_id, name_first, name_last, recipient, amount, block_height, as_of, nonce,
+    ));
     keccak256(&encoded)
 }
 
@@ -170,9 +207,7 @@ pub struct ProposedBaseCallData {
 /// Nock deposit request data matching Hoon `nock-deposit-request`:
 /// `[tx-id=tx-id:t name=nname:t recipient=base-addr amount=@ block-height=@ as-of=nock-hash nonce=@]`
 ///
-/// This structure contains all fields needed to compute the keccak256 hash
-/// that will be signed. The hash is computed over the ABI-encoded tuple of
-/// these fields: `keccak256(abi.encode(txId, name.first, name.last, recipient, amount, blockHeight, asOf, nonce))`
+/// The signature hash additionally binds the Base chain ID and inbox address.
 #[derive(Debug, Clone, NounEncode, NounDecode)]
 pub struct NockDepositRequestData {
     pub tx_id: Tip5Hash,
@@ -185,13 +220,14 @@ pub struct NockDepositRequestData {
 }
 
 impl NockDepositRequestData {
-    pub fn compute_proposal_hash(&self) -> [u8; 32] {
+    pub fn compute_domain_proposal_hash(&self, domain: DepositDomain) -> [u8; 32] {
         let tx_id_limbs = self.tx_id.to_array();
         let name_first_limbs = self.name.first.to_array();
         let name_last_limbs = self.name.last.to_array();
         let as_of_limbs = self.as_of.to_array();
 
-        compute_proposal_hash(
+        compute_domain_proposal_hash(
+            domain,
             &tx_id_limbs,
             &name_first_limbs,
             &name_last_limbs,
@@ -256,4 +292,39 @@ pub struct DepositSettlementData {
 pub struct DepositSettlementFee {
     pub address: AtomBytes,
     pub amount: u64,
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn deposit_hash_binds_chain_and_inbox() {
+        let tx_id = [1, 2, 3, 4, 5];
+        let name_first = [6, 7, 8, 9, 10];
+        let name_last = [11, 12, 13, 14, 15];
+        let as_of = [16, 17, 18, 19, 20];
+        let recipient = [0x42; 20];
+        let inbox_a = Address::from([0x11; 20]);
+        let inbox_b = Address::from([0x22; 20]);
+        let hash = |domain| {
+            compute_domain_proposal_hash(
+                domain, &tx_id, &name_first, &name_last, &recipient, 2, 42, &as_of, 1,
+            )
+        };
+        let expected = hash(DepositDomain::new(8453, inbox_a));
+        assert_eq!(
+            hex::encode(expected),
+            "c66558ef83b1bb30894cb251a722414a7ef4907c629030396fa0ab8154ee024b"
+        );
+        assert_eq!(expected, hash(DepositDomain::new(8453, inbox_a)));
+        assert_ne!(expected, hash(DepositDomain::new(8454, inbox_a)));
+        assert_ne!(expected, hash(DepositDomain::new(8453, inbox_b)));
+        assert_ne!(
+            expected,
+            keccak256(&proposal_preimage(
+                &tx_id, &name_first, &name_last, &recipient, 2, 42, &as_of, 1
+            ))
+        );
+    }
 }

@@ -1631,6 +1631,26 @@ fn validate_locally_recomputed_withdrawal_terms(
     Ok(())
 }
 
+/// Binds a sequencer handoff request to one node, withdrawal, epoch and turn.
+/// A recorded signature cannot advance a later handoff in the same epoch.
+pub(crate) fn compute_precanonical_handoff_digest(
+    id: &WithdrawalId,
+    epoch: u64,
+    next_handoff_index: u64,
+    turn_started_base_height: u64,
+    caller_node_id: u64,
+) -> [u8; 32] {
+    let mut payload = b"bridge.withdrawal.precanonical-handoff.v1".to_vec();
+    payload.extend_from_slice(&id.as_of.to_be_limb_bytes());
+    payload.extend_from_slice(&(id.base_event_id.0.len() as u64).to_be_bytes());
+    payload.extend_from_slice(&id.base_event_id.0);
+    payload.extend_from_slice(&epoch.to_be_bytes());
+    payload.extend_from_slice(&next_handoff_index.to_be_bytes());
+    payload.extend_from_slice(&turn_started_base_height.to_be_bytes());
+    payload.extend_from_slice(&caller_node_id.to_be_bytes());
+    keccak256(&payload)
+}
+
 /// Computes the domain-separated commit digest bridge operators sign when they
 /// commit to one withdrawal proposal hash for one epoch.
 ///
@@ -4729,7 +4749,12 @@ mod tests {
             1,
             runtime,
             test_signer(),
-            Arc::new(ProposalCache::new()),
+            Arc::new(ProposalCache::new_for_deployment(
+                crate::deposit::types::DepositDomain::new(
+                    8453,
+                    alloy::primitives::Address::from([0x11; 20]),
+                ),
+            )),
             test_bridge_status(),
             HashMap::new(),
             StopController::new().0,

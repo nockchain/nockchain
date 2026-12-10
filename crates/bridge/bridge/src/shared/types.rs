@@ -1202,12 +1202,17 @@ mod tests {
 
     use super::*;
     use crate::deposit::types::{
-        DepositId, NockDepositRequestData, NockDepositRequestKernelData, ProposedBaseCallData,
+        DepositDomain, DepositId, NockDepositRequestData, NockDepositRequestKernelData,
+        ProposedBaseCallData,
     };
     use crate::withdrawal::types::{
         CreateWithdrawalTxData, NockWithdrawalRequestKernelData, SelectedWithdrawalNoteData,
         WithdrawalId, WithdrawalProposalData, WithdrawalSnapshot,
     };
+
+    fn test_domain() -> DepositDomain {
+        DepositDomain::new(8454, alloy::primitives::Address::from([0x11; 20]))
+    }
 
     fn init_test_logging() {
         let _ = tracing_subscriber::fmt()
@@ -2408,7 +2413,7 @@ mod tests {
             nonce: 1,
         };
 
-        let proposal_hash = req.compute_proposal_hash();
+        let proposal_hash = req.compute_domain_proposal_hash(test_domain());
 
         assert_eq!(proposal_hash.len(), 32, "Proposal hash should be 32 bytes");
 

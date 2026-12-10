@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -29,6 +29,7 @@ use crate::shared::ingress::proto::{
     SequencerUpdateResponse,
 };
 use crate::shared::proposer::withdrawal_turn_proposer;
+use crate::shared::signing::verify_bridge_signature;
 use crate::shared::types::{zero_tip5_hash, BaseEventId, Tip5Hash};
 use crate::withdrawal::proposals::TrackedWithdrawalRequest;
 use crate::withdrawal::sequencer::approval::{
@@ -50,8 +51,9 @@ use crate::withdrawal::submission::{
     WITHDRAWAL_SUBMIT_DEFERRED_PREFIX,
 };
 use crate::withdrawal::transport::{
-    note_name_to_proto, proposal_from_proto, required_withdrawal_commit_signature_threshold,
-    verify_withdrawal_commit_certificate, withdrawal_id_from_proto, withdrawal_id_to_proto,
+    compute_precanonical_handoff_digest, note_name_to_proto, proposal_from_proto,
+    required_withdrawal_commit_signature_threshold, verify_withdrawal_commit_certificate,
+    withdrawal_id_from_proto, withdrawal_id_to_proto,
 };
 use crate::withdrawal::types::{WithdrawalProposalData, WithdrawalSequencerProposalArtifacts};
 
@@ -251,6 +253,8 @@ impl WithdrawalSequencerRpcService {
         &self,
         id: &crate::withdrawal::types::WithdrawalId,
         epoch: u64,
+        requested_next_handoff_index: u64,
+        requested_base_height: u64,
     ) -> Result<SequencerUpdateResponse, Status> {
         let Some(existing) = self
             .withdrawal_state_store
@@ -287,6 +291,17 @@ impl WithdrawalSequencerRpcService {
             Ok(height) => height,
             Err(response) => return Ok(response),
         };
+        let max_request_age = self.handoff_window_blocks.saturating_sub(1).min(2);
+        if requested_next_handoff_index != existing.handoff_index.saturating_add(1)
+            || current_base_height
+                .checked_sub(requested_base_height)
+                .is_none_or(|age| age > max_request_age)
+        {
+            return Ok(SequencerUpdateResponse {
+                request_accepted: false,
+                error: "handoff request is stale or claims a future base height".into(),
+            });
+        }
         let turn_started_base_height = existing.turn_started_base_height.ok_or_else(|| {
             Status::failed_precondition(format!(
                 "sequencer withdrawal {:?} epoch {} is missing turn_started_base_height",
@@ -1068,8 +1083,29 @@ impl WithdrawalSequencer for WithdrawalSequencerRpcService {
             .ok_or_else(|| Status::invalid_argument("missing withdrawal id"))?;
         let id = withdrawal_id_from_proto(&id)
             .map_err(|err| Status::invalid_argument(format!("invalid withdrawal id: {err}")))?;
+        let expected_address = self
+            .node_eth_addresses
+            .get(&inner.caller_node_id)
+            .ok_or_else(|| Status::permission_denied("unknown bridge node"))?;
+        let digest = compute_precanonical_handoff_digest(
+            &id, inner.epoch, inner.next_handoff_index, inner.turn_started_base_height,
+            inner.caller_node_id,
+        );
+        if verify_bridge_signature(
+            &digest,
+            &inner.signature,
+            &HashSet::from([*expected_address]),
+        )
+        .is_none()
+        {
+            return Err(Status::permission_denied(
+                "invalid bridge-node handoff signature",
+            ));
+        }
         let response = self
-            .advance_elapsed_precanonical_handoff(&id, inner.epoch)
+            .advance_elapsed_precanonical_handoff(
+                &id, inner.epoch, inner.next_handoff_index, inner.turn_started_base_height,
+            )
             .await?;
         Ok(Response::new(response))
     }
@@ -1776,6 +1812,30 @@ mod tests {
     fn test_withdrawal_signer() -> BridgeSigner {
         BridgeSigner::new(TEST_WITHDRAWAL_OPERATOR_KEY.to_string())
             .expect("valid withdrawal test signer")
+    }
+
+    async fn signed_handoff_request(
+        id: &crate::withdrawal::types::WithdrawalId,
+        epoch: u64,
+        next_handoff_index: u64,
+        turn_started_base_height: u64,
+    ) -> SequencerAdvancePrecanonicalHandoffRequest {
+        let caller_node_id = 1;
+        let digest = compute_precanonical_handoff_digest(
+            id, epoch, next_handoff_index, turn_started_base_height, caller_node_id,
+        );
+        let signature = test_withdrawal_signer()
+            .sign_hash(&digest)
+            .await
+            .expect("handoff signature");
+        SequencerAdvancePrecanonicalHandoffRequest {
+            withdrawal_id: Some(withdrawal_id_to_proto(id)),
+            epoch,
+            next_handoff_index,
+            turn_started_base_height,
+            caller_node_id,
+            signature: signature.as_bytes().to_vec(),
+        }
     }
 
     fn sample_node_pkhs() -> Vec<Tip5Hash> {
@@ -2850,7 +2910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn advance_precanonical_handoff_ignores_client_supplied_index_and_height() {
+    async fn advance_precanonical_handoff_rejects_stale_or_future_signed_turn() {
         let (rpc, withdrawal_state_store, base_height_tracker, _submitter, _dir) =
             open_rpc_service().await;
         let proposal = sample_proposal(0);
@@ -2869,19 +2929,30 @@ mod tests {
             .expect("register pending withdrawal");
         base_height_tracker.record_confirmed_base_height(200);
 
+        let unsigned = SequencerAdvancePrecanonicalHandoffRequest {
+            withdrawal_id: Some(withdrawal_id_to_proto(&proposal.id)),
+            epoch: proposal.epoch,
+            next_handoff_index: 1,
+            turn_started_base_height: 200,
+            caller_node_id: 1,
+            signature: Vec::new(),
+        };
+        assert_eq!(
+            rpc.advance_precanonical_handoff(Request::new(unsigned))
+                .await
+                .expect_err("unsigned handoff must be rejected")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
         let response = rpc
             .advance_precanonical_handoff(Request::new(
-                SequencerAdvancePrecanonicalHandoffRequest {
-                    withdrawal_id: Some(withdrawal_id_to_proto(&proposal.id)),
-                    epoch: proposal.epoch,
-                    next_handoff_index: 10_000,
-                    turn_started_base_height: 999_999,
-                },
+                signed_handoff_request(&proposal.id, proposal.epoch, 10_000, 999_999).await,
             ))
             .await
             .expect("advance pre-canonical handoff")
             .into_inner();
-        assert!(response.request_accepted, "response: {response:?}");
+        assert!(!response.request_accepted, "response: {response:?}");
 
         let status = withdrawal_state_store
             .fetch_sequenced_withdrawal(&proposal.id)
@@ -2889,8 +2960,77 @@ mod tests {
             .expect("fetch sequenced withdrawal")
             .expect("sequenced withdrawal exists");
         assert_eq!(status.state, WithdrawalState::Pending);
-        assert_eq!(status.handoff_index, 1);
-        assert_eq!(status.turn_started_base_height, Some(200));
+        assert_eq!(status.handoff_index, 0);
+        assert_eq!(status.turn_started_base_height, Some(100));
+    }
+
+    #[tokio::test]
+    async fn signed_noop_handoff_cannot_be_replayed_after_base_height_advances() {
+        let (rpc, withdrawal_state_store, base_height_tracker, _submitter, _dir) =
+            open_rpc_service().await;
+        let proposal = sample_proposal(0);
+        withdrawal_state_store
+            .ensure_tracked_withdrawal_ordering_at_base_height(
+                &TrackedWithdrawalRequest {
+                    id: proposal.id.clone(),
+                    recipient: proposal.recipient.clone(),
+                    amount: proposal.burned_amount,
+                    base_batch_end: proposal.base_batch_end,
+                    withdrawal_nonce: 1,
+                },
+                100,
+            )
+            .await
+            .expect("register pending withdrawal");
+        let signed = signed_handoff_request(&proposal.id, proposal.epoch, 1, 100).await;
+        assert!(
+            rpc.advance_precanonical_handoff(Request::new(signed.clone()))
+                .await
+                .expect("initial handoff response")
+                .into_inner()
+                .request_accepted
+        );
+
+        base_height_tracker.record_confirmed_base_height(200);
+        let replay = rpc
+            .advance_precanonical_handoff(Request::new(signed))
+            .await
+            .expect("replay response")
+            .into_inner();
+        assert!(!replay.request_accepted);
+        let status = withdrawal_state_store
+            .fetch_sequenced_withdrawal(&proposal.id)
+            .await
+            .expect("fetch sequenced withdrawal")
+            .expect("sequenced withdrawal exists");
+        assert_eq!(status.handoff_index, 0);
+    }
+
+    #[tokio::test]
+    async fn handoff_signature_rejects_tampered_turn_and_unknown_node() {
+        let (rpc, _store, _base_height_tracker, _submitter, _dir) = open_rpc_service().await;
+        let proposal = sample_proposal(0);
+        let signed = signed_handoff_request(&proposal.id, proposal.epoch, 1, 100).await;
+
+        let mut tampered = signed.clone();
+        tampered.next_handoff_index = 2;
+        assert_eq!(
+            rpc.advance_precanonical_handoff(Request::new(tampered))
+                .await
+                .expect_err("tampered signed turn must be rejected")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let mut unknown_node = signed;
+        unknown_node.caller_node_id = 99;
+        assert_eq!(
+            rpc.advance_precanonical_handoff(Request::new(unknown_node))
+                .await
+                .expect_err("unknown node must be rejected")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
     }
 
     #[tokio::test]
@@ -2924,12 +3064,7 @@ mod tests {
 
         let handoff_response = rpc
             .advance_precanonical_handoff(Request::new(
-                SequencerAdvancePrecanonicalHandoffRequest {
-                    withdrawal_id: Some(withdrawal_id_to_proto(&proposal.id)),
-                    epoch: proposal.epoch,
-                    next_handoff_index: 2,
-                    turn_started_base_height: 200,
-                },
+                signed_handoff_request(&proposal.id, proposal.epoch, 2, 200).await,
             ))
             .await
             .expect("advance pre-canonical handoff")

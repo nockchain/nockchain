@@ -114,3 +114,26 @@ fn multi_field_integer_tag_roundtrip_uses_numeric_atom() {
         MultiFieldNumericTag::from_noun(&noun, &space).expect("decode multi-field payload");
     assert_eq!(decoded, value);
 }
+
+#[test]
+fn unit_variant_rejects_trailing_payload() {
+    let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+    let ok_tag = nockvm::ext::make_tas(&mut stack, "ok").as_noun();
+    let garbage_payload = T(&mut stack, &[D(1), D(2)]);
+    let cell_with_garbage = T(&mut stack, &[ok_tag, garbage_payload]);
+    let cell_with_atom = T(&mut stack, &[ok_tag, D(42)]);
+    let space = NounSpace::stack_only(&stack);
+
+    assert_eq!(
+        MixedTags::from_noun(&ok_tag, &space).expect("bare unit tag must decode"),
+        MixedTags::Ok
+    );
+    assert!(
+        MixedTags::from_noun(&cell_with_garbage, &space).is_err(),
+        "unit variant must reject [%tag <cell garbage>]"
+    );
+    assert!(
+        MixedTags::from_noun(&cell_with_atom, &space).is_err(),
+        "unit variant must reject [%tag <atom garbage>]"
+    );
+}

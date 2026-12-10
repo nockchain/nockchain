@@ -949,7 +949,18 @@ impl NounSlab<NockJammer> {
         jammed: Bytes,
         max_nodes: usize,
     ) -> Result<Noun, CueError> {
-        NockJammer::cue_with_max_nodes(self, jammed, max_nodes)
+        NockJammer::cue_with_limits(self, jammed, max_nodes, usize::MAX)
+    }
+
+    /// Decode a jammed noun while bounding both encoded node count and
+    /// logical tree depth (accounting for backreferenced subtrees).
+    pub fn cue_into_with_limits(
+        &mut self,
+        jammed: Bytes,
+        max_nodes: usize,
+        max_depth: usize,
+    ) -> Result<Noun, CueError> {
+        NockJammer::cue_with_limits(self, jammed, max_nodes, max_depth)
     }
 }
 
@@ -978,6 +989,8 @@ pub enum CueError {
     TruncatedBuffer,
     #[error("cue: decoded noun exceeds node limit {max_nodes}")]
     NodeLimitExceeded { max_nodes: usize },
+    #[error("cue: decoded noun exceeds depth limit {max_depth}")]
+    DepthLimitExceeded { max_depth: usize },
 }
 
 /// Slab size from vector index, in 8-byte words
@@ -1089,8 +1102,8 @@ fn slab_mug(a: Noun, space: &NounSpace) -> u32 {
 }
 
 enum CueStackEntry {
-    DestinationPointer(*mut Noun),
-    BackRef(u64, *const Noun),
+    DestinationPointer(*mut Noun, usize),
+    BackRef(u64, *const Noun, usize),
 }
 
 // gonna use this like an ML module
@@ -1328,15 +1341,16 @@ impl Jammer for NockJammer {
     }
 
     fn cue(slab: &mut NounSlab, jammed: Bytes) -> Result<Noun, CueError> {
-        Self::cue_with_max_nodes(slab, jammed, usize::MAX)
+        Self::cue_with_limits(slab, jammed, usize::MAX, usize::MAX)
     }
 }
 
 impl NockJammer {
-    fn cue_with_max_nodes(
+    fn cue_with_limits(
         slab: &mut NounSlab,
         jammed: Bytes,
         max_nodes: usize,
+        max_depth: usize,
     ) -> Result<Noun, CueError> {
         fn take_bits<'a>(
             cursor: &mut usize,
@@ -1445,18 +1459,22 @@ impl NockJammer {
             }
         }
 
-        let mut backref_map = IntMap::new();
+        let mut backref_map: IntMap<u64, (Noun, usize)> = IntMap::new();
         let bitslice = jammed.view_bits::<Lsb0>();
         let mut cursor = 0usize;
         let mut res = D(0);
-        let mut stack = vec![CueStackEntry::DestinationPointer(&mut res)];
+        let mut stack = vec![CueStackEntry::DestinationPointer(&mut res, 0)];
+        let mut height_stack: Vec<usize> = Vec::new();
         let mut noun_counter = 0;
         loop {
             match stack.pop() {
-                Some(CueStackEntry::DestinationPointer(dest)) => {
+                Some(CueStackEntry::DestinationPointer(dest, depth)) => {
                     noun_counter += 1;
                     if noun_counter > max_nodes {
                         return Err(CueError::NodeLimitExceeded { max_nodes });
+                    }
+                    if depth > max_depth {
+                        return Err(CueError::DepthLimitExceeded { max_depth });
                     }
                     let backref = cursor as u64;
                     if cursor >= bitslice.len() {
@@ -1472,37 +1490,59 @@ impl NockJammer {
                             // 1 - backref
                             cursor += 1;
                             let backref = rub_backref(&mut cursor, bitslice)?;
-                            if let Some(noun) = backref_map.get(backref as u64) {
-                                unsafe {
-                                    *dest = *noun;
+                            if let Some(&(noun, ref_height)) = backref_map.get(backref as u64) {
+                                if depth.saturating_add(ref_height) > max_depth {
+                                    return Err(CueError::DepthLimitExceeded { max_depth });
                                 }
+                                unsafe {
+                                    *dest = noun;
+                                }
+                                height_stack.push(ref_height);
                             } else {
                                 Err(CueError::BadBackref)?
                             }
                         } else {
                             // 0 - cell
                             cursor += 1;
+                            let child_depth = depth
+                                .checked_add(1)
+                                .filter(|&d| d <= max_depth)
+                                .ok_or(CueError::DepthLimitExceeded { max_depth })?;
                             let (cell, cell_mem) = unsafe { Cell::new_raw_mut(slab) };
                             unsafe {
                                 *dest = cell.as_noun();
                             }
                             unsafe {
-                                stack.push(CueStackEntry::BackRef(backref, dest as *const Noun));
-                                stack
-                                    .push(CueStackEntry::DestinationPointer(&mut (*cell_mem).tail));
-                                stack
-                                    .push(CueStackEntry::DestinationPointer(&mut (*cell_mem).head));
+                                stack.push(CueStackEntry::BackRef(
+                                    backref, dest as *const Noun, depth,
+                                ));
+                                stack.push(CueStackEntry::DestinationPointer(
+                                    &mut (*cell_mem).tail,
+                                    child_depth,
+                                ));
+                                stack.push(CueStackEntry::DestinationPointer(
+                                    &mut (*cell_mem).head,
+                                    child_depth,
+                                ));
                             }
                         }
                     } else {
                         // 0 - atom
                         cursor += 1;
                         unsafe { *dest = rub_atom(slab, &mut cursor, bitslice)?.as_noun() };
-                        backref_map.insert(backref, unsafe { *dest });
+                        backref_map.insert(backref, (unsafe { *dest }, 0));
+                        height_stack.push(0);
                     }
                 }
-                Some(CueStackEntry::BackRef(backref, noun_ptr)) => {
-                    backref_map.insert(backref, unsafe { *noun_ptr });
+                Some(CueStackEntry::BackRef(backref, noun_ptr, depth)) => {
+                    let tail_height = height_stack.pop().unwrap_or(0);
+                    let head_height = height_stack.pop().unwrap_or(0);
+                    let cell_height = head_height.max(tail_height).saturating_add(1);
+                    if depth.saturating_add(cell_height) > max_depth {
+                        return Err(CueError::DepthLimitExceeded { max_depth });
+                    }
+                    backref_map.insert(backref, (unsafe { *noun_ptr }, cell_height));
+                    height_stack.push(cell_height);
                 }
                 None => {
                     break;
@@ -2466,6 +2506,92 @@ mod tests {
             elapsed < std::time::Duration::from_millis(250),
             "NockJammer::jam on {depth}-deep head-nested spine took {elapsed:?} (quadratic blowup)"
         );
+    }
+
+    #[test]
+    fn test_cue_into_with_limits_enforces_depth_across_spines_and_backrefs() {
+        let mut source: NounSlab = NounSlab::new();
+        let mut spine = D(0);
+        for _ in 0..32 {
+            spine = T(&mut source, &[D(1), spine]);
+        }
+        source.set_root(spine);
+        let jammed = source.jam();
+
+        let mut dst_fail: NounSlab = NounSlab::new();
+        assert!(matches!(
+            dst_fail.cue_into_with_limits(jammed.clone(), 10_000, 16),
+            Err(CueError::DepthLimitExceeded { max_depth: 16 })
+        ));
+
+        let mut dst_ok: NounSlab = NounSlab::new();
+        assert!(dst_ok.cue_into_with_limits(jammed, 10_000, 32).is_ok());
+
+        // Adversarial boundary check: left-spine, right-spine, and zig-zag spine at exact
+        // max_depth (must pass) and max_depth + 1 (must fail with DepthLimitExceeded).
+        let target_depth = 64usize;
+        for kind in ["left", "right", "zigzag"] {
+            let mut src: NounSlab = NounSlab::new();
+            let mut node = D(0);
+            for step in 0..target_depth {
+                node = match kind {
+                    "left" => T(&mut src, &[node, D(1)]),
+                    "right" => T(&mut src, &[D(1), node]),
+                    _ => {
+                        if step & 1 == 0 {
+                            T(&mut src, &[node, D(1)])
+                        } else {
+                            T(&mut src, &[D(1), node])
+                        }
+                    }
+                };
+            }
+            src.set_root(node);
+            let bytes = src.jam();
+
+            let mut ok_slab: NounSlab = NounSlab::new();
+            assert!(
+                ok_slab
+                    .cue_into_with_limits(bytes.clone(), 10_000, target_depth)
+                    .is_ok(),
+                "{kind} spine of depth {target_depth} must succeed at max_depth={target_depth}"
+            );
+            let mut err_slab: NounSlab = NounSlab::new();
+            assert!(
+                matches!(
+                    err_slab.cue_into_with_limits(bytes, 10_000, target_depth - 1),
+                    Err(CueError::DepthLimitExceeded { max_depth }) if max_depth == target_depth - 1
+                ),
+                "{kind} spine of depth {target_depth} must fail at max_depth={}",
+                target_depth - 1
+            );
+        }
+
+        // Backref-amplified spine: shared subtree of height 16 referenced at depth 16 => depth 32.
+        let mut backref_src: NounSlab = NounSlab::new();
+        let mut leaf_chain = D(7);
+        for _ in 0..16 {
+            leaf_chain = T(&mut backref_src, &[D(2), leaf_chain]);
+        }
+        // Place `leaf_chain` on the left first so jam emits it once, then nest 16 levels deep on the right
+        // referencing `leaf_chain` by backref (giving logical depth 16 + 16 = 32 on the right arm).
+        let mut right_chain = leaf_chain;
+        for _ in 0..15 {
+            right_chain = T(&mut backref_src, &[D(3), right_chain]);
+        }
+        let combined = T(&mut backref_src, &[leaf_chain, right_chain]);
+        backref_src.set_root(combined);
+        let backref_bytes = backref_src.jam();
+
+        let mut br_ok: NounSlab = NounSlab::new();
+        assert!(br_ok
+            .cue_into_with_limits(backref_bytes.clone(), 10_000, 32)
+            .is_ok());
+        let mut br_fail: NounSlab = NounSlab::new();
+        assert!(matches!(
+            br_fail.cue_into_with_limits(backref_bytes, 10_000, 31),
+            Err(CueError::DepthLimitExceeded { max_depth: 31 })
+        ));
     }
     // // This test _should_ fail under Miri
     // #[test]

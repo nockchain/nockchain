@@ -10,6 +10,7 @@ use crate::deposit::ports::BaseContractPort;
 use crate::deposit::types::{DepositId, DepositSubmission, SignatureSet};
 use crate::observability::metrics;
 use crate::observability::status::{BridgeStatus, BridgeStatusState, LastSubmittedDeposit};
+use crate::observability::tui::types::AlertSeverity;
 use crate::shared::types::NodeConfig;
 
 const SUBMIT_DEPOSIT_TIMEOUT_SECS: u64 = 60;
@@ -504,18 +505,17 @@ impl<B: BaseContractPort> PostingTickContext<B> {
         state.ticks_executed = state.ticks_executed.saturating_add(1);
         let mut outcome = PostingTickOutcome::default();
 
-        let ready_proposals = match self.ports.proposal_cache.ready_proposals() {
+        let unconfirmed_proposals = match self.ports.proposal_cache.unconfirmed_proposals() {
             Ok(proposals) => proposals,
             Err(e) => {
-                error!(target: "bridge.posting", error=%e, "failed to fetch ready proposals");
+                error!(target: "bridge.posting", error=%e, "failed to fetch unconfirmed proposals");
                 return outcome;
             }
         };
 
-        if ready_proposals.is_empty() {
+        if unconfirmed_proposals.is_empty() {
             return outcome;
         }
-        outcome.ready_proposals = ready_proposals.len();
 
         let last_chain_nonce = match self.ports.base_bridge.get_last_deposit_nonce().await {
             Ok(n) => n,
@@ -527,7 +527,63 @@ impl<B: BaseContractPort> PostingTickContext<B> {
         self.control
             .bridge_status
             .update_last_deposit_nonce(last_chain_nonce);
-        let next_nonce = last_chain_nonce + 1;
+        let Some(next_nonce) = last_chain_nonce.checked_add(1) else {
+            error!(target: "bridge.posting", "on-chain deposit nonce overflow");
+            return outcome;
+        };
+
+        // A peer confirmation is only a hint. Reconcile every locally known
+        // proposal, including Collecting and Failed states, against the
+        // contract's exact processed-deposit marker before treating the
+        // on-chain nonce cursor as evidence of settlement.
+        for (deposit_id, proposal_state) in unconfirmed_proposals {
+            if proposal_state.proposal.nonce > last_chain_nonce {
+                break;
+            }
+            let proposal_id = hex::encode(proposal_state.proposal_hash);
+            match self
+                .ports
+                .base_bridge
+                .is_deposit_processed(&proposal_state.proposal.tx_id)
+                .await
+            {
+                Ok(true) => {
+                    if let Err(err) = self.ports.proposal_cache.mark_confirmed(&deposit_id) {
+                        error!(target: "bridge.posting", proposal_hash=%proposal_id, error=%err, "failed to mark processed deposit confirmed");
+                        return outcome;
+                    }
+                }
+                Ok(false) => {
+                    error!(target: "bridge.posting", proposal_hash=%proposal_id, nonce=proposal_state.proposal.nonce, last_chain_nonce, "chain nonce passed an unprocessed deposit");
+                    self.control.bridge_status.push_alert(
+                        AlertSeverity::Error,
+                        "Unsettled Deposit Nonce Gap".to_string(),
+                        format!(
+                            "Deposit {} at nonce {} was skipped by on-chain cursor {}; operator recovery required",
+                            proposal_id, proposal_state.proposal.nonce, last_chain_nonce
+                        ),
+                        "deposit-nonce-gap".to_string(),
+                    );
+                    return outcome;
+                }
+                Err(err) => {
+                    error!(target: "bridge.posting", proposal_hash=%proposal_id, error=%err, "could not verify on-chain deposit settlement");
+                    return outcome;
+                }
+            }
+        }
+
+        let ready_proposals = match self.ports.proposal_cache.ready_proposals() {
+            Ok(proposals) => proposals,
+            Err(e) => {
+                error!(target: "bridge.posting", error=%e, "failed to fetch ready proposals");
+                return outcome;
+            }
+        };
+        if ready_proposals.is_empty() {
+            return outcome;
+        }
+        outcome.ready_proposals = ready_proposals.len();
 
         debug!(
             target: "bridge.posting",
@@ -584,14 +640,9 @@ impl<B: BaseContractPort> PostingTickContext<B> {
 
             let is_proposer = match decision {
                 PostingCandidateDecision::MarkConfirmedOnChain => {
-                    debug!(
-                        target: "bridge.posting",
-                        proposal_hash=%proposal_id,
-                        nonce=proposal_state.proposal.nonce,
-                        last_chain_nonce=last_chain_nonce,
-                        "proposal already confirmed on chain, marking confirmed"
-                    );
-                    let _ = self.ports.proposal_cache.mark_confirmed(&deposit_id);
+                    // Reconciliation above already confirmed every proposal
+                    // at or below the cursor; this state can only race with a
+                    // concurrent cache update.
                     continue;
                 }
                 PostingCandidateDecision::WaitForEarlierNonce => {

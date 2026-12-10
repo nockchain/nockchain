@@ -306,7 +306,7 @@ impl<B: BaseContractPort> SigningTickContext<B> {
         use crate::shared::signing::verify_bridge_signature;
 
         let my_eth_address = self.node.signer.address();
-        let proposal_hash = req.compute_proposal_hash();
+        let proposal_hash = self.ports.proposal_cache.compute_proposal_hash(req);
         let proposal_id = hex::encode(proposal_hash);
 
         self.control
