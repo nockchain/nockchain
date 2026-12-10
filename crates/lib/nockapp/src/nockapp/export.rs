@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use bincode::{config, encode_to_vec, Decode, Encode};
@@ -132,6 +134,37 @@ impl ExportedState {
     }
 }
 
+pub(crate) async fn encode_loadstate<J: Jammer>(state: LoadState) -> Result<Vec<u8>, NockAppError> {
+    let bytes =
+        tokio::task::spawn_blocking(move || ExportedState::from_loadstate::<J>(state).encode())
+            .await??;
+    Ok(bytes)
+}
+
+pub(super) fn write_new_state(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(parent)?
+    };
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).map_err(|err| err.error)?;
+    #[cfg(unix)]
+    dir.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -170,6 +203,22 @@ mod tests {
         let decoded = ExportedState::decode(&encoded).expect("decode exported state");
 
         assert_eq!(decoded, state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn write_new_state_preserves_dangling_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("missing.jam");
+        let export = temp.path().join("export.jam");
+        std::os::unix::fs::symlink(&target, &export).expect("create symlink");
+
+        let err = write_new_state(&export, b"backup").expect_err("refuse existing symlink");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_link(&export).expect("read symlink"), target);
+        assert!(!target.exists());
     }
 
     #[test]
