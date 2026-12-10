@@ -26,7 +26,7 @@ A `spend-condition` is a list of lock primitives (AND logic):
 Rust serialization mirror:
 
 ```rust
-// crates/nockchain-types/src/tx_engine/v1/tx.rs:478-484
+// crates/lib/nockchain-types/src/tx_engine/v1/tx.rs:478-484
 pub enum LockPrimitive {
     Pkh(Pkh),       // %pkh - Pay-to-public-key-hash (M-of-N Schnorr)
     Tim(LockTim),   // %tim - Timelock constraints
@@ -42,7 +42,7 @@ Defined in Hoon as `[%pkh m=@ hashes=(z-set hash)]`: a threshold `m` and a set o
 Rust serialization mirror:
 
 ```rust
-// crates/nockchain-types/src/tx_engine/v1/tx.rs:534-539
+// crates/lib/nockchain-types/src/tx_engine/v1/tx.rs:534-539
 pub struct Pkh {
     pub m: u64,            // Required signature count (threshold)
     pub hashes: Vec<Hash>, // z-set of public key hashes
@@ -70,7 +70,7 @@ The Pkh primitive uses **public key hashes** rather than public keys directly. T
 The `PkhSignature` in the witness provides the satisfying data:
 
 ```rust
-// crates/nockchain-types/src/tx_engine/v1/tx.rs:296-301
+// crates/lib/nockchain-types/src/tx_engine/v1/tx.rs:296-301
 pub struct PkhSignatureEntry {
     pub hash: Hash,                   // The pubkey hash being satisfied
     pub pubkey: SchnorrPubkey,        // The actual public key
@@ -164,7 +164,7 @@ Hax requires the spender to reveal preimages whose hashes match the committed va
 The `hax` field in the Witness provides preimage revelations:
 
 ```rust
-// crates/nockchain-types/src/tx_engine/v1/tx.rs:253-258
+// crates/lib/nockchain-types/src/tx_engine/v1/tx.rs:253-258
 pub struct HaxPreimage {
     pub hash: Hash,
     pub value: bytes::Bytes,  // Jammed noun bytes
@@ -209,6 +209,19 @@ This is Nockchain's equivalent of Bitcoin's `OP_RETURN` — used for:
 - **Data anchoring**: Committing data to the chain without creating spendable outputs
 - **Mining commitments**: Permanently locking value as a proof mechanism
 
+## Protocol-Fund Recovery
+
+Protocol-fund coinbase notes whose first name is `fund-note-firstname` use the
+dedicated recovery rule in `check-context`. Their original lock wrapped the
+fund's multisig lock root as a public-key hash, so recovery checks the revealed
+multisig condition against `protocol-fund-address` instead of checking the
+original Merkle path.
+
+The revealed spend condition must hash to the pinned fund target, and its
+primitives must verify against the spending transaction's signature hash. The
+configured fund maturity rule still applies. Mempool validation and block
+admission share this rule; ordinary lock-condition handling is unchanged.
+
 ## Composition Model
 
 ### AND Logic: Within a SpendCondition
@@ -216,7 +229,7 @@ This is Nockchain's equivalent of Bitcoin's `OP_RETURN` — used for:
 A `SpendCondition` is a **list** of `LockPrimitive` values. All primitives in the list must be satisfied — AND logic:
 
 ```rust
-// crates/nockchain-types/src/tx_engine/v1/tx.rs:442-443
+// crates/lib/nockchain-types/src/tx_engine/v1/tx.rs:442-443
 pub struct SpendCondition(pub Vec<LockPrimitive>);
 ```
 
