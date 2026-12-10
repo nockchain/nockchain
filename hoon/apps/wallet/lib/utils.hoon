@@ -908,6 +908,23 @@
         |=  note=nnote-1:v1:transact
         (^note note (lock-data note-data.note) %.n)
     ::
+      ++  lock-metadata-first-name
+        |=  data=lock-metadata:wt
+        ^-  hash:transact
+        =?  data  ?=(^ -.data)
+          [%1 %lock data]
+        ?>  ?=(@ -.data)
+        ?-    -.+.data
+            %lock
+          (first:nname:transact (hash:lock:transact lock.data))
+            %lock-root
+          (first:nname:transact root.data)
+            %bridge-deposit
+          (first:nname:transact root.data)
+            %bridge-withdrawal
+          (first:nname:transact root.data)
+        ==
+    ::
       ++  note-from-output
         ~/  %disp-nfo
         |=  $:  note=nnote-1:v1:transact
@@ -917,6 +934,11 @@
         =/  lock-info=@t
           ?~  metadata
             (lock-data note-data.note)
+          ?.  =((lock-metadata-first-name u.metadata) -.name.note)
+            ;:  (cury cat 3)
+                '\0a  - WARNING: output lock metadata does not match committed first-name: '
+                (to-b58:hash:transact -.name.note)
+            ==
           (lock-metadata u.metadata)
         (^note note lock-info %.y)
     ::
