@@ -229,6 +229,24 @@ impl FormulaArena {
         })
     }
 
+    /// Construct an opcode formula from existing argument IDs.
+    ///
+    /// ```
+    /// use honk::native::ir::formula_dag::FormulaArena;
+    /// use nockapp::noun::slab::NounSlab;
+    /// use nockvm::noun::{NounAllocator, D, T};
+    ///
+    /// let mut arena = FormulaArena::new();
+    /// let subject = arena.slot_u64(1);
+    /// let query = arena.slot_u64(2);
+    /// let built = arena.op(13u8.into(), &[subject, query]);
+    ///
+    /// let mut slab: NounSlab = NounSlab::new();
+    /// let subject = T(&mut slab, &[D(0), D(1)]);
+    /// let query = T(&mut slab, &[D(0), D(2)]);
+    /// let formula = T(&mut slab, &[D(13), subject, query]);
+    /// assert_eq!(arena.import(formula, &slab.noun_space()).expect("valid formula"), built);
+    /// ```
     pub fn op(&mut self, code: NockOpcode, args: &[FormulaId]) -> FormulaId {
         self.intern(FormulaNode::Op {
             code,

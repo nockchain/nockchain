@@ -76,6 +76,12 @@ impl NockOpcode {
     pub const SCRY: Self = Self(12);
 }
 
+impl From<u8> for NockOpcode {
+    fn from(code: u8) -> Self {
+        Self(code)
+    }
+}
+
 impl HoonIdentity {
     #[inline]
     pub(crate) fn of(hoon: &Hoon) -> Self {

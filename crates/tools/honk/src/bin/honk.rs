@@ -2383,7 +2383,6 @@ impl<'a> NativeBuildContext<'a> {
                 let (ty, formula, swet_trap) = trace_timed(format!("swetting {label}"), || {
                     self.native_swet_vase_trap(subject_ty, subject_trap, &expr, vet)
                 })?;
-                self.reset_eval_memo_if_needed(path);
                 let vase = self.kick_trap(swet_trap, &label)?;
                 let value = vase
                     .in_space(&self.ut.slab.noun_space())

@@ -188,6 +188,16 @@ nockchain-wallet derive-child 42 --hardened --label "my-key"
 
 Derives a child public or private key at the given index from the current master key.
 
+### Derive a Batch of Child Keys
+
+```bash
+nockchain-wallet derive-child-batch --start-index 42 --count 3 --hardened
+```
+
+Derives `--count` consecutive child keys starting at `--start-index`. All
+indices in the batch must be below `2^31`. Omit `--hardened` for unhardened
+derivation, as with `derive-child`.
+
 ### Recover a Child Export
 
 If a retained child extended key lacks usable hierarchy metadata, select its
@@ -268,7 +278,6 @@ check. Key recovery and message-signature verification are not confirmation of
 a funded spend; transactions still follow the normal version-specific ownership
 and canonical-chain confirmation rules.
 
-
 ### Managing Addresses
 
 ```bash
@@ -322,6 +331,24 @@ Shows only the notes associated with the specified public key. Useful for filter
 
 You must add the watch-only identifier to the wallet before it will be recognized.
 
+### Multisig Watch Listing
+
+For a two-of-two example, set `PKH_A` and `PKH_B` to two participants' public
+v1 payee hashes. No seed phrases or private keys are needed. Set `FIRST_NAME`
+to the base58 `First name` printed by [`watch multisig`](#watch-only-tracking).
+For protocol-fund coinbase notes, use the `Protocol-fund note name` printed
+separately instead; both commands match the supplied name exactly.
+
+```bash
+nockchain-wallet watch multisig --threshold 2 --participants "$PKH_A,$PKH_B"
+
+# List notes for an already-watched multisig, in CSV format
+nockchain-wallet list-notes-by-multisig-csv "$FIRST_NAME"
+
+# Show the aggregate balance of an already-watched multisig
+nockchain-wallet show-balance-multisig "$FIRST_NAME"
+```
+
 ### List Notes by Public Key (CSV format)
 
 ```bash
@@ -338,10 +365,26 @@ snapshot; an unknown block or a missing non-genesis balance is not an empty bala
 ### Show Wallet Data
 
 ```bash
+# Aggregate wallet balance: total notes and total nicks held
 nockchain-wallet show-balance
+
+# Export a master public key
+nockchain-wallet export-master-pubkey
+
+# Show the key tree structure without values
+nockchain-wallet show-key-tree
+
+# Show the master zpub extended public key
+nockchain-wallet show-master-zpub
+
+# Show the seed phrase for the active master key (sensitive)
+nockchain-wallet show-seedphrase
 ```
 
-Displays the aggregate wallet balance, including the total number of notes and the total nicks held. Additional `%show` paths are not exposed via the CLI.
+**Warning:** Both `show-seedphrase` and `show-key-tree --include-values` can
+print stored seed phrases. Use them only in a private terminal, not during
+screen sharing or in automated logs. Keep any captured output secret. Use
+`show-key-tree` without `--include-values` to inspect the structure alone.
 
 ## Transaction Creation
 
@@ -603,6 +646,32 @@ nockchain-wallet \
 - Currently, the private API cannot be queried with this request
 - The command is lightweight and does not perform a full balance sync.
 
+### Check a transaction's lifecycle status (public API only)
+
+`tx-status` uses the [public gRPC API](#public-api-default) and rejects
+`--client private`. It does not open the local wallet or sync balances. Set
+`TX_ID` to the base58-encoded transaction ID.
+
+```bash
+# Report once using the default public endpoint
+nockchain-wallet tx-status "$TX_ID"
+
+# Poll until confirmed; --wait defaults to 600 seconds
+nockchain-wallet tx-status "$TX_ID" --wait
+
+# Specify a different public gRPC endpoint and wait timeout
+nockchain-wallet --client public \
+  --public-grpc-server-addr https://public-node.example.com \
+  tx-status "$TX_ID" --wait --timeout-secs 120
+```
+
+The result is specific to the node queried. `confirmed` includes the block
+height, block ID, and confirmation count. `pending` means the node reports
+accepting the transaction but does not report block inclusion. `unknown to
+node` means the query did not establish either. With `--wait`, the command
+checks for confirmation before checking the timeout on each poll. The timeout
+is a polling cutoff, not a hard deadline: a poll can still report confirmation
+after that time, or exit unsuccessfully if no confirmation is found.
 
 ## Message Signing and Verification
 
