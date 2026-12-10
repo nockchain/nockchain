@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bitvec::prelude::{BitSlice, Lsb0};
 use either::Either::{Left, Right};
+use smallvec::SmallVec;
 
 use crate::hamt::MutHamt;
 use crate::interpreter::Error::{self, *};
@@ -598,7 +599,7 @@ pub fn lookup_structural_hash_128(
 pub fn jam(stack: &mut NockStack, noun: Noun) -> Atom {
     let space = stack.noun_space();
     let hashes = compute_structural_hashes_128(noun, &space);
-    let mut backref_map: std::collections::HashMap<u128, Vec<(Noun, u64)>> =
+    let mut backref_map: std::collections::HashMap<u128, SmallVec<[(Noun, u64); 1]>> =
         std::collections::HashMap::with_capacity(hashes.len().min(1 << 20));
     let size = 8;
     let (atom, slice) = unsafe { IndirectAtom::new_raw_mut_bitslice(stack, size) };
@@ -618,38 +619,31 @@ pub fn jam(stack: &mut NockStack, noun: Noun) -> Atom {
         } else {
             let noun = unsafe { *(stack.top::<Noun>()) };
             let h128 = lookup_structural_hash_128(noun, &space, &hashes);
-            if let Some(bucket) = backref_map.get(&h128) {
-                if let Some(&(_, backref)) = bucket.iter().find(|(entry_noun, _)| {
-                    (unsafe { noun.raw_equals(entry_noun) })
-                        || crate::ext::noun_equality(
-                            noun.in_space(&space),
-                            entry_noun.in_space(&space),
-                        )
-                }) {
-                    match noun.as_either_atom_cell() {
-                        Left(atom) => {
-                            let atom_size = met0_usize(atom, &space);
-                            let backref_size = met0_u64_to_usize(backref);
-                            if atom_size <= backref_size {
-                                jam_atom(stack, &mut state, atom, &space);
-                            } else {
-                                jam_backref(stack, &mut state, backref, &space);
-                            }
-                        }
-                        Right(_cell) => {
+            let bucket = backref_map.entry(h128).or_default();
+            if let Some(&(_, backref)) = bucket.iter().find(|(entry_noun, _)| {
+                (unsafe { noun.raw_equals(entry_noun) })
+                    || crate::ext::noun_equality(noun.in_space(&space), entry_noun.in_space(&space))
+            }) {
+                match noun.as_either_atom_cell() {
+                    Left(atom) => {
+                        let atom_size = met0_usize(atom, &space);
+                        let backref_size = met0_u64_to_usize(backref);
+                        if atom_size <= backref_size {
+                            jam_atom(stack, &mut state, atom, &space);
+                        } else {
                             jam_backref(stack, &mut state, backref, &space);
                         }
                     }
-                    unsafe {
-                        stack.pop::<Noun>();
-                    };
-                    continue 'jam;
+                    Right(_cell) => {
+                        jam_backref(stack, &mut state, backref, &space);
+                    }
                 }
+                unsafe {
+                    stack.pop::<Noun>();
+                };
+                continue 'jam;
             }
-            backref_map
-                .entry(h128)
-                .or_default()
-                .push((noun, state.cursor as u64));
+            bucket.push((noun, state.cursor as u64));
             match noun.as_either_atom_cell() {
                 Left(atom) => {
                     jam_atom(stack, &mut state, atom, &space);

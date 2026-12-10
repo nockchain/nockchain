@@ -2,6 +2,7 @@
 
 use std::alloc::Layout;
 use std::fmt::Debug;
+use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
 
@@ -1180,6 +1181,7 @@ impl Jammer for NockJammer {
         struct JamMemo {
             entries: Vec<(u128, Noun, u64)>,
             empty: Vec<bool>,
+            slot_hasher: RandomState,
             mask: usize,
             len: usize,
         }
@@ -1190,6 +1192,7 @@ impl Jammer for NockJammer {
                 Self {
                     entries: vec![(0, D(0), 0); cap],
                     empty: vec![true; cap],
+                    slot_hasher: RandomState::new(),
                     mask: cap - 1,
                     len: 0,
                 }
@@ -1197,10 +1200,7 @@ impl Jammer for NockJammer {
 
             #[inline]
             fn slot_of(&self, hash: u128) -> usize {
-                let mut key = (hash as u64) ^ ((hash >> 64) as u64);
-                key = (key ^ (key >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                key = (key ^ (key >> 27)).wrapping_mul(0x94d049bb133111eb);
-                (key ^ (key >> 31)) as usize & self.mask
+                self.slot_hasher.hash_one(hash) as usize & self.mask
             }
 
             fn grow(&mut self) {
