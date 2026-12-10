@@ -81,8 +81,9 @@ pub async fn run() -> Result<()> {
         .context("Failed to install dependencies")?;
 
     println!("\nAll done! Project is ready.");
-    println!("   cd {}", project_name.cyan());
-    println!("   nockup run");
+    let prefix = if target_dir.is_absolute() { "" } else { "./" };
+    let run_path = format!("'{prefix}{}'", project_name.replace('\'', "'\\''"));
+    println!("   nockup project run {}", run_path.cyan());
     Ok(())
 }
 
