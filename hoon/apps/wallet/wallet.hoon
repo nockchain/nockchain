@@ -184,6 +184,12 @@
       [%blockchain-constants ~]
     ``bc.state
     ::
+      [%fund-spend-policy height=@ta ~]
+    =/  maybe-height  (rush height.pole dim:ag)
+    ?~  maybe-height  ~
+    =/  candidate-height=@ud  u.maybe-height
+    ``[candidate-height protocol-fund-address:t fund-note-firstname:t (fund-minimum-at:t candidate-height)]
+    ::
       [%state ~]
     ``state
     ::
@@ -343,6 +349,7 @@
         %show                  (show:utils state path.cause)
         %keygen                (do-keygen cause)
         %derive-child          (do-derive-child cause)
+        %recover-child         (do-recover-child cause)
         %list-notes            (do-list-notes cause)
         %list-notes-by-address  (do-list-notes-by-address cause)
         %list-notes-by-address-csv  (do-list-notes-by-address-csv cause)
@@ -358,6 +365,7 @@
         %verify-hash           (do-verify-hash cause)
         %import-keys           (do-import-keys cause)
         %import-extended       (do-import-extended cause)
+        %import-extended-checked  (do-import-extended-checked cause)
         %watch-address         (do-watch-address cause)
         ::%watch-first-name      (do-watch-first-name cause)
         %watch-address-multisig  (do-watch-address-multisig cause)
@@ -638,12 +646,33 @@
         [%exit 0]
     ==
   ::
+  ::  File-based extended import must report parsing/credential failures,
+  ::  rather than allowing the outer crash consumer to report success.
+  ++  do-import-extended-checked
+    |=  =cause:wt
+    ?>  ?=(%import-extended-checked -.cause)
+    =/  result  (mule |.((do-import-extended cause)))
+    ?-  -.result
+      %.y  p.result
+      %.n
+        :_  state
+        ~[[%markdown '## Extended key import rejected: invalid key material; wallet unchanged.'] [%exit 1]]
+    ==
+  ::
   ++  do-import-extended
     |=  =cause:wt
-    ?>  ?=(%import-extended -.cause)
+    ?>  ?=(?(%import-extended %import-extended-checked) -.cause)
     ::  log only non-secret metadata (key type, protocol version, depth, public
     ::  fingerprint), never the raw extended key.
     =/  core  (from-extended-key:s10 extended-key.cause)
+    =/  valid-material=?
+      ?.  ?=(%import-extended-checked -.cause)
+        %.y
+      ?&  !inf.pub:core
+          (lth prv:core n:core)
+          (based:schnorr-pubkey:transact pub:core)
+      ==
+    ?>  valid-material
     =/  is-private=?  !=(0 prv:core)
     %-  (debug "import-extended: type={<?:(is-private %prv %pub)>} v={<protocol-version:core>} dep={<dep:core>} pub={<(en:base58:wrap public-key:core)>}")
     =/  key-type=?(%pub %prv)  ?:(is-private %prv %pub)
@@ -666,11 +695,17 @@
       ?:  is-private
         (crip "imported-private-{<(end [3 4] public-key:core)>}")
       (crip "imported-public-{<(end [3 4] public-key:core)>}")
-    ::  if this is a master key (no parent), set as master
+    ::  A root import may add a master, but must not silently switch an
+    ::  existing wallet's active tree. Switching uses the explicit command.
     ?:  =(0 dep:core)
+      =/  previous-master=(unit coil:wt)  active-master.state
       =.  active-master.state  (some public-coil)
       =.  keys.state  (key:put:v imported-coil ~ `key-label)
       =.  keys.state  (key:put:v public-coil ~ `key-label)
+      =.  active-master.state
+        ?~  previous-master
+          (some public-coil)
+        previous-master
       =/  extended-type=tape  ?:(is-private "private" "public")
       :_  state
       :~  :-  %markdown
@@ -680,7 +715,7 @@
 
           - Imported Extended Key: {(trip extended-key.cause)}
           - Assigned Label: {(trip key-label)}
-          - Set as active master key
+          - {?~(previous-master "Set as active master key" "Active master key unchanged")}
           """
           [%exit 0]
       ==
@@ -699,7 +734,7 @@
       ==
     =/  master-pubkey-coil=coil:wt  (public:active:wt active-master.state)
     =/  expected-children=(set coil:wt)
-      (derive-child:v ind:core)
+      +:(derive-child:v ind:core)
     =/  imported-pubkey=@  public-key:core
     ::  find the public key coil from the derived children set
     =/  expected-pubkey-coil=(unit coil:wt)
@@ -900,11 +935,9 @@
     =/  raw=raw-tx:v1:transact  (new:raw-tx:v1:transact signed-spends)
     =/  =tx:v1:transact  (new:tx:v1:transact raw height.balance.state)
     =/  fees=@  (roll-fees:spends:v1:transact signed-spends)
-    ::  Consensus word-count min-fee for the FULLY-SIGNED spends -- this is what
-    ::  +process:tx-acc enforces at block inclusion (a short fee is rejected with
-    ::  %v1-insufficient-fee), while the mempool/heard-tx path does NOT check it.
-    ::  Surfacing paid-vs-required makes an underpaid tx (which would gossip fine
-    ::  but never get mined) visible up front.
+    ::  Consensus word-count min-fee for the fully signed spends. Both block
+    ::  inclusion and mempool admission reject a short fee, so surface the
+    ::  paid-vs-required comparison before broadcast.
     =/  min-fee=@  (calculate-min-fee:spends:t [signed-spends height.balance.state])
     =/  fee-ok=?  (gte fees min-fee)
     =/  tx-display=@t
@@ -918,8 +951,8 @@
       ==
     =+  data=data:*blockchain-constants:transact
     =/  valid=(reason:dumb ~)
-      %-  validate-with-context:spends:transact
-      [(zh-molt:hz notes.balance.state) signed-spends height.balance.state max-size.data bythos-phase.bc.state]
+      %-  validate-with-context:spends:t
+      [(zh-molt:hz notes.balance.state) signed-spends +(height.balance.state) max-size.data bythos-phase.bc.state]
     ?-    -.valid
         %.y
       =/  nock-cause=$>(%fact cause:dumb)
@@ -933,7 +966,7 @@
         ## Broadcast Tx
         - TX {(trip (to-b58:hash:transact id.raw))} passed local validation and was broadcast to the node.
         - NOTE: this only means it entered the mempool -- it is NOT yet mined. Track it with `nockchain-wallet tx-status {(trip (to-b58:hash:transact id.raw))}`.
-        - Fee: paid {(trip (format-ui:common:display:utils fees))} nicks, consensus minimum {(trip (format-ui:common:display:utils min-fee))} nicks{?:(fee-ok "" " -- WARNING: fee is below the consensus minimum; miners will reject it at block inclusion, so it will gossip but never confirm")}.
+        - Fee: paid {(trip (format-ui:common:display:utils fees))} nicks, consensus minimum {(trip (format-ui:common:display:utils min-fee))} nicks{?:(fee-ok "" " -- WARNING: fee is below the consensus minimum; nodes will reject it at mempool admission")}.
         ---
 
         """
@@ -1839,28 +1872,71 @@
         [%exit 0]
     ==
   ::
+  ::  Verify retained child material before deriving or writing any keys.
+  ::  The index is supplied independently; ancestry in the input is not used.
+  ++  do-recover-child
+    |=  =cause:wt
+    ?>  ?=(%recover-child -.cause)
+    ?:  (gte i.cause (bex 31))
+      child-recovery-failed
+    ?~  active-master.state
+      child-recovery-failed
+    ?:  &(hardened.cause !~(master has:v %prv))
+      child-recovery-failed
+    =/  result  (mule |.((do-derive-child cause)))
+    ?-  -.result
+      %.y  p.result
+      %.n  child-recovery-failed
+    ==
+  ::
+  ++  child-recovery-failed
+    ^-  [(list effect:wt) state:wt]
+    :_  state
+    ~[[%markdown '## Child recovery rejected: key material does not match the active parent and supplied index; wallet unchanged.'] [%exit 1]]
+  ::
   ::  derives child keys of current master key
   ::  at index `i`. this will overwrite existing paths if
   ::  the master key changes
   ++  do-derive-child
     |=  =cause:wt
-    ?>  ?=(%derive-child -.cause)
+    ?>  ?=(?(%derive-child %recover-child) -.cause)
     =/  index
       ?:  hardened.cause
         (add i.cause (bex 31))
       i.cause
-    =/  derived-keys=(set coil:wt)  (derive-child:v index)
+    ::  The returned core and stored coils share key material and protocol version.
+    ::  The core additionally retains depth, index, and parent fingerprint.
+    =/  [child-core=_(from-private:s10 *keyc:s10) derived-keys=(set coil:wt)]
+      (derive-child:v index)
+    =/  material-matches=?
+      ?.  ?=(%recover-child -.cause)
+        %.y
+      =/  retained  (from-extended-key:s10 extended-key.cause)
+      ?&  =(public-key:retained public-key:child-core)
+          =(chain-code:retained chain-code:child-core)
+          =(protocol-version:retained protocol-version:child-core)
+          |(=(0 prv:retained) =(prv:retained prv:child-core))
+      ==
+    ?.  material-matches
+      child-recovery-failed
+    =/  label=(unit @tas)
+      ?:  ?=(%derive-child -.cause)
+        label.cause
+      ~
     =.  keys.state
       %-  ~(rep in derived-keys)
       |=  [=coil:wt keys=_keys.state]
       =.  keys.state  keys
-      (key:put:v coil `index label.cause)
+      (key:put:v coil `index label)
     =/  key-text=tape
       %-  zing
       %+  turn  ~(tap in derived-keys)
       |=  =coil:wt
       =/  version=@  -.coil
-      =/  ext-key=@t  (extended-key:coil:wt coil)
+      =/  ext-key=@t
+        ?:  ?=(%prv -.key.coil)
+          extended-private-key:child-core
+        extended-public-key:child-core
       =/  address=@t
         ?:  ?=(%prv -.key.coil)
           'N/A (private key)'
@@ -2094,6 +2170,58 @@
             ?=(%1 -.inputs.metadata.transaction)
         ==
     =/  =spends:v1:transact  spends.transaction
+    ::  Verify multisig scope invariants before signing:
+    ::  every spend must be v1 with matching input metadata and LockMerkleProof,
+    ::  a multisig PKH threshold (m >= 2), and one shared input lock first-name.
+    =/  spend-entries=(list [name=nname:transact =spend:v1:transact])
+      ~(tap z-by:zo spends)
+    ?~  spend-entries
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
+          [%exit 1]
+      ==
+    ?:  ?|  !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.inputs.metadata.transaction))
+            !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.witness-data))
+        ==
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
+          [%exit 1]
+      ==
+    =/  first-lock-name=hash:transact  -.name.i.spend-entries
+    =/  scope-valid=?
+      %+  levy  `(list [name=nname:transact =spend:v1:transact])`spend-entries
+      |=  [name=nname:transact =spend:v1:transact]
+      ?.  ?=(%1 -.spend)
+        %.n
+      ?.  =(-.name first-lock-name)
+        %.n
+      =/  meta-sc=(unit spend-condition:transact)
+        (~(get z-by:zo p.inputs.metadata.transaction) name)
+      =/  wd-entry=(unit witness:transact)
+        (~(get z-by:zo p.witness-data) name)
+      ?~  meta-sc  %.n
+      ?~  wd-entry  %.n
+      =/  lmp=lock-merkle-proof:v1:transact  lmp.witness.+.spend
+      =/  lmp-sc=spend-condition:transact
+        ?:  ?=([%full * * *] lmp)
+          =+  [ver sc ax mp]=lmp
+          sc
+        =+  [sc ax mp]=lmp
+        sc
+      ?&  =(lmp lmp.u.wd-entry)
+          =(u.meta-sc lmp-sc)
+          (check:lock-merkle-proof:v1:transact lmp -.name)
+          %+  lien  u.meta-sc
+          |=  lp=lock-primitive:transact
+          ?.  ?=(%pkh -.lp)
+            %.n
+          (gte m.+.lp 2)
+      ==
+    ?.  scope-valid
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Refusing to co-sign: all inputs must share one multisig (m >= 2) lock matching their LockMerkleProof.']
+          [%exit 1]
+      ==
     ::  get sign-keys from wallet
     ::  if sign-keys is not provided, use master key
     =/  sign-keys=(list schnorr-seckey:transact)
@@ -2146,7 +2274,7 @@
             pkhs-list
         ==
       :_  state
-      :~  [%exit 0]
+      :~  [%exit 1]
           [%markdown markdown-text]
       ==
     ::  sign all spends with all sign-keys

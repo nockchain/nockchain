@@ -1,0 +1,12 @@
+[package]
+name = "murmur3-sys"
+version.workspace = true
+authors = ["Stu Small <stuart.small@threat-x.com>"]
+edition = "2018"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[build-dependencies]
+bindgen = "0.69.1"
+cc = "1.0"
