@@ -10,6 +10,7 @@ pub mod test;
 pub mod wire;
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -380,6 +381,25 @@ impl<J: Jammer + Send + 'static> NockApp<J> {
 
     pub async fn export(&self) -> Result<crate::kernel::form::LoadState, NockAppError> {
         Ok(self.kernel.export().await?)
+    }
+
+    /// Export the current kernel state to a new file in [`ExportedState`] format
+    /// without stopping the app. The file can be loaded at boot using `state_jam`.
+    ///
+    /// Unlike the boot export, this requires an existing parent directory and
+    /// never overwrites an existing file or symlink at `path`. Use a trusted
+    /// parent directory.
+    ///
+    /// On Unix, a directory sync error after publication may leave the new
+    /// file present even though this method returns an error.
+    ///
+    /// [`ExportedState`]: crate::nockapp::export::ExportedState
+    pub async fn export_state(&self, path: &Path) -> Result<(), NockAppError> {
+        let bytes = export::encode_loadstate::<J>(self.export().await?).await?;
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || export::write_new_state(&path, &bytes))
+            .await?
+            .map_err(NockAppError::SaveError)
     }
 
     pub async fn poke_timeout(

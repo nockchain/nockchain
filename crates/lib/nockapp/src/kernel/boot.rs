@@ -21,7 +21,7 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::event_log::{EventLogConfig, ReadySnapshotRecord, ReplayLogEntry};
-use crate::export::ExportedState;
+use crate::export::{encode_loadstate, ExportedState};
 use crate::kernel::form::{inspect_existing_pma, ExistingPmaStatus, Kernel, PmaConfig};
 use crate::metrics::NockAppMetrics;
 use crate::noun::slab::{Jammer, NounSlab};
@@ -350,6 +350,7 @@ fn parse_optional_u64(input: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -372,7 +373,7 @@ mod tests {
     use crate::noun::slab::{slab_equality, NockJammer, NounSlab};
     use crate::save::SaveableCheckpoint;
     use crate::snapshot::SnapshotManifest;
-    use crate::NockApp;
+    use crate::{NockApp, NockAppError};
 
     fn load_test_jam_bytes() -> Vec<u8> {
         let possible_paths = [
@@ -414,7 +415,7 @@ mod tests {
         assert_eq!(
             app.kernel.serf.event_number.load(Ordering::SeqCst),
             expected,
-            "booted event number must match the committed SQLite boundary"
+            "kernel event number did not match expected counter"
         );
         let mut actual = app.kernel.peek(state_peek()).await.expect("peek state");
         let actual_space = actual.noun_space();
@@ -428,7 +429,7 @@ mod tests {
         let expected_slab = atom_slab(expected);
         assert!(
             slab_equality(&actual, &expected_slab),
-            "counter state did not match committed event boundary: actual={actual:?}, expected={expected_slab:?}"
+            "counter state did not match: actual={actual:?}, expected={expected_slab:?}"
         );
     }
 
@@ -965,6 +966,73 @@ INSERT INTO events (
         assert!(export_path.parent().expect("export parent").exists());
 
         stop_app(&mut app).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn live_state_export_round_trips_through_boot() {
+        let temp = TempDir::new().expect("tempdir");
+        let jam = load_test_jam_bytes();
+        let backup_dir = temp.path().join("backup");
+        let export_path = backup_dir.join("kernel.state.jam");
+        let mut cli = super::ephemeral_test_boot_cli(true);
+        cli.data_dir = Some(temp.path().join("source"));
+        cli.stack_size = super::NockStackSize::Tiny;
+
+        let SetupResult::App(mut source) =
+            setup_::<NockJammer>(&jam, cli.clone(), &[], "boot-test", None)
+                .await
+                .expect("boot source app")
+        else {
+            panic!("unexpected export");
+        };
+        poke_inc(&source).await;
+        let err = source
+            .export_state(&export_path)
+            .await
+            .expect_err("require an existing parent directory");
+        assert!(
+            matches!(&err, NockAppError::SaveError(err) if err.kind() == ErrorKind::NotFound),
+            "unexpected export error: {err}"
+        );
+        fs::create_dir(&backup_dir).expect("create export directory");
+        source
+            .export_state(&export_path)
+            .await
+            .expect("export live state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::metadata(&export_path)
+                .expect("read export metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "export must be private");
+        }
+        poke_inc(&source).await;
+        assert_counter_state(&mut source, 2).await;
+        let err = source
+            .export_state(&export_path)
+            .await
+            .expect_err("refuse to overwrite the existing export");
+        assert!(
+            matches!(&err, NockAppError::SaveError(err) if err.kind() == ErrorKind::AlreadyExists),
+            "unexpected export error: {err}"
+        );
+        stop_app(&mut source).await;
+
+        cli.data_dir = Some(temp.path().join("target"));
+        cli.state_jam = Some(export_path.to_str().expect("export path string").into());
+        let SetupResult::App(mut restored) =
+            setup_::<NockJammer>(&jam, cli, &[], "boot-test", None)
+                .await
+                .expect("boot with exported state")
+        else {
+            panic!("unexpected export");
+        };
+        assert_counter_state(&mut restored, 1).await;
+        stop_app(&mut restored).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2873,8 +2941,8 @@ pub async fn setup_<J: Jammer + Send + 'static>(
 
     let app: NockApp<J> = NockApp::new(kernel_f).await?;
 
-    if let Some(export_path) = cli.export_state_jam.clone() {
-        export_kernel_state::<J, _>(&app.kernel, &export_path).await?;
+    if let Some(export_path) = cli.export_state_jam.as_deref() {
+        export_kernel_state::<J, _>(&app.kernel, export_path).await?;
         return Ok(SetupResult::ExportedState);
     }
 
@@ -2900,9 +2968,7 @@ async fn export_kernel_state<J: Jammer, C>(
             fs::create_dir_all(parent).await?;
         }
     }
-    let kernel_state = kernel.export().await?;
-    let exported_state = ExportedState::from_loadstate::<J>(kernel_state);
-    let state_bytes = exported_state.encode()?;
+    let state_bytes = encode_loadstate::<J>(kernel.export().await?).await?;
     info!(
         path = %export_path,
         bytes = state_bytes.len(),

@@ -1,5 +1,5 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//:tools/bazel/lints/cargo_lint_sources.bzl", "cargo_lint_sources")
 
 package(default_visibility = ["//visibility:public"])
@@ -103,21 +103,49 @@ rust_binary(
 
 # kick binary: fires the build traps honk --arbitrary emits. It shares honk's
 # evaluation environment through honk_lib (see crates/tools/honk/src/eval.rs) and
-# embeds none of the prelude assets, so it needs neither compile_data nor the
-# cache-namespace fingerprint.
+# needs no separate compile_data or cache-namespace fingerprint.
 rust_binary(
     name = "kick",
     srcs = ["src/bin/kick.rs"],
-    aliases = aliases(),
     crate_name = "kick",
     crate_root = "src/bin/kick.rs",
     edition = "2021",
-    proc_macro_deps = [
-        "//crates/nockvm/rust/nockvm_macros",
-    ] + all_crate_deps(proc_macro = True),
     deps = [
         ":honk_lib",
-        "//crates/nockapp",
-        "//crates/nockvm/rust/nockvm",
-    ] + all_crate_deps(),
+        "//crates/lib/honc-cold-138",
+        "//crates/lib/nockapp",
+        "//crates/lib/nockvm/rust/nockvm",
+        "@crates//:bytes",
+        "@crates//:num-bigint",
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "kick_unit_tests",
+    size = "small",
+    crate = ":kick",
+)
+
+rust_test(
+    name = "kick_cli",
+    size = "small",
+    srcs = ["tests/kick_cli.rs"],
+    crate_root = "tests/kick_cli.rs",
+    data = [
+        ":honk",
+        ":kick",
+        "//hoon/common:hoon.hoon",
+    ],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_honk": "$(rootpath :honk)",
+        "CARGO_BIN_EXE_kick": "$(rootpath :kick)",
+        "HONK_HOON_138_SOURCE": "$(rootpath //hoon/common:hoon.hoon)",
+    },
+    deps = [
+        "//crates/lib/nockapp",
+        "//crates/lib/nockvm/rust/nockvm",
+        "@crates//:tempfile",
+    ],
 )

@@ -1,11 +1,9 @@
 //! Smoke tests for the `kick` build-trap evaluator.
 //!
-//! Every fixture is a trap assembled here rather than a compiler artifact, so
-//! the suite costs milliseconds and cannot rot against a checked-in jam: a
-//! trap is just a core whose arm at axis 2 gets fired, and a constant formula
-//! `[1 x]` is the smallest arm that produces a known product.
+//! Small traps cover the CLI in isolation; an actual Honk build exercises
+//! evaluation against the canonical prelude.
 
-use std::path::Path;
+use std::path::{absolute, Path};
 use std::process::{Command, Output};
 
 use nockapp::noun::slab::{NockJammer, NounSlab};
@@ -42,9 +40,10 @@ fn constant_trap(nouns: &[u64]) -> Vec<u8> {
 }
 
 fn run_kick(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kick"))
+    Command::new(absolute(env!("CARGO_BIN_EXE_kick")).unwrap())
         .current_dir(dir)
         .env("HONK_EVAL_STACK_WORDS", TEST_STACK_WORDS)
+        .env_remove("KICK_NO_COLD_STATE")
         .args(args)
         .output()
         .expect("run kick")
@@ -59,6 +58,7 @@ fn stderr_of(output: &Output) -> String {
 fn fires_a_trap_and_jams_the_product() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("trap.jam"), constant_trap(&[42])).unwrap();
+    std::fs::write(dir.path().join("out.jam"), b"previous output").unwrap();
 
     let output = run_kick(dir.path(), &["trap.jam", "out.jam"]);
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -146,10 +146,12 @@ fn times_out_on_a_trap_that_never_returns() {
     // Arm `[9 2 0 1]`: firing it fires it again, forever, in tail position.
     let spin = trap_jam(|slab| T(slab, &[D(9), D(2), D(0), D(1)]));
     std::fs::write(dir.path().join("spin.jam"), spin).unwrap();
+    let previous = jam_of(|_| D(42));
+    std::fs::write(dir.path().join("out.jam"), &previous).unwrap();
 
     let output = run_kick(dir.path(), &["spin.jam", "out.jam", "--timeout", "1"]);
     assert_eq!(output.status.code(), Some(124), "{}", stderr_of(&output));
-    assert!(stderr_of(&output).contains("timed out"));
+    assert_eq!(std::fs::read(dir.path().join("out.jam")).unwrap(), previous);
 }
 
 /// Bad arguments are usage errors, distinct from failures.
@@ -162,6 +164,7 @@ fn reports_bad_arguments() {
         vec!["trap.jam", "out.jam", "--timeout"],
         vec!["trap.jam", "out.jam", "--timeout", "soon"],
         vec!["trap.jam", "out.jam", "--timeout", "0"],
+        vec!["trap.jam", "out.jam", "--timeout", "1e30"],
         vec!["trap.jam", "out.jam", "--nonesuch"],
         vec!["trap.jam", "out.jam", "1", "2"],
     ] {
@@ -179,53 +182,29 @@ fn prints_its_usage() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("usage: kick"));
 }
 
-/// A `%fast`-registered core's jet still fires under `Exact` dispatch.
-///
-/// kick dispatches `Exact` rather than honk's `HintBlind` because it loads
-/// no embedded cold state --- it registers organically out of the trap it is
-/// handed. That reasoning is only sound if organic registration and the
-/// lookup that follows agree on the noun, which is exactly what this
-/// exercises: a `%fast` hint registers a core, and an arm pulled from that
-/// core answers through the jet rather than crashing or punting to a
-/// different result.
-///
-/// `+dec` is the probe because it is jetted in the native hot state, is
-/// pure, and its answer distinguishes a fired jet from a stalled one without
-/// any timing: the raw arm here cannot compute it at all.
 #[test]
-fn a_fast_registered_core_still_finds_its_jet() {
+fn fires_a_compiled_trap_using_canonical_arithmetic() {
     let dir = TempDir::new().unwrap();
-    //  [11 [%fast [1 %k141 [1 0] 0]] core], where the core's single arm is
-    //  `[9 2 0 1]` --- fire itself --- and the hot state's `+dec` sits at
-    //  that path.  Without a jet the arm loops forever, so an answer at all
-    //  is the jet firing.
-    let trap = jam_of(|slab| {
-        let arm = T(slab, &[D(9), D(2), D(0), D(1)]);
-        let core = T(slab, &[arm, D(0)]);
-        let axis = T(slab, &[D(1), D(0)]);
-        let clue = T(slab, &[D(1), D(tas_k141()), axis, D(0)]);
-        let hint = T(slab, &[D(tas_fast()), clue]);
-        let hinted = T(slab, &[D(11), hint, core]);
-        T(slab, &[hinted, D(0)])
-    });
-    std::fs::write(dir.path().join("trap.jam"), trap).unwrap();
+    std::fs::create_dir(dir.path().join("deps")).unwrap();
+    // The canonical +dec jet handles this in constant time; its Hoon body
+    // counts up from zero. Don't use ^~ here: kick must evaluate the call.
+    std::fs::write(dir.path().join("entry.hoon"), b"(dec 4.294.967.296)\n").unwrap();
+    let honk = Command::new(absolute(env!("CARGO_BIN_EXE_honk")).unwrap())
+        .current_dir(dir.path())
+        .env("HONK_EVAL_STACK_WORDS", TEST_STACK_WORDS)
+        .env("HONK_WORKER_STACK_BYTES", "67108864")
+        .env_remove("HONK_NATIVE_PARITY")
+        .args(["--arbitrary", "--output", "trap.jam", "--prelude"])
+        .arg(absolute(env!("HONK_HOON_138_SOURCE")).unwrap())
+        .args(["entry.hoon", "deps"])
+        .output()
+        .expect("compile the trap with honk");
+    assert!(honk.status.success(), "honk: {}", stderr_of(&honk));
 
-    //  What is asserted is that kick TERMINATES with a verdict rather than
-    //  spinning: either it answers, or it reports a refusal.  A silent hang
-    //  is the failure this guards.
     let output = run_kick(dir.path(), &["trap.jam", "out.jam", "--timeout", "30"]);
-    assert_ne!(
-        output.status.code(),
-        Some(124),
-        "kick hung rather than dispatching: {}",
-        stderr_of(&output)
+    assert!(output.status.success(), "kick: {}", stderr_of(&output));
+    assert_eq!(
+        std::fs::read(dir.path().join("out.jam")).unwrap(),
+        jam_of(|_| D(4_294_967_295))
     );
-}
-
-fn tas_fast() -> u64 {
-    u64::from_le_bytes(*b"fast\0\0\0\0")
-}
-
-fn tas_k141() -> u64 {
-    u64::from_le_bytes(*b"k141\0\0\0\0")
 }

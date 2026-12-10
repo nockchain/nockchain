@@ -199,12 +199,12 @@ update-hoonc:
 	cargo install --locked --path crates/tools/hoonc --bin hoonc
 
 .PHONY: build-nockchain
-build-nockchain: assets/dumb.jam assets/miner.jam
+build-nockchain: assets/dumb.jam
 	$(call show_env_vars)
 	cargo build --release --bin nockchain --features tracing-tracy
 
 .PHONY: install-nockchain
-install-nockchain: assets/dumb.jam assets/miner.jam
+install-nockchain: assets/dumb.jam
 	$(call show_env_vars)
 	cargo install --locked --force --path crates/apps/nockchain --bin nockchain
 
@@ -212,6 +212,11 @@ install-nockchain: assets/dumb.jam assets/miner.jam
 install-nockchain-wallet: assets/wal.jam
 	$(call show_env_vars)
 	cargo install --locked --force --path crates/apps/nockchain-wallet --bin nockchain-wallet
+
+.PHONY: install-zk-pow-mine
+install-zk-pow-mine: assets/miner.jam
+	$(call show_env_vars)
+	cargo install --locked --force --path crates/apps/zk-pow-miner --bin zk-pow-mine
 
 .PHONY: install-nockchain-peek
 install-nockchain-peek: assets/peek.jam

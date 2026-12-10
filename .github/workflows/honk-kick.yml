@@ -1,29 +1,36 @@
 name: honk kick
 
-# Smoke test for `kick`, the build-trap evaluator. The traps are assembled in
-# the test itself rather than compiled, so the whole suite runs in seconds and
-# needs none of the heavy Bazel machinery the parity workflow does; the wall
-# clock here is a cold cargo build of the honk crate and its dependencies.
+# Run the same CLI smoke tests with binaries built by Cargo and Bazel.
 
 on:
   push:
     branches: ["master", "nightly"]
-    paths:
+    paths: &kick_paths
       - "crates/tools/honk/**"
-      - "crates/nockapp/**"
-      - "crates/nockvm/**"
+      - "crates/tools/hatch/**"
+      - "crates/tools/hoonc/**"
+      - "crates/lib/honc-cold-138/**"
+      - "crates/lib/nockapp/**"
+      - "crates/lib/nockvm/**"
+      - "crates/lib/zkvm-jetpack/**"
+      - "assets/BUILD.bazel"
+      - "assets/honc-cold-138.jam"
+      - "hoon/apps/hoonc/**"
+      - "hoon/common/BUILD.bazel"
+      - "hoon/common/hoon.hoon"
+      - "scripts/jam_asset_build.rs"
+      - "tools/bazel/lints/**"
       - "Cargo.lock"
       - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "BUILD.bazel"
+      - "MODULE.bazel*"
+      - ".bazelrc"
+      - ".bazelversion"
       - ".github/workflows/honk-kick.yml"
   pull_request:
     branches: ["master", "nightly"]
-    paths:
-      - "crates/tools/honk/**"
-      - "crates/nockapp/**"
-      - "crates/nockvm/**"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - ".github/workflows/honk-kick.yml"
+    paths: *kick_paths
 
 permissions:
   contents: read
@@ -43,5 +50,16 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
-      - name: Test kick (fire, axis, timeout, bad input)
-        run: cargo test -p honk --test kick_cli
+      - name: Test kick with Cargo
+        run: cargo test --locked -p honk --bin kick --test kick_cli
+
+  kick-bazel:
+    name: kick smoke test (Bazel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Test kick with Bazel
+        run: bazel test //crates/tools/honk:kick_unit_tests //crates/tools/honk:kick_cli

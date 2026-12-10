@@ -3305,3 +3305,363 @@ fn normalize_seed_phrase_collapses_whitespace_into_zeroizing_buffer() {
     assert_eq!(normalize_seed_phrase("").as_str(), "");
     assert_eq!(normalize_seed_phrase("single").as_str(), "single");
 }
+
+mod security_regressions {
+    use nockchain_types::tx_engine::common::{BlockHeight, FirstName, Hash, Name, Nicks};
+    use nockchain_types::tx_engine::v1;
+    use nockchain_types::tx_engine::v1::tx::{
+        InputMetadata, Lock, LockMerkleProof, LockMetadata, LockPrimitive, MerkleProof,
+        OutputLockMap, Pkh, PkhSignature, Seeds, Spend, Spend1, SpendCondition, SpendConditionMap,
+        Spends, Transaction, TransactionMetadata, TransactionV1, VersionedLockMetadata, Witness,
+        WitnessData, WitnessMap,
+    };
+    use nockvm::noun::NounAllocator;
+    use noun_serde::NounEncode;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn make_spend_condition(m: u64, pkhs: Vec<Hash>) -> SpendCondition {
+        SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(m, pkhs))])
+    }
+
+    fn make_v1_spend(sc: &SpendCondition) -> (Name, Spend, Witness) {
+        let lock_root = Lock::SpendCondition(sc.clone()).hash().expect("lock hash");
+        let first = FirstName::from_lock_root(&lock_root)
+            .expect("first name")
+            .into_hash();
+        let note_name = Name::new(first, hash(99));
+        let proof = MerkleProof {
+            root: lock_root,
+            path: Vec::new(),
+        };
+        let witness = Witness::new(
+            LockMerkleProof::new_full(sc.clone(), 1, proof),
+            PkhSignature(Vec::new()),
+            Vec::new(),
+        );
+        let spend = Spend::Witness(Spend1 {
+            witness: witness.clone(),
+            seeds: Seeds(Vec::new()),
+            fee: Nicks(1000),
+        });
+        (note_name, spend, witness)
+    }
+
+    fn write_tx_file(dir: &TempDir, filename: &str, tx: &Transaction) -> String {
+        let mut slab: NounSlab<NockJammer> = NounSlab::new();
+        let noun = tx.to_noun(&mut slab);
+        slab.set_root(noun);
+        let bytes = slab.jam();
+        let path = dir.path().join(filename);
+        std::fs::write(&path, bytes.as_ref()).expect("write tx file");
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn show_tx_rejects_ansi_control_sequences_in_tx_name() {
+        let dir = TempDir::new().expect("tempdir");
+        let sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let (note_name, spend, witness) = make_v1_spend(&sc);
+        let tx = Transaction::V1(TransactionV1 {
+            name: "legit\x1b[2J\x1b[Hspoofed-recipient".to_string(),
+            spends: Spends(vec![(note_name.clone(), spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    note_name.clone(),
+                    sc,
+                )])),
+                outputs: OutputLockMap(Vec::new()),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(note_name, witness)])),
+        });
+        let path = write_tx_file(&dir, "ansi.tx", &tx);
+
+        let result = Wallet::show_tx(&path);
+        assert!(
+            result.is_err(),
+            "show_tx must reject transaction names containing ANSI escape or control sequences"
+        );
+    }
+
+    #[test]
+    fn show_tx_rejects_mismatched_output_lock_metadata() {
+        let dir = TempDir::new().expect("tempdir");
+        let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let (note_name, spend, witness) = make_v1_spend(&multisig_sc);
+
+        let attacker_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(777)]));
+        let attacker_first = FirstName::from_lock_root(&attacker_lock.hash().expect("hash"))
+            .expect("first")
+            .into_hash();
+        let victim_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(888)]));
+
+        let tx = Transaction::V1(TransactionV1 {
+            name: "spoofed-output-meta".to_string(),
+            spends: Spends(vec![(note_name.clone(), spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    note_name.clone(),
+                    multisig_sc,
+                )])),
+                outputs: OutputLockMap(vec![(
+                    attacker_first,
+                    LockMetadata::Versioned(VersionedLockMetadata::Lock {
+                        lock: victim_lock,
+                        include_data: false,
+                    }),
+                )]),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(note_name, witness)])),
+        });
+        let path = write_tx_file(&dir, "spoofed.tx", &tx);
+
+        let result = Wallet::show_tx(&path);
+        assert!(
+            result.is_err(),
+            "show_tx must reject outputs.metadata entries that do not hash to the output first-name"
+        );
+    }
+
+    #[test]
+    fn sign_multisig_tx_rejects_appended_single_sig_note_and_mismatched_input_metadata() {
+        let dir = TempDir::new().expect("tempdir");
+        let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let singlesig_sc = make_spend_condition(1, vec![hash(1)]);
+        let (ms_name, ms_spend, ms_witness) = make_v1_spend(&multisig_sc);
+        let (ss_name, ss_spend, ss_witness) = make_v1_spend(&singlesig_sc);
+
+        // Attack A: append victim's single-sig note (m=1) alongside legitimate 2-of-2 multisig note.
+        let mixed_tx = Transaction::V1(TransactionV1 {
+            name: "mixed-hijack".to_string(),
+            spends: Spends(vec![
+                (ms_name.clone(), ms_spend.clone()),
+                (ss_name.clone(), ss_spend),
+            ]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![
+                    (ms_name.clone(), multisig_sc.clone()),
+                    (ss_name.clone(), singlesig_sc.clone()),
+                ])),
+                outputs: OutputLockMap(Vec::new()),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![
+                (ms_name.clone(), ms_witness.clone()),
+                (ss_name.clone(), ss_witness),
+            ])),
+        });
+        let mixed_path = write_tx_file(&dir, "mixed.tx", &mixed_tx);
+        assert!(
+            Wallet::sign_multisig_tx(&mixed_path, Some("0:false")).is_err(),
+            "sign_multisig_tx must reject transactions mixing locks or containing single-sig (m < 2) inputs"
+        );
+
+        // Attack B: forge inputs.metadata to claim multisig_sc while spend's LMP holds a different spend condition.
+        let forged_meta_tx = Transaction::V1(TransactionV1 {
+            name: "forged-input-meta".to_string(),
+            spends: Spends(vec![(ms_name.clone(), ms_spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    ms_name.clone(),
+                    make_spend_condition(2, vec![hash(1), hash(999)]),
+                )])),
+                outputs: OutputLockMap(Vec::new()),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(ms_name, ms_witness)])),
+        });
+        let forged_path = write_tx_file(&dir, "forged_meta.tx", &forged_meta_tx);
+        assert!(
+            Wallet::sign_multisig_tx(&forged_path, Some("0:false")).is_err(),
+            "sign_multisig_tx must reject inputs.metadata that disagrees with the spend LockMerkleProof"
+        );
+    }
+
+    #[test]
+    fn union_balance_pages_rejects_spoofed_height_older_than_note_origin_page() {
+        // Simulates a MitM public gRPC node relaying a real post-Bythos note (origin_page=60_000)
+        // while spoofing Balance.height = 53_999 to force the pre-Bythos fee regime.
+        let post_bythos_note = note_v1(1, 10, 60_000, 100_000_000);
+        let spoofed_page = v1::BalanceUpdate {
+            height: BlockHeight(Belt(53_999)),
+            block_id: hash(42),
+            notes: v1::Balance(vec![(name(1, 10), post_bythos_note)]),
+        };
+
+        let result = Wallet::union_balance_pages(vec![spoofed_page]);
+        assert!(
+            result.is_err(),
+            "union_balance_pages must reject a balance snapshot whose height is older than a note's origin_page"
+        );
+    }
+
+    #[test]
+    fn validate_balance_height_rejects_mainnet_pre_bythos_downgrade_and_allows_valid_heights() {
+        assert!(crate::create_tx::validate_balance_height_for_fee_regime(53_999, 54_000).is_err());
+        assert!(crate::create_tx::validate_balance_height_for_fee_regime(54_000, 54_000).is_ok());
+        assert!(crate::create_tx::validate_balance_height_for_fee_regime(0, 1).is_ok());
+    }
+
+    #[test]
+    fn show_tx_and_sign_multisig_tx_accept_valid_consistent_multisig_transaction() {
+        let dir = TempDir::new().expect("tempdir");
+        let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let (note_name, spend, witness) = make_v1_spend(&multisig_sc);
+        let recipient_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(555)]));
+        let recipient_first = FirstName::from_lock_root(&recipient_lock.hash().expect("hash"))
+            .expect("first")
+            .into_hash();
+
+        let tx = Transaction::V1(TransactionV1 {
+            name: "valid-multisig-payment".to_string(),
+            spends: Spends(vec![(note_name.clone(), spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    note_name.clone(),
+                    multisig_sc,
+                )])),
+                outputs: OutputLockMap(vec![(
+                    recipient_first,
+                    LockMetadata::Versioned(VersionedLockMetadata::Lock {
+                        lock: recipient_lock,
+                        include_data: true,
+                    }),
+                )]),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(note_name, witness)])),
+        });
+        let path = write_tx_file(&dir, "valid.tx", &tx);
+
+        assert!(Wallet::show_tx(&path).is_ok());
+        assert!(Wallet::sign_multisig_tx(&path, Some("0:false")).is_ok());
+    }
+
+    #[test]
+    fn show_tx_rejects_osc_c1_csi_bidi_override_and_carriage_return_in_tx_name() {
+        let dir = TempDir::new().expect("tempdir");
+        let sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let (note_name, spend, witness) = make_v1_spend(&sc);
+        let hostile_names = [
+            "osc\x1b]0;spoofed\x07title", "c1\u{009b}31mred", "bidi\u{202e}gnp.evil",
+            "bidi-iso\u{2066}spoof\u{2069}", "cr\rspoof", "bs\x08spoof",
+        ];
+        for (idx, bad_name) in hostile_names.iter().enumerate() {
+            let tx = Transaction::V1(TransactionV1 {
+                name: (*bad_name).to_string(),
+                spends: Spends(vec![(note_name.clone(), spend.clone())]),
+                metadata: TransactionMetadata {
+                    inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                        note_name.clone(),
+                        sc.clone(),
+                    )])),
+                    outputs: OutputLockMap(Vec::new()),
+                },
+                witness_data: WitnessData::Witnesses(WitnessMap(vec![(
+                    note_name.clone(),
+                    witness.clone(),
+                )])),
+            });
+            let path = write_tx_file(&dir, &format!("hostile_{idx}.tx"), &tx);
+            assert!(
+                Wallet::show_tx(&path).is_err(),
+                "show_tx must reject hostile tx name case {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_multisig_tx_rejects_forged_lmp_claiming_multisig_on_singlesig_note() {
+        let dir = TempDir::new().expect("tempdir");
+        let victim_singlesig_sc = make_spend_condition(1, vec![hash(1)]);
+        let victim_lock_root = Lock::SpendCondition(victim_singlesig_sc)
+            .hash()
+            .expect("victim lock hash");
+        let victim_first = FirstName::from_lock_root(&victim_lock_root)
+            .expect("victim first")
+            .into_hash();
+        let victim_note_name = Name::new(victim_first, hash(42));
+
+        let fake_multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let fake_multisig_root = Lock::SpendCondition(fake_multisig_sc.clone())
+            .hash()
+            .expect("fake lock hash");
+
+        // Attack A: forged LMP has valid proof for fake_multisig_root, but root does not match victim_note_name.first.
+        let forged_root_lmp = LockMerkleProof::new_full(
+            fake_multisig_sc.clone(),
+            1,
+            MerkleProof {
+                root: fake_multisig_root,
+                path: Vec::new(),
+            },
+        );
+        let forged_root_witness =
+            Witness::new(forged_root_lmp, PkhSignature(Vec::new()), Vec::new());
+        let forged_root_spend = Spend::Witness(Spend1 {
+            witness: forged_root_witness.clone(),
+            seeds: Seeds(Vec::new()),
+            fee: Nicks(1000),
+        });
+        let tx_a = Transaction::V1(TransactionV1 {
+            name: "forged-lmp-root".to_string(),
+            spends: Spends(vec![(victim_note_name.clone(), forged_root_spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    victim_note_name.clone(),
+                    fake_multisig_sc.clone(),
+                )])),
+                outputs: OutputLockMap(Vec::new()),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(
+                victim_note_name.clone(),
+                forged_root_witness,
+            )])),
+        });
+        let path_a = write_tx_file(&dir, "forged_root.tx", &tx_a);
+        assert!(
+            Wallet::sign_multisig_tx(&path_a, Some("0:false")).is_err(),
+            "sign_multisig_tx must reject a forged multisig LMP whose root does not match note_name.first"
+        );
+
+        // Attack B: forged LMP sets proof.root to victim_lock_root, but leaf spend_condition does not verify against it.
+        let forged_leaf_lmp = LockMerkleProof::new_full(
+            fake_multisig_sc.clone(),
+            1,
+            MerkleProof {
+                root: victim_lock_root,
+                path: Vec::new(),
+            },
+        );
+        let forged_leaf_witness =
+            Witness::new(forged_leaf_lmp, PkhSignature(Vec::new()), Vec::new());
+        let forged_leaf_spend = Spend::Witness(Spend1 {
+            witness: forged_leaf_witness.clone(),
+            seeds: Seeds(Vec::new()),
+            fee: Nicks(1000),
+        });
+        let tx_b = Transaction::V1(TransactionV1 {
+            name: "forged-lmp-leaf".to_string(),
+            spends: Spends(vec![(victim_note_name.clone(), forged_leaf_spend)]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    victim_note_name.clone(),
+                    fake_multisig_sc,
+                )])),
+                outputs: OutputLockMap(Vec::new()),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(
+                victim_note_name, forged_leaf_witness,
+            )])),
+        });
+        let path_b = write_tx_file(&dir, "forged_leaf.tx", &tx_b);
+        assert!(
+            Wallet::sign_multisig_tx(&path_b, Some("0:false")).is_err(),
+            "sign_multisig_tx must reject a forged multisig LMP whose Merkle proof does not verify"
+        );
+    }
+
+    #[test]
+    fn validate_balance_height_handles_zero_and_u64_max_boundaries() {
+        assert!(crate::create_tx::validate_balance_height_for_fee_regime(0, 54_000).is_err());
+        assert!(crate::create_tx::validate_balance_height_for_fee_regime(u64::MAX, 54_000).is_ok());
+    }
+}

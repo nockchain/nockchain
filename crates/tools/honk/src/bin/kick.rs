@@ -1,12 +1,12 @@
 //! kick: fire a honk/hoonc build trap and jam the product.
 //!
-//! `honk --arbitrary` emits a deferred vase trap; nothing downstream of the
+//! `honk --arbitrary` emits a deferred build trap; nothing downstream of the
 //! compiler could previously fire it, because the Python and vere
 //! interpreters lack the formula-keyed jets the deferred build relies on
 //! (unjetted `+ut` work is the cold-hoonc regime). kick closes that loop by
 //! reusing honk's own evaluation environment — see `honk::eval` — to cue the
 //! jam, interpret `[9 2 0 1]`, and jam the result (optionally the subnoun at
-//! an axis, e.g. 3 for a vase tail).
+//! an axis, e.g. 3 for the tail of a cell).
 //!
 //! First consumer: the Jock corpus harness (sigilante/jock tools/vex.sh),
 //! where a 648KB build trap kicks in 0.14s.
@@ -16,22 +16,26 @@
 //!     cargo build --release -p honk --bin kick
 //!     cp target/release/kick ~/.cargo/bin/honk-kick
 //!
-//! Example (value of an --arbitrary build; axis 3 for the vase tail):
+//! Example (value of an --arbitrary build):
 //!
 //!     honk --new --arbitrary --output out.jam --prelude hoon-138.hoon entry.hoon deps/
 //!     honk-kick out.jam value.jam
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
+use bytes::Bytes;
 use honk::eval::{catch_nock_panic, create_eval_context_with, load_cold_state};
-use nockapp::noun::slab::{NockJammer, NounSlab};
+use nockapp::noun::slab::{Jammer, NockJammer};
 use nockvm::ext::{AtomExt, NounExt};
 use nockvm::interpreter::{interpret, Context};
 use nockvm::jets::JetDispatchMode;
 use nockvm::noun::{Atom, Noun, D, T};
 use num_bigint::BigUint;
+use tempfile::NamedTempFile;
 
 /// Bad arguments. Matches honk's own usage-error code.
 const EXIT_USAGE: i32 = 2;
@@ -51,11 +55,70 @@ environment and writes the jam of the product to <out.jam>.
   [axis]                write the subnoun at this axis of the product
                         instead of the whole product. Arbitrary precision;
                         the product itself is axis 1, and 0 is not an axis.
-  --timeout <seconds>   give up after <seconds> and exit 124
+  --timeout <seconds>   exit 124 if <seconds> elapse before publication starts,
+                        leaving <out.jam> unchanged
   -h, --help            print this message
 
-exit: 0 success, 1 failure, 2 bad arguments, 124 timed out
+exit: 0 success, 1 failure, 2 bad arguments, 124 timed out (no timeout diagnostic)
 ";
+
+#[repr(u8)]
+enum CommitClaim {
+    TimedOut = 1,
+    Publishing,
+    Failed,
+}
+
+struct CommitGate(AtomicU8);
+
+impl CommitGate {
+    const RUNNING: u8 = 0;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::RUNNING))
+    }
+
+    fn claim(&self, claim: CommitClaim) -> Result<(), u8> {
+        // Only the winner matters; neither thread sends any data to the other.
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                claim as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .map(|_| ())
+    }
+
+    fn failure_exit_code(&self) -> i32 {
+        if self.claim(CommitClaim::Failed) == Err(CommitClaim::TimedOut as u8) {
+            EXIT_TIMEOUT
+        } else {
+            EXIT_FAILURE
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Deadline {
+    start: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn remaining(self) -> Duration {
+        self.limit.saturating_sub(self.start.elapsed())
+    }
+
+    fn expired(self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+enum Publication {
+    Published,
+    TimedOut,
+}
 
 struct Args {
     input: PathBuf,
@@ -85,7 +148,10 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
                 if !(seconds.is_finite() && seconds > 0.0) {
                     return Err(format!("{arg}: {value:?} is not a positive duration"));
                 }
-                timeout = Some(Duration::from_secs_f64(seconds));
+                timeout = Some(
+                    Duration::try_from_secs_f64(seconds)
+                        .map_err(|_| format!("{arg}: {value:?} is out of range for a duration"))?,
+                );
             }
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown flag {flag:?}"));
@@ -128,7 +194,7 @@ fn fire(
     jam: &[u8],
     label: &str,
     axis: Option<&BigUint>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Bytes, String> {
     // Cued outside the eval frame so the trap outlives the interpretation.
     let trap = <Noun as NounExt>::cue_bytes_slice(&mut context.stack, jam)
         .map_err(|err| format!("{label} is not a valid jam: {err:?}"))?;
@@ -153,14 +219,10 @@ fn fire(
         }
     };
 
-    let space = context.stack.noun_space();
-    let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let root = slab.copy_into(value, &space);
-    slab.set_root(root);
-    Ok(slab.jam().to_vec())
+    Ok(NockJammer::jam(value, &context.stack.noun_space()))
 }
 
-fn run(args: &Args) -> Result<(), String> {
+fn run(args: &Args, gate: &CommitGate, deadline: Option<Deadline>) -> Result<Publication, String> {
     let label = args.input.display().to_string();
     let jam = fs::read(&args.input).map_err(|err| format!("cannot read {label}: {err}"))?;
     //  `Exact` dispatch, not honk's `HintBlind`: hint-blind matching exists
@@ -175,8 +237,36 @@ fn run(args: &Args) -> Result<(), String> {
     let bytes = catch_nock_panic(format!("firing {label}"), || {
         fire(&mut context, &jam, &label, args.axis.as_ref())
     })?;
-    fs::write(&args.output, &bytes)
+    stage_output(&args.output, &bytes)
+        .and_then(|temporary| publish_output(temporary, &args.output, gate, deadline))
         .map_err(|err| format!("cannot write {}: {err}", args.output.display()))
+}
+
+fn stage_output(path: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    Ok(temporary)
+}
+
+fn publish_output(
+    temporary: NamedTempFile,
+    path: &Path,
+    gate: &CommitGate,
+    deadline: Option<Deadline>,
+) -> io::Result<Publication> {
+    if gate.claim(CommitClaim::Publishing).is_err() {
+        return Ok(Publication::TimedOut);
+    }
+    // The watchdog may not have been scheduled before the deadline.
+    if deadline.is_some_and(Deadline::expired) {
+        return Ok(Publication::TimedOut);
+    }
+    temporary.persist(path).map_err(|err| err.error)?;
+    Ok(Publication::Published)
 }
 
 /// Register the kernel's batteries, so the hot state is reachable at all.
@@ -211,25 +301,24 @@ fn load_canonical_cold_state(context: &mut Context) -> Result<(), String> {
     load_cold_state(context, honc_cold_138::HONC_COLD_138_JAM, "canonical honc")
 }
 
-/// Abandon the process once `limit` has elapsed.
+/// Abandon the process once `limit` has elapsed unless publication has begun.
 ///
-/// The interpreter has no interrupt, so a runaway trap cannot be unwound;
-/// for a one-shot CLI, exiting is the honest way to bound it. Nothing is
-/// lost by skipping destructors — the output file is written in one call at
-/// the very end, and the NockStack is an anonymous mapping the kernel
-/// reclaims.
-fn spawn_watchdog(limit: Duration, label: String) {
+/// The interpreter has no interrupt. If the watchdog wins, a temporary file
+/// may remain, but the destination is not replaced. If publication wins, the
+/// complete jam is renamed without interruption by the watchdog.
+fn spawn_watchdog(deadline: Deadline, gate: &'static CommitGate) {
     thread::spawn(move || {
-        thread::sleep(limit);
-        eprintln!(
-            "kick: timed out after {}s firing {label}",
-            limit.as_secs_f64()
-        );
-        process::exit(EXIT_TIMEOUT);
+        thread::sleep(deadline.remaining());
+        if gate.claim(CommitClaim::TimedOut).is_ok() {
+            // A diagnostic can block on stderr. The exit status is the signal.
+            process::exit(EXIT_TIMEOUT);
+        }
     });
 }
 
 fn main() {
+    static COMMIT_GATE: CommitGate = CommitGate::new();
+
     let args = match parse_args(env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -242,11 +331,76 @@ fn main() {
             process::exit(EXIT_USAGE);
         }
     };
-    if let Some(limit) = args.timeout {
-        spawn_watchdog(limit, args.input.display().to_string());
+    let deadline = args.timeout.map(|limit| Deadline {
+        start: Instant::now(),
+        limit,
+    });
+    if let Some(deadline) = deadline {
+        spawn_watchdog(deadline, &COMMIT_GATE);
     }
-    if let Err(err) = run(&args) {
-        eprintln!("kick: {err}");
-        process::exit(EXIT_FAILURE);
+    match run(&args, &COMMIT_GATE, deadline) {
+        Ok(Publication::Published) => {}
+        Ok(Publication::TimedOut) => process::exit(EXIT_TIMEOUT),
+        Err(err) => {
+            if deadline.is_some_and(Deadline::expired) {
+                process::exit(EXIT_TIMEOUT);
+            }
+            // Leave the watchdog armed while reporting a failure before publication.
+            let _ = writeln!(io::stderr(), "kick: {err}");
+            process::exit(if deadline.is_some_and(Deadline::expired) {
+                EXIT_TIMEOUT
+            } else {
+                COMMIT_GATE.failure_exit_code()
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_and_publication_are_mutually_exclusive() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("out.jam");
+        fs::write(&output, b"previous")?;
+
+        let staged = stage_output(&output, b"replacement")?;
+        let gate = CommitGate::new();
+        assert!(gate.claim(CommitClaim::TimedOut).is_ok());
+        assert!(matches!(
+            publish_output(staged, &output, &gate, None)?,
+            Publication::TimedOut
+        ));
+        assert_eq!(fs::read(&output)?, b"previous");
+
+        let staged = stage_output(&output, b"replacement")?;
+        let gate = CommitGate::new();
+        assert!(matches!(
+            publish_output(staged, &output, &gate, None)?,
+            Publication::Published
+        ));
+        assert!(gate.claim(CommitClaim::TimedOut).is_err());
+        assert_eq!(fs::read(&output)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn publication_checks_deadline_without_a_watchdog() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("out.jam");
+        fs::write(&output, b"previous")?;
+        let staged = stage_output(&output, b"replacement")?;
+        let deadline = Deadline {
+            start: Instant::now(),
+            limit: Duration::ZERO,
+        };
+        assert!(matches!(
+            publish_output(staged, &output, &CommitGate::new(), Some(deadline))?,
+            Publication::TimedOut
+        ));
+        assert_eq!(fs::read(&output)?, b"previous");
+        Ok(())
     }
 }

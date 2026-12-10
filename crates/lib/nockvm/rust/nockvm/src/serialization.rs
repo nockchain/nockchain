@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bitvec::prelude::{BitSlice, Lsb0};
 use either::Either::{Left, Right};
+use smallvec::SmallVec;
 
 use crate::hamt::MutHamt;
 use crate::interpreter::Error::{self, *};
@@ -452,12 +453,154 @@ struct JamState<'a> {
 
 /// Serialize a noun into an atom
 ///
+/// Computes a 128-bit structural hash for jam backref deduplication.
+///
+/// Keying the jam backref table by a 128-bit structural hash instead of 31-bit
+/// `mug` eliminates birthday-bound rho-cycle collisions on deep head-nested
+/// spines (~20k-46k cells) and mug-collision floods while preserving
+/// byte-identical canonical jam output.
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn mix_pair_128(tag: u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u128 {
+    let lo = splitmix64(
+        tag ^ splitmix64(a_lo)
+            ^ splitmix64(a_hi.rotate_left(17))
+            ^ splitmix64(b_lo.wrapping_mul(0xd6e8_feb8_6659_fd93))
+            ^ splitmix64(b_hi.rotate_left(31)),
+    );
+    let hi = splitmix64(
+        (tag ^ 0xa076_1d64_78bd_642f)
+            ^ splitmix64(a_hi)
+            ^ splitmix64(a_lo.rotate_left(23))
+            ^ splitmix64(b_hi.wrapping_mul(0xe703_7ed1_a0b4_28db))
+            ^ splitmix64(b_lo.rotate_left(41)),
+    );
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+#[inline]
+pub fn hash_atom_128(atom: Atom, space: &NounSpace) -> u128 {
+    const ATOM_TAG_LO: u64 = 0x6174_6f6d_5f31_3238;
+    const ATOM_TAG_HI: u64 = 0x3832_315f_6d6f_7461;
+    if let Ok(direct) = atom.as_direct() {
+        let val = direct.data();
+        return mix_pair_128(ATOM_TAG_LO, val, ATOM_TAG_HI, val.rotate_left(29), 8);
+    }
+    let handle = atom.in_space(space);
+    let bytes = handle.as_ne_bytes();
+    let trimmed_len = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    let trimmed = &bytes[..trimmed_len];
+    if trimmed.len() <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..trimmed.len()].copy_from_slice(trimmed);
+        let val = u64::from_le_bytes(buf);
+        return mix_pair_128(ATOM_TAG_LO, val, ATOM_TAG_HI, val.rotate_left(29), 8);
+    }
+    let mut lo = ATOM_TAG_LO ^ (trimmed.len() as u64);
+    let mut hi = ATOM_TAG_HI ^ ((trimmed.len() as u64).rotate_left(32));
+    for chunk in trimmed.chunks(8) {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let word = u64::from_le_bytes(buf);
+        lo = splitmix64(lo ^ word);
+        hi = splitmix64(hi ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+#[inline]
+fn hash_cell_128(head_hash: u128, tail_hash: u128) -> u128 {
+    const CELL_TAG: u64 = 0x6365_6c6c_5f31_3238;
+    mix_pair_128(
+        CELL_TAG,
+        head_hash as u64,
+        (head_hash >> 64) as u64,
+        tail_hash as u64,
+        (tail_hash >> 64) as u64,
+    )
+}
+
+/// Pre-computes 128-bit structural hashes for all allocated nouns reachable
+/// from `root` in O(N) iterative post-order, memoized by raw noun word.
+pub fn compute_structural_hashes_128(
+    root: Noun,
+    space: &NounSpace,
+) -> std::collections::HashMap<u64, u128> {
+    let mut hashes = std::collections::HashMap::<u64, u128>::new();
+    let mut work: Vec<(Noun, bool)> = vec![(root, false)];
+    while let Some((node, children_done)) = work.pop() {
+        let Ok(allocated) = node.as_allocated() else {
+            continue;
+        };
+        let raw = unsafe { node.as_raw() };
+        if hashes.contains_key(&raw) {
+            continue;
+        }
+        match allocated.as_either() {
+            Left(indirect) => {
+                let h = hash_atom_128(indirect.as_atom(), space);
+                hashes.insert(raw, h);
+            }
+            Right(cell) => {
+                let cell_handle = cell.in_space(space);
+                let head = cell_handle.head().noun();
+                let tail = cell_handle.tail().noun();
+                if children_done {
+                    let h_hash = match head.as_either_atom_cell() {
+                        Left(a) if a.as_direct().is_ok() => hash_atom_128(a, space),
+                        _ => hashes[&unsafe { head.as_raw() }],
+                    };
+                    let t_hash = match tail.as_either_atom_cell() {
+                        Left(a) if a.as_direct().is_ok() => hash_atom_128(a, space),
+                        _ => hashes[&unsafe { tail.as_raw() }],
+                    };
+                    hashes.insert(raw, hash_cell_128(h_hash, t_hash));
+                } else {
+                    work.push((node, true));
+                    if tail.as_allocated().is_ok()
+                        && !hashes.contains_key(&unsafe { tail.as_raw() })
+                    {
+                        work.push((tail, false));
+                    }
+                    if head.as_allocated().is_ok()
+                        && !hashes.contains_key(&unsafe { head.as_raw() })
+                    {
+                        work.push((head, false));
+                    }
+                }
+            }
+        }
+    }
+    hashes
+}
+
+#[inline]
+pub fn lookup_structural_hash_128(
+    noun: Noun,
+    space: &NounSpace,
+    hashes: &std::collections::HashMap<u64, u128>,
+) -> u128 {
+    match noun.as_either_atom_cell() {
+        Left(a) if a.as_direct().is_ok() => hash_atom_128(a, space),
+        _ => hashes[&unsafe { noun.as_raw() }],
+    }
+}
+
 /// Corresponds to ++jam in the hoon stdlib.
 ///
 /// Implements a compact encoding scheme for nouns, with backreferences for shared structures.
 pub fn jam(stack: &mut NockStack, noun: Noun) -> Atom {
-    let backref_map = MutHamt::new(stack);
     let space = stack.noun_space();
+    let hashes = compute_structural_hashes_128(noun, &space);
+    let mut backref_map: std::collections::HashMap<u128, SmallVec<[(Noun, u64); 1]>> =
+        std::collections::HashMap::with_capacity(hashes.len().min(1 << 20));
     let size = 8;
     let (atom, slice) = unsafe { IndirectAtom::new_raw_mut_bitslice(stack, size) };
     let mut state = JamState {
@@ -474,8 +617,13 @@ pub fn jam(stack: &mut NockStack, noun: Noun) -> Atom {
         if stack.stack_is_empty() {
             break;
         } else {
-            let mut noun = unsafe { *(stack.top::<Noun>()) };
-            if let Some(backref) = backref_map.lookup(stack, &mut noun) {
+            let noun = unsafe { *(stack.top::<Noun>()) };
+            let h128 = lookup_structural_hash_128(noun, &space, &hashes);
+            let bucket = backref_map.entry(h128).or_default();
+            if let Some(&(_, backref)) = bucket.iter().find(|(entry_noun, _)| {
+                (unsafe { noun.raw_equals(entry_noun) })
+                    || crate::ext::noun_equality(noun.in_space(&space), entry_noun.in_space(&space))
+            }) {
                 match noun.as_either_atom_cell() {
                     Left(atom) => {
                         let atom_size = met0_usize(atom, &space);
@@ -494,8 +642,8 @@ pub fn jam(stack: &mut NockStack, noun: Noun) -> Atom {
                     stack.pop::<Noun>();
                 };
                 continue 'jam;
-            };
-            backref_map.insert(stack, &mut noun, state.cursor as u64);
+            }
+            bucket.push((noun, state.cursor as u64));
             match noun.as_either_atom_cell() {
                 Left(atom) => {
                     jam_atom(stack, &mut state, atom, &space);
@@ -1563,5 +1711,73 @@ mod tests {
             result.is_err(),
             "Expected error due to cyclic structure, but cue_bitslice completed successfully"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "memfd_create unsupported in Miri")]
+    fn jam_head_nested_spine_is_linear_time() {
+        let mut stack = NockStack::new(1 << 27, 0);
+        let depth = 40_000usize;
+        let mut noun = D(0);
+        for _ in 0..depth {
+            noun = Cell::new(&mut stack, noun, D(0)).as_noun();
+        }
+        let start = std::time::Instant::now();
+        let jammed = jam(&mut stack, noun);
+        let elapsed = start.elapsed();
+        eprintln!("nockvm::jam depth={depth} elapsed={elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "nockvm::jam on {depth}-deep head-nested spine took {elapsed:?} (quadratic blowup)"
+        );
+        let cued = cue(&mut stack, jammed).expect("cue should roundtrip");
+        let space = stack.noun_space();
+        assert!(crate::ext::noun_equality(
+            noun.in_space(&space),
+            cued.in_space(&space)
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "memfd_create unsupported in Miri")]
+    fn jam_deduplicates_pointer_distinct_indirect_atoms_and_shared_dags() {
+        use crate::ext::AtomExt;
+        let mut stack = NockStack::new(1 << 24, 0);
+        let payload = [0xcd_u8; 32];
+        let ind_a = Atom::from_bytes(&mut stack, &payload).as_noun();
+        let ind_b = Atom::from_bytes(&mut stack, &payload).as_noun();
+        assert!(!unsafe { ind_a.raw_equals(&ind_b) });
+
+        let distinct_pair = Cell::new(&mut stack, ind_a, ind_b).as_noun();
+        let shared_pair = Cell::new(&mut stack, ind_a, ind_a).as_noun();
+
+        let jammed_distinct = jam(&mut stack, distinct_pair);
+        let jammed_shared = jam(&mut stack, shared_pair);
+        let space = stack.noun_space();
+        assert!(
+            crate::ext::noun_equality(
+                jammed_distinct.as_noun().in_space(&space),
+                jammed_shared.as_noun().in_space(&space),
+            ),
+            "pointer-distinct equal indirect atoms must produce byte-identical jam with backref"
+        );
+
+        // Shared DAG with 30 doublings (2^30 logical leaves) must jam in linear time.
+        let mut dag = ind_a;
+        for _ in 0..30 {
+            dag = Cell::new(&mut stack, dag, dag).as_noun();
+        }
+        let start = std::time::Instant::now();
+        let jammed_dag = jam(&mut stack, dag);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "jam on 30-level shared DAG took too long"
+        );
+        let cued_dag = cue(&mut stack, jammed_dag).expect("cue shared DAG");
+        let space2 = stack.noun_space();
+        assert!(crate::ext::noun_equality(
+            dag.in_space(&space2),
+            cued_dag.in_space(&space2)
+        ));
     }
 }

@@ -2170,6 +2170,58 @@
             ?=(%1 -.inputs.metadata.transaction)
         ==
     =/  =spends:v1:transact  spends.transaction
+    ::  Verify multisig scope invariants before signing:
+    ::  every spend must be v1 with matching input metadata and LockMerkleProof,
+    ::  a multisig PKH threshold (m >= 2), and one shared input lock first-name.
+    =/  spend-entries=(list [name=nname:transact =spend:v1:transact])
+      ~(tap z-by:zo spends)
+    ?~  spend-entries
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
+          [%exit 1]
+      ==
+    ?:  ?|  !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.inputs.metadata.transaction))
+            !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.witness-data))
+        ==
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
+          [%exit 1]
+      ==
+    =/  first-lock-name=hash:transact  -.name.i.spend-entries
+    =/  scope-valid=?
+      %+  levy  `(list [name=nname:transact =spend:v1:transact])`spend-entries
+      |=  [name=nname:transact =spend:v1:transact]
+      ?.  ?=(%1 -.spend)
+        %.n
+      ?.  =(-.name first-lock-name)
+        %.n
+      =/  meta-sc=(unit spend-condition:transact)
+        (~(get z-by:zo p.inputs.metadata.transaction) name)
+      =/  wd-entry=(unit witness:transact)
+        (~(get z-by:zo p.witness-data) name)
+      ?~  meta-sc  %.n
+      ?~  wd-entry  %.n
+      =/  lmp=lock-merkle-proof:v1:transact  lmp.witness.+.spend
+      =/  lmp-sc=spend-condition:transact
+        ?:  ?=([%full * * *] lmp)
+          =+  [ver sc ax mp]=lmp
+          sc
+        =+  [sc ax mp]=lmp
+        sc
+      ?&  =(lmp lmp.u.wd-entry)
+          =(u.meta-sc lmp-sc)
+          (check:lock-merkle-proof:v1:transact lmp -.name)
+          %+  lien  u.meta-sc
+          |=  lp=lock-primitive:transact
+          ?.  ?=(%pkh -.lp)
+            %.n
+          (gte m.+.lp 2)
+      ==
+    ?.  scope-valid
+      :_  state
+      :~  [%markdown '\0a## Error signing multisig\0a- Refusing to co-sign: all inputs must share one multisig (m >= 2) lock matching their LockMerkleProof.']
+          [%exit 1]
+      ==
     ::  get sign-keys from wallet
     ::  if sign-keys is not provided, use master key
     =/  sign-keys=(list schnorr-seckey:transact)
@@ -2222,7 +2274,7 @@
             pkhs-list
         ==
       :_  state
-      :~  [%exit 0]
+      :~  [%exit 1]
           [%markdown markdown-text]
       ==
     ::  sign all spends with all sign-keys
