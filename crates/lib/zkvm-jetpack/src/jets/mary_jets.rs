@@ -2,7 +2,7 @@ use nockvm::interpreter::Context;
 use nockvm::jets::bits::util::{lsh, rip};
 use nockvm::jets::list::util::{lent, reap, snip};
 use nockvm::jets::math::util::add;
-use nockvm::jets::util::{bite_to_word, chop, slot, BAIL_FAIL};
+use nockvm::jets::util::{bite_to_word, chop, slot, BAIL_EXIT, BAIL_FAIL};
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, NO, T, YES};
@@ -416,20 +416,35 @@ pub fn change_step(
     new_step_noun: Noun,
     space: &NounSpace,
 ) -> Result<Noun, JetErr> {
-    let new_step = new_step_noun.in_space(space).as_atom()?.as_u64()?; //   |=  [new-step=@]  ??
+    let read_u64 = |noun: Noun| {
+        noun.in_space(space)
+            .as_atom()?
+            .as_u64()
+            .map_err(|_| JetErr::Punt)
+    };
+    let new_step = read_u64(new_step_noun)?;
 
     let [ma_step_noun, ma_array] = ma_noun.uncell(space)?; // +$  mary  [step=@ =array]
     let [array_len_noun, array_dat] = ma_array.uncell(space)?; // +$  array  [len=@ dat=@ux]
 
-    let ma_step = ma_step_noun.in_space(space).as_atom()?.as_u64()?;
-    let array_len = array_len_noun.in_space(space).as_atom()?.as_u64()?;
+    let ma_step = read_u64(ma_step_noun)?;
+    let array_len = read_u64(array_len_noun)?;
 
     if ma_step == new_step {
         return Ok(ma_noun);
     }
-    assert_eq!(0, (ma_step * array_len) % new_step);
+    if new_step == 0 {
+        return Err(BAIL_EXIT);
+    }
 
-    let res1 = D((ma_step * array_len) / new_step);
+    let total_elems = u128::from(ma_step) * u128::from(array_len);
+    let new_step_u128 = u128::from(new_step);
+    if total_elems % new_step_u128 != 0 {
+        return Err(BAIL_EXIT);
+    }
+    let resized_len = u64::try_from(total_elems / new_step_u128).map_err(|_| JetErr::Punt)?;
+
+    let res1 = Atom::new(stack, resized_len).as_noun();
     let res = T(stack, &[new_step_noun, res1, array_dat]);
     Ok(res)
 }
@@ -560,12 +575,25 @@ pub fn mary_to_list_fields(
 
 #[cfg(test)]
 mod tests {
+    use nockvm::interpreter::{Error, Mote};
     use nockvm::jets::util::test::{assert_noun_eq, init_context};
     use nockvm::noun::{D, T};
     use noun_serde::NounEncode;
 
     use super::*;
     use crate::form::mary::Mary;
+    use crate::utils::u128_as_noun;
+
+    fn assert_change_step_exits(result: Result<Noun, JetErr>) {
+        assert!(
+            matches!(
+                result,
+                Err(JetErr::Fail(Error::Deterministic(Mote::Exit, trace)))
+                    if trace.as_direct().is_ok_and(|atom| atom.data() == 0)
+            ),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn snag_as_bpoly_pair_jet_uses_pair_shaped_sample() {
@@ -598,5 +626,157 @@ mod tests {
         let subject = T(&mut context.stack, &[D(0), sam, D(0)]);
 
         assert!(transpose_bpolys_jet(&mut context, subject).is_err());
+    }
+
+    #[test]
+    fn change_step_handles_indirect_length_and_overflow_without_panic() {
+        let mut context = init_context();
+        let space = context.stack.noun_space();
+
+        // Resized length above u64::MAX (2 * (2^63 + 1) / 1 = 2^64 + 2) must not wrap or panic;
+        // punting to Hoon preserves exact arbitrary-precision semantics.
+        let huge_len = Atom::new(&mut context.stack, (1u64 << 63) + 1).as_noun();
+        let mary_huge = T(&mut context.stack, &[D(2), huge_len, D(1)]);
+        assert!(matches!(
+            change_step(&mut context.stack, mary_huge, D(1), &space),
+            Err(JetErr::Punt)
+        ));
+    }
+
+    #[test]
+    fn change_step_punts_on_oversized_atoms_but_exits_on_non_atoms() {
+        let mut context = init_context();
+        let stack = &mut context.stack;
+        let space = stack.noun_space();
+        let oversized = u128_as_noun(stack, 1u128 << 64);
+        let non_atom = T(stack, &[D(1), D(1)]);
+        let mary = T(stack, &[D(2), D(4), D(1)]);
+
+        for (invalid, expect_punt) in [(oversized, true), (non_atom, false)] {
+            let bad_step = T(stack, &[invalid, D(4), D(1)]);
+            let bad_len = T(stack, &[D(2), invalid, D(1)]);
+            for (mary, new_step) in [(mary, invalid), (bad_step, D(1)), (bad_len, D(1))] {
+                let result = change_step(stack, mary, new_step, &space);
+                if expect_punt {
+                    assert!(matches!(result, Err(JetErr::Punt)), "{result:?}");
+                } else {
+                    assert_change_step_exits(result);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn change_step_rejects_zero_step_and_indivisible_without_panic() {
+        let mut context = init_context();
+        let space = context.stack.noun_space();
+
+        // A zero new step exits unless it is an identity.
+        let mary_zero = T(&mut context.stack, &[D(2), D(4), D(1)]);
+        assert_change_step_exits(change_step(&mut context.stack, mary_zero, D(0), &space));
+
+        // The element count must be divisible by the new step.
+        let mary_indiv = T(&mut context.stack, &[D(3), D(5), D(1)]);
+        assert_change_step_exits(change_step(&mut context.stack, mary_indiv, D(2), &space));
+
+        // Direct-max boundary: (2 * 2^62) / 1 = 2^63 > DIRECT_MAX must not panic.
+        let half_u64 = Atom::new(&mut context.stack, 1u64 << 62).as_noun();
+        let mary_boundary = T(&mut context.stack, &[D(2), half_u64, D(1)]);
+        let res = change_step(&mut context.stack, mary_boundary, D(1), &space)
+            .expect("2^63 resized length must produce an indirect atom, not panic");
+        let [_s, arr] = res.uncell(&space).expect("mary cell");
+        let [len_noun, _d] = arr.uncell(&space).expect("array cell");
+        assert_eq!(
+            len_noun
+                .in_space(&space)
+                .as_atom()
+                .expect("len atom")
+                .as_u64()
+                .expect("len u64"),
+            1u64 << 63
+        );
+    }
+
+    #[test]
+    fn change_step_adversarial_boundaries_match_hoon_without_panic() {
+        let mut context = init_context();
+        let space = context.stack.noun_space();
+
+        // len == 0 with non-zero step -> resized len == 0.
+        let mary_empty = T(&mut context.stack, &[D(4), D(0), D(1)]);
+        let res_empty = change_step(&mut context.stack, mary_empty, D(8), &space)
+            .expect("len=0 must resize cleanly");
+        let [s_empty, arr_empty] = res_empty.uncell(&space).expect("mary cell");
+        let [len_empty, _] = arr_empty.uncell(&space).expect("array cell");
+        assert_eq!(
+            s_empty
+                .in_space(&space)
+                .as_atom()
+                .expect("a")
+                .as_u64()
+                .expect("u"),
+            8
+        );
+        assert_eq!(
+            len_empty
+                .in_space(&space)
+                .as_atom()
+                .expect("a")
+                .as_u64()
+                .expect("u"),
+            0
+        );
+
+        // step == 0 && new_step == 0 -> identity (matches Hoon `?: =(step.ma new-step) ma`).
+        let mary_zero_step = T(&mut context.stack, &[D(0), D(7), D(1)]);
+        let identity = change_step(&mut context.stack, mary_zero_step, D(0), &space)
+            .expect("equal steps must return the original mary");
+        assert_noun_eq(&mut context.stack, identity, mary_zero_step);
+
+        // step > len where (step * len) is divisible by new_step (12 * 3 / 6 = 6).
+        let mary_step_gt_len = T(&mut context.stack, &[D(12), D(3), D(1)]);
+        let res_gt = change_step(&mut context.stack, mary_step_gt_len, D(6), &space)
+            .expect("step > len divisible must succeed");
+        let [_, arr_gt] = res_gt.uncell(&space).expect("mary cell");
+        let [len_gt, _] = arr_gt.uncell(&space).expect("array cell");
+        assert_eq!(
+            len_gt
+                .in_space(&space)
+                .as_atom()
+                .expect("a")
+                .as_u64()
+                .expect("u"),
+            6
+        );
+
+        // DIRECT_MAX ((1 << 63) - 1) and DIRECT_MAX + 1 (1 << 63) as resized length.
+        let direct_max = (1u64 << 63) - 1;
+        let dmax_atom = Atom::new(&mut context.stack, direct_max).as_noun();
+        let mary_dmax = T(&mut context.stack, &[D(1), dmax_atom, D(1)]);
+        // Resize from step 7 to step 1 to produce DIRECT_MAX.
+        let dmax_div7 = Atom::new(&mut context.stack, direct_max / 7).as_noun();
+        let mary_dmax_div7 = T(&mut context.stack, &[D(7), dmax_div7, D(1)]);
+        let res_dmax = change_step(&mut context.stack, mary_dmax_div7, D(1), &space)
+            .expect("DIRECT_MAX resized length must succeed");
+        let [_, arr_dmax] = res_dmax.uncell(&space).expect("mary cell");
+        let [len_dmax, _] = arr_dmax.uncell(&space).expect("array cell");
+        assert_eq!(
+            len_dmax
+                .in_space(&space)
+                .as_atom()
+                .expect("a")
+                .as_u64()
+                .expect("u"),
+            direct_max
+        );
+        assert_change_step_exits(change_step(&mut context.stack, mary_dmax, D(0), &space));
+
+        // u64::MAX * u64::MAX / 1 overflows u64 -> must Punt cleanly without panic.
+        let u64_max = Atom::new(&mut context.stack, u64::MAX).as_noun();
+        let mary_u64_max = T(&mut context.stack, &[u64_max, u64_max, D(1)]);
+        assert!(matches!(
+            change_step(&mut context.stack, mary_u64_max, D(1), &space),
+            Err(JetErr::Punt)
+        ));
     }
 }

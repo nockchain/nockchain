@@ -3,7 +3,7 @@ use std::mem::size_of;
 use either::{Left, Right};
 use ibig::UBig;
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT, BAIL_FAIL};
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, T};
@@ -21,7 +21,7 @@ use crate::jets::bp_jets::bpoly_to_list;
 use crate::jets::mary_jets::{change_step, get_mary_fields};
 use crate::utils::{
     belt_as_noun, bitslice_to_u128, fits_in_u128, hoon_list_to_vecbelt, hoon_list_to_vecnoun,
-    vec_to_hoon_list, vecnoun_to_hoon_list,
+    is_hoon_list_end, vec_to_hoon_list, vecnoun_to_hoon_list,
 };
 
 /// The `tip5` door is parameterized by `num-rounds` (default 7). Production
@@ -118,23 +118,22 @@ pub fn hoon_list_to_sponge(
     list: Noun,
     space: &NounSpace,
 ) -> Result<[u64; tip5::STATE_SIZE], JetErr> {
-    if list.is_atom() {
-        return Err(BAIL_FAIL);
-    }
-
     let mut sponge = [0; tip5::STATE_SIZE];
     let mut current = list;
     let mut i = 0;
 
     while current.is_cell() {
+        if i >= tip5::STATE_SIZE {
+            return Err(BAIL_EXIT);
+        }
         let cell = current.in_space(space).as_cell()?;
         sponge[i] = cell.head().as_atom()?.as_u64()?;
         current = cell.tail().noun();
         i += 1;
     }
 
-    if i != tip5::STATE_SIZE {
-        return Err(BAIL_FAIL);
+    if i != tip5::STATE_SIZE || !is_hoon_list_end(&current) {
+        return Err(BAIL_EXIT);
     }
 
     Ok(sponge)
@@ -620,6 +619,7 @@ pub fn digest_to_atom_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
 #[cfg(test)]
 mod tests {
     use ibig::ubig;
+    use nockvm::interpreter::{Error, Mote};
     use nockvm::jets::util::test::*;
     use nockvm::noun::{D, T};
 
@@ -923,5 +923,34 @@ mod tests {
         let array = T(&mut c.stack, &[D(1), packed]);
         let expected = T(&mut c.stack, &[D(3), array]);
         assert_jet(c, do_init_mary_jet, sam, expected);
+    }
+
+    #[test]
+    fn hoon_list_to_sponge_exits_on_wrong_length_or_improper_terminator() {
+        let mut c = init_context();
+        let space = c.stack.noun_space();
+
+        let oversized_tail = u128_as_noun(&mut c.stack, 1u128 << 64);
+        for (len, tail) in [
+            (0, D(0)),
+            (tip5::STATE_SIZE - 1, D(0)),
+            (tip5::STATE_SIZE + 1, D(0)),
+            (tip5::STATE_SIZE, D(1)),
+            (tip5::STATE_SIZE, oversized_tail),
+        ] {
+            let mut list = tail;
+            for i in 0..len {
+                list = T(&mut c.stack, &[D(i as u64), list]);
+            }
+            let result = hoon_list_to_sponge(list, &space);
+            assert!(
+                matches!(
+                    result,
+                    Err(JetErr::Fail(Error::Deterministic(Mote::Exit, trace)))
+                        if trace.as_direct().is_ok_and(|atom| atom.data() == 0)
+                ),
+                "length {len}, terminator {tail:?}: {result:?}"
+            );
+        }
     }
 }
