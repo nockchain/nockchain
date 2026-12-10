@@ -129,4 +129,102 @@ mod tests {
         let subject = T(&mut c.stack, &[D(0), inner]);
         assert!(num_of_leaves_jet(c, subject).is_err());
     }
+
+    #[test]
+    fn dyck_and_leaf_sequence_reject_dag_bomb_expansion() {
+        let c = &mut init_context();
+        // 21 doublings => 2^21 = 2,097,152 logical leaves (> 1 << 20 budget).
+        let mut noun = D(0);
+        for _ in 0..21 {
+            noun = T(&mut c.stack, &[noun, noun]);
+        }
+        let inner = T(&mut c.stack, &[noun, D(0)]);
+        let subject = T(&mut c.stack, &[D(0), inner]);
+        assert!(
+            dyck_jet(c, subject).is_err(),
+            "dyck_jet must reject DAG expansions exceeding the logical-node budget"
+        );
+        assert!(
+            leaf_sequence_jet(c, subject).is_err(),
+            "leaf_sequence_jet must reject DAG expansions exceeding the logical-node budget"
+        );
+    }
+
+    #[test]
+    fn dyck_jet_matches_reference_encoding() {
+        let c = &mut init_context();
+        // Atom -> ~
+        assert_jet(c, dyck_jet, D(42), D(0));
+        // [1 2] -> ~[0 1]
+        let pair = T(&mut c.stack, &[D(1), D(2)]);
+        let expected_pair = T(&mut c.stack, &[D(0), D(1), D(0)]);
+        assert_jet(c, dyck_jet, pair, expected_pair);
+        // [[1 2] 3] -> ~[0 0 1 1]
+        let nested = T(&mut c.stack, &[pair, D(3)]);
+        let expected_nested = T(&mut c.stack, &[D(0), D(0), D(1), D(1), D(0)]);
+        assert_jet(c, dyck_jet, nested, expected_nested);
+    }
+
+    #[test]
+    fn shape_walks_enforce_exact_budget_boundary_on_shared_dags() {
+        // Build a DAG with exactly `target_leaves` logical leaves (target_leaves - 1 cells)
+        // in O(log(target_leaves)) allocated cells using binary decomposition.
+        fn build_exact_leaves_dag(
+            stack: &mut nockvm::mem::NockStack,
+            target_leaves: usize,
+        ) -> Noun {
+            let mut pow2 = Vec::new();
+            let mut cur = D(1);
+            for _ in 0..21 {
+                pow2.push(cur);
+                cur = T(stack, &[cur, cur]);
+            }
+            let mut acc: Option<Noun> = None;
+            for (bit, &subtree) in pow2.iter().enumerate() {
+                if (target_leaves >> bit) & 1 == 1 {
+                    acc = Some(match acc {
+                        None => subtree,
+                        Some(prev) => T(stack, &[prev, subtree]),
+                    });
+                }
+            }
+            acc.expect("target_leaves must be positive")
+        }
+
+        // For do_leaf_sequence: steps = 2 * C + 1 = 2 * L - 1.
+        // Budget = 1 << 20 = 1_048_576: L = 524_288 -> 1_048_575 (budget - 1, OK);
+        // L = 524_289 -> 1_048_577 (budget + 1, Err).
+        let mut stack = nockvm::mem::NockStack::new(1 << 26, 0);
+        let dag_leaf_ok = build_exact_leaves_dag(&mut stack, 524_288);
+        let dag_leaf_over = build_exact_leaves_dag(&mut stack, 524_289);
+        let space = stack.noun_space();
+        let mut leaves = Vec::new();
+        assert!(
+            nockchain_math::shape::do_leaf_sequence(dag_leaf_ok, &mut leaves, &space).is_ok(),
+            "do_leaf_sequence at budget - 1 steps must succeed"
+        );
+        assert_eq!(leaves.len(), 524_288);
+        let mut leaves_over = Vec::new();
+        assert!(
+            nockchain_math::shape::do_leaf_sequence(dag_leaf_over, &mut leaves_over, &space)
+                .is_err(),
+            "do_leaf_sequence at budget + 1 steps must fail"
+        );
+
+        // For dyck: steps = 3 * C + 1 = 3 * (L - 1) + 1.
+        // L = 349_526 -> C = 349_525 -> 3 * 349_525 + 1 = 1_048_576 (exact budget, OK);
+        // L = 349_527 -> C = 349_526 -> 1_048_579 (> budget, Err).
+        let dag_dyck_exact = build_exact_leaves_dag(&mut stack, 349_526);
+        let dag_dyck_over = build_exact_leaves_dag(&mut stack, 349_527);
+        let space2 = stack.noun_space();
+        assert!(
+            nockchain_math::shape::dyck(&mut stack, dag_dyck_exact, &space2).is_ok(),
+            "dyck at exact budget (1<<20 steps) must succeed"
+        );
+        let space3 = stack.noun_space();
+        assert!(
+            nockchain_math::shape::dyck(&mut stack, dag_dyck_over, &space3).is_err(),
+            "dyck above budget must fail"
+        );
+    }
 }
