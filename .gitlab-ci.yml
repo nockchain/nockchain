@@ -1,5 +1,4 @@
 stages:
-  - docs
   - kernels
   - test
   - sync
@@ -19,49 +18,38 @@ variables:
   RUST_LOG: "warn,slogger=off"
   GIT_CLEAN_FLAGS: "-ffdx -e .bazel/"
 
-docs-check:
-  stage: docs
+open-sync-merge-train-gate:
+  stage: test
   needs: []
   rules:
-    - if: '$CI_MERGE_REQUEST_ID'
-      changes:
-        - "**/*.md"
-        - "scripts/docs/**/*"
-        - "Makefile"
-        - ".gitlab-ci.yml"
-    - if: '$CI_COMMIT_BRANCH == "open"'
-      changes:
-        - "**/*.md"
-        - "scripts/docs/**/*"
-        - "Makefile"
-        - ".gitlab-ci.yml"
-    - if: '$CI_COMMIT_BRANCH =~ /^ci\/open-sync-/'
-      changes:
-        - "**/*.md"
-        - "scripts/docs/**/*"
-        - "Makefile"
-        - ".gitlab-ci.yml"
-    - when: never
+    - &open_sync_merge_train_rule
+      if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "open" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^ci\/open-sync(-.*)?$/'
   script:
-    - |
-      nix develop -c bash -c '
-        set -euo pipefail
-        make docs-check
-      '
+    - echo "Automated open-sync MR was already validated by the merged-result pipeline."
 
 build-kernels:
   stage: kernels
+  # Kernel build + cargo-test gate the merge request into `open` (the
+  # required pre-merge check). Re-running them on the post-merge `open`
+  # push only delays sync-to-staging by ~2h, so skip them there.
+  rules:
+    - <<: *open_sync_merge_train_rule
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "open"'
+      when: never
+    - when: on_success
   script:
     - |
       nix develop -c bash -c '
         set -euo pipefail
-        export HOONC_FLAGS="--ephemeral"
         make update-hoonc
+        # Hoon's compiler cache is process-global; build kernel jams serially.
         make assets/dumb.jam
+        make assets/wal.jam
         make assets/miner.jam
         make assets/peek.jam
-        make assets/wal.jam
         make assets/bridge.jam
+        make assets/roswell.jam
       '
   artifacts:
     paths:
@@ -73,21 +61,53 @@ cargo-test:
   needs:
     - job: build-kernels
       artifacts: true
+  # See build-kernels: validated on the MR into `open`, skipped on push.
+  rules:
+    - <<: *open_sync_merge_train_rule
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "open"'
+      when: never
+    - when: on_success
   script:
     - |
       nix develop -c bash -c '
         set -euo pipefail
         export PATH="$HOME/.local/bin:$PATH"
         # Install Solidity dependencies for the bridge build script
-        make -C crates/bridge/contracts deps
-        cargo fmt --all --check
+        make -C crates/bridge/bridge/contracts deps
+        make check-cargo-fmt
         cargo test --release
+      '
+
+cargo-clippy:
+  stage: test
+  needs:
+    - job: build-kernels
+      artifacts: true
+  # See build-kernels: validated on the MR into `open`, skipped on push.
+  rules:
+    - <<: *open_sync_merge_train_rule
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "open"'
+      when: never
+    - when: on_success
+  script:
+    - |
+      nix develop -c bash -c '
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        # Install Solidity dependencies for the bridge build script
+        make -C crates/bridge/bridge/contracts deps
+        # Same clippy flags as the upstream repo (see `make lint-local`).
+        cargo clippy --all-targets -- -Dwarnings -Dclippy::unwrap_used -Aclippy::missing_safety_doc -Aclippy::result_large_err -Aclippy::unnecessary_cast -Aclippy::unnecessary_sort_by -Aclippy::collapsible_match -Aclippy::manual_checked_ops -Aclippy::while_let_loop
       '
 
 sync-to-staging:
   stage: sync
-  needs:
-    - job: cargo-test
+  # Build/test validation already ran as a required check on the MR into
+  # `open`; the post-merge `open` pipeline only publishes, so don't gate on
+  # (or wait ~2h for) the build/test jobs.
+  needs: []
   rules:
     - if: '$CI_COMMIT_BRANCH == "open" && $CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_COMMIT_BRANCH == "open" && $FORCE_SYNC_TO_STAGING == "1"'
@@ -115,12 +135,19 @@ sync-to-staging:
           exit 1
         fi
 
-        cargo generate-lockfile
+        # The committed Cargo.lock is derived from the monorepo lockfile by
+        # prepare_open_repo.rs (same dependency versions) and is required by
+        # the Bazel crate_universe; do not regenerate it here, that would
+        # re-resolve to different versions. Just verify it shipped.
+        if [ ! -f Cargo.lock ]; then
+          echo "Cargo.lock missing from open branch checkout; refusing to sync" >&2
+          exit 1
+        fi
 
         echo "https://bitemyapp:${GITHUB_NOCKCHAIN_STAGING_TOKEN}@github.com" > ~/.git-credentials
         git config --global credential.helper store
-        git config --global user.name "Zorp CI"
-        git config --global user.email "ci@zorp.corp"
+        git config --global user.name "Nockchain CI"
+        git config --global user.email "ci@nockchain.org"
 
         bash ./tools/sync_to_staging/sync_to_staging.sh
       '

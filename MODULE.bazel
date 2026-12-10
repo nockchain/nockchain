@@ -1,0 +1,180 @@
+"""
+Bazel module definition for the nockchain workspace.
+
+Build with the pinned Bazel version from .bazelversion (bazelisk reads it):
+
+    bazel build //...
+    bazel test //...
+"""
+
+module(
+    name = "nockchain",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.14")
+bazel_dep(name = "bazel_skylib", version = "1.8.2")
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "protobuf", version = "33.4")
+bazel_dep(name = "rules_rust", version = "0.67.0")
+
+#
+# Rust toolchain. The version matches rust-toolchain.toml; rules_rust
+# downloads it, so no preinstalled Rust is required.
+#
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2021",
+    versions = ["nightly/2026-04-03"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+#
+# Prebuilt protoc toolchains (protobuf 33.4+), used by the gRPC proto
+# code generation genrules via //tools/protoc.
+#
+prebuilt_protoc = use_extension(
+    "@protobuf//bazel/private:prebuilt_protoc_extension.bzl",
+    "protoc",
+)
+use_repo(
+    prebuilt_protoc,
+    "prebuilt_protoc.linux_aarch_64",
+    "prebuilt_protoc.linux_ppcle_64",
+    "prebuilt_protoc.linux_s390_64",
+    "prebuilt_protoc.linux_x86_32",
+    "prebuilt_protoc.linux_x86_64",
+    "prebuilt_protoc.osx_aarch_64",
+    "prebuilt_protoc.osx_x86_64",
+    "prebuilt_protoc.win32",
+    "prebuilt_protoc.win64",
+)
+
+register_toolchains(
+    "@protobuf//bazel/private/toolchains/prebuilt:all",
+    "@protobuf//bazel/private/toolchains:all",
+)
+
+#
+# Foundry binaries (forge) and Solidity dependencies for the bridge
+# contracts genrules.
+#
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "foundry_linux_amd64",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["forge", "cast", "anvil", "chisel"])
+""",
+    integrity = "sha256-WIUBBphAOPOnIA84pBgsjLQj06T0x4SOrLwkU+a8Nfw=",
+    urls = ["https://github.com/foundry-rs/foundry/releases/download/v1.8.6/foundry_v1.8.6_linux_amd64.tar.gz"],
+)
+
+http_archive(
+    name = "foundry_darwin_arm64",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["forge", "cast", "anvil", "chisel"])
+""",
+    integrity = "sha256-1rwF7pN7Qwi97UlgaHKMi6FAq+Sd11J/N+AlvDNbkew=",
+    urls = ["https://github.com/foundry-rs/foundry/releases/download/v1.8.6/foundry_v1.8.6_darwin_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "forge_std",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "root_marker",
+    srcs = ["README.md"],
+)
+
+filegroup(
+    name = "all_files",
+    srcs = glob(["**/*"]),
+)
+""",
+    integrity = "sha256-27Ay+VitKw40sW3qHX+Cek+abOeVBw97Pp6uhQAy7bI=",
+    strip_prefix = "forge-std-1.12.0",
+    urls = ["https://github.com/foundry-rs/forge-std/archive/refs/tags/v1.12.0.tar.gz"],
+)
+
+http_archive(
+    name = "openzeppelin_contracts",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "root_marker",
+    srcs = ["README.md"],
+)
+
+filegroup(
+    name = "all_files",
+    srcs = glob(["**/*"]),
+)
+""",
+    integrity = "sha256-laTh/3oB2n2HXnhythYDN1Ye/X+wqHUd526DehDZDL8=",
+    strip_prefix = "openzeppelin-contracts-5.5.0",
+    urls = ["https://github.com/OpenZeppelin/openzeppelin-contracts/archive/refs/tags/v5.5.0.tar.gz"],
+)
+
+http_archive(
+    name = "openzeppelin_contracts_upgradeable",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "root_marker",
+    srcs = ["README.md"],
+)
+
+filegroup(
+    name = "all_files",
+    srcs = glob(["**/*"]),
+)
+""",
+    integrity = "sha256-8WGJjHaD2PQ5X8pxvCNjCthFzq8QWr9IilAmr2jZ200=",
+    strip_prefix = "openzeppelin-contracts-upgradeable-5.5.0",
+    urls = ["https://github.com/OpenZeppelin/openzeppelin-contracts-upgradeable/archive/refs/tags/v5.5.0.tar.gz"],
+)
+
+register_toolchains(
+    "//tools/foundry:foundry_toolchain_linux_amd64",
+    "//tools/foundry:foundry_toolchain_darwin_arm64",
+)
+
+#
+# Rust crate dependencies via crate_universe, resolved from the committed
+# Cargo.toml / Cargo.lock pair.
+#
+crates = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crates.annotation(
+    crate = "aws-lc-sys",
+    patch_args = ["-p1"],
+    patches = ["//third_party/patches:aws-lc-sys-macos-cflags-version-min.patch"],
+    version = "0.46.0",
+)
+crates.annotation(
+    build_script_data_glob = ["tracy/**"],
+    crate = "tracy-client-sys",
+    patch_args = ["-p1"],
+    patches = ["//third_party/patches:tracy-client-sys-cargo-manifest-dir.patch"],
+    version = "0.28.0",
+)
+crates.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    generate_binaries = True,
+    manifests = [
+        "//:Cargo.toml",
+    ],
+)
+use_repo(crates, "crates")

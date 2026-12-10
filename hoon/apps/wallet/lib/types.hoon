@@ -1,7 +1,6 @@
 /=  transact  /common/tx-engine
 /=  zo  /common/zoon
 /=  *  /common/zose
-/=  bridge  /apps/bridge/types
 /=  dumb  /apps/dumbnet/lib/types
 /=  s10  /apps/wallet/lib/s10
 |_  bc=blockchain-constants:transact
@@ -433,7 +432,8 @@
     $%  [%pkh recipient=hash:transact gift=coins:transact]
         [%multisig threshold=@ participants=(list hash:transact) gift=coins:transact]
         [%lock-root root=hash:transact gift=coins:transact]
-        [%bridge-deposit address=evm-address:bridge gift=coins:transact]
+        [%bridge-deposit root=hash:transact evm-addr=@ux gift=coins:transact]
+        [%bridge-withdrawal base-event-id=@ base-hash=hash:transact root=hash:transact base-batch-end=@ gift=coins:transact]
     ==
   ++  gift
     |=  =form
@@ -443,6 +443,7 @@
         %multisig   gift.form
         %lock-root  gift.form
         %bridge-deposit  gift.form
+        %bridge-withdrawal  gift.form
     ==
   --
 ::
@@ -467,13 +468,18 @@
         save-raw-tx=?                                 ::  if %.y, saves jams of the raw-tx and its hashable into a txs-debug folder
                                                       ::  in the current working directory
         =selection-strategy
+        multisig=(unit [m=@ participants=(list @t)])  ::  when present, reconstruct the m-of-n input lock from
+                                                      ::  these participants and supply it as the input lock so
+                                                      ::  multisig notes (whose note-data omits the lock) are spendable
     ==
   ::
   +$  cause
     $%  [%keygen entropy=byts salt=byts]
         [%derive-child i=@ hardened=? label=(unit @tas)]
+        [%recover-child i=@ hardened=? extended-key=@t]
         [%import-keys keys=(list (pair trek *))]
         [%import-extended extended-key=@t]                ::  extended key string
+        [%import-extended-checked extended-key=@t]
         [%watch-address address=@t]                ::  imports base58-encoded pubkey
         [%watch-address-multisig m=@ participants=(list @t)]
         ::[%watch-first-name first-name=@t lock=(unit lock:transact)]
@@ -489,6 +495,8 @@
         [%verify-hash hash-b58=@t sig=@ pk-b58=@t]
         [%list-notes-by-address address=@t]                 ::  base58-encoded address
         [%list-notes-by-address-csv address=@t]             ::  base58-encoded address, CSV format
+        [%list-notes-by-multisig-csv first-name=@t]  ::  base58 first-name of a watched multisig, CSV format
+        [%show-balance-multisig first-name=@t]        ::  base58 first-name of a watched multisig
         [%create-tx =create-tx-cause]
         [%create-tx-batch requests=(list create-tx-cause)]
         [%list-active-addresses ~]
@@ -497,6 +505,7 @@
         [%show-seed-phrase ~]
         [%show-master-zpub ~]
         [%show-master-zprv ~]
+        [%show-master-prv ~]
         [%show =path]
         [%import-seed-phrase seed-phrase=@t version=key-version]
         [%update-balance-grpc balance=*]
@@ -546,7 +555,7 @@
   ::
   +$  preinput  [name=@t (pair input:transact input-mask)]
   ::
-  +$  input-display
+  +$  input-metadata
     $%  [%0 p=(z-map:zo nname:transact =sig:v0:transact)]
         [%1 p=(z-map:zo nname:transact sc=spend-condition:transact)]
     ==
@@ -556,7 +565,8 @@
     $:  %1
       $%  [%lock =lock:transact include-data=?]
           [%lock-root root=hash:transact]
-          [%bridge-deposit root=hash:transact addr=evm-address:bridge]
+          [%bridge-deposit root=hash:transact evm-addr=@ux]
+          [%bridge-withdrawal root=hash:transact beid=(list @) base-hash=hash:transact base-batch-end=@]
       ==
     ==
   +$  lock-metadata
@@ -565,8 +575,8 @@
   ::
   +$  output-lock-map  (z-map:zo hash:transact lock-metadata)
   ::
-  +$  transaction-display
-    $:  inputs=input-display
+  +$  metadata
+    $:  inputs=input-metadata
         outputs=output-lock-map
     ==
   ::
@@ -574,7 +584,7 @@
     $:  =spends:v1:transact
         fee=@
         orders=(list order)
-        display=transaction-display
+        metadata=metadata
         wd=witness-data
     ==
   ::
@@ -612,7 +622,7 @@
     $:  %1
         name=@t
         =spends:transact
-        display=transaction-display
+        metadata=metadata
         =witness-data
     ==
   ::
@@ -620,7 +630,15 @@
     $+  versioned-transaction
     $^(transaction-0 transaction-1)
   ::
-+$  transaction  transaction-1
+  ++  transaction
+    =<  form
+    |%
+    +$  form  $%(transaction-1)
+    ++  apply
+      |=  =form
+      ^-  spends:v1:transact
+      (apply:witness-data witness-data.form spends.form)
+    --
   ::
   ::
   +$  active-signer-info

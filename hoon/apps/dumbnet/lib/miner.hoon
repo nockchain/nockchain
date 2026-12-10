@@ -1,21 +1,26 @@
 /=  dk  /apps/dumbnet/lib/types
 /=  sp  /common/stark/prover
 /=  dumb-transact  /common/tx-engine
+/=  dumb-consensus  /apps/dumbnet/lib/consensus
 /=  asert  /apps/dumbnet/lib/asert
-/=  *  /common/zoon
+/=  dcon  /apps/dumbnet/lib/consensus
+/=  *  /common/h-zoon
 ::
 :: everything to do with mining and mining state
 ::
-|_  [m=mining-state:dk =blockchain-constants:dumb-transact]
+~%  %dumb-miner  ..ut  ~
+|_  [m=mining-state:dk d=derived-state:dk =blockchain-constants:dumb-transact]
 +*  t  ~(. dumb-transact blockchain-constants)
 +|  %admin
 ::  +set-mining: set .mining
 ++  set-mining
+  ~/  %set-mining
   |=  mine=?
   ^-  mining-state:dk
   m(mining mine)
 ::  +set-v0-shares: validate and set .v0-shares
 ++  set-v0-shares
+  ~/  %set-v0-shares
   |=  shr=(list [sig:v0:t @])
   =/  s=shares:v0:t  (~(gas z-by *(z-map sig:v0:t @)) shr)
   ?.  (validate:shares:v0:t s)
@@ -23,20 +28,24 @@
   m(v0-shares s)
 :: set-shares: validate and set .shares
 ++  set-shares
+  ~/  %set-shares
   |=  shr=(list [hash:t @])
   =/  s=shares:t  (~(gas z-by *(z-map hash:t @)) shr)
   ?.  (validate:shares:t s)
     ~|('invalid shares' !!)
   m(shares s)
 ::
-::  true if no keys are set for v0 or no key hashes are set for v1
-++  no-keys-set  ?|(=(*shares:v0:t v0-shares.m) =(*shares:t shares.m))
+::  Mining requires a recipient in either reward era.
+++  no-keys-set  ?&(=(*shares:v0:t v0-shares.m) =(*shares:t shares.m))
 ::
 +|  %candidate-block
 ++  set-pow
-  |=  prf=proof:sp
+  ~/  %set-pow
+  |=  prf=pow-artifact:t
   ^-  mining-state:dk
-  ?^  -.candidate-block.m  m(pow.candidate-block (some prf))
+  ?^  -.candidate-block.m
+    =/  old-prf=proof:sp  (need ((soft proof:sp) prf))
+    m(pow.candidate-block (some old-prf))
   m(pow.candidate-block (some prf))
 ::
 ++  set-digest
@@ -51,35 +60,42 @@
   max-block-size:t
 ::
 ::  grab all raw-txs that could possibly be included in block.
-::  note that this set could include txs that are not spendable
+::  note that this map could include txs that are not spendable
 ::  from the current heaviest balance. we rely on the logic inside
 ::  of process:tx-acc to catch these txs and reject them.
 ++  candidate-txs
+  ~/  %candidate-txs
   |=  c=consensus-state:dk
-  ^-  (z-set raw-tx:t)
+  ^-  (h-map tx-id:t raw-tx:t)
   |^
-    %-  ~(rep z-in candidate-tx-ids)
-    |=  [=tx-id:t txs=(set raw-tx:t)]
-    =/  raw  raw-tx:(~(got z-by raw-txs.c) tx-id)
-    (~(put z-in txs) raw)
+    %-  ~(rep h-in candidate-tx-ids)
+    |=  [=tx-id:t txs=(h-map tx-id:t raw-tx:t)]
+    =/  raw  raw-tx:(~(got h-by raw-txs.c) tx-id)
+    ::  Pending forks retain their raw transactions for several blocks.  Once
+    ::  one of those transactions has spent an input on the heaviest chain it
+    ::  cannot enter our candidate; reject it with the cheap balance-membership
+    ::  test instead of repeatedly running the full transaction accumulator.
+    ?.  (~(inputs-in-heaviest-balance dumb-consensus c d blockchain-constants) raw)
+      txs
+    (~(put h-by txs) [tx-id raw])
   ::
   ::  union of excluded tx-ids and pending block tx ids
   ::  excluding tx-ids already included in candidate block
   ++  candidate-tx-ids
-    %-  %~  dif  z-in
-        (~(uni z-in excluded-txs.c) pending-block-tx-ids)
-    ~(tx-ids get:page:t candidate-block.m)
+    %-  %~  dif  h-in
+        (~(uni h-in excluded-txs.c) pending-block-tx-ids)
+    (zh-silt ~(tx-ids get:page:t candidate-block.m))
   ::
   ::  set of available raw-txs from pending blocks
   ++  pending-block-tx-ids
-    ^-  (z-set tx-id:t)
-    %-  ~(rep z-by pending-blocks.c)
-    |=  [[block-id:t pag=page:t *] all=(z-set tx-id:t)]
-    ^-  (z-set tx-id:t)
-    %-  ~(rep z-in ~(tx-ids get:page:t pag))
+    ^-  (h-set tx-id:t)
+    %-  ~(rep h-by pending-blocks.c)
+    |=  [[block-id:t pag=page:t *] all=(h-set tx-id:t)]
+    ^-  (h-set tx-id:t)
+    %-  ~(rep h-in (zh-silt ~(tx-ids get:page:t pag)))
     |=  [=tx-id:t all=_all]
-    ?:  (~(has z-by raw-txs.c) tx-id)
-      (~(put z-in all) tx-id)
+    ?:  (~(has h-by raw-txs.c) tx-id)
+      (~(put h-in all) tx-id)
     all
   --
 ::
@@ -89,9 +105,11 @@
 ::  every time we get a poke.
 ::
 ++  update-candidate-block
+  ~/  %update-candidate-block
   |=  [c=consensus-state:dk now=@da]
   ^-  [? mining-state:dk]
-  ?:  ?|  =(*page:t candidate-block.m)
+  ?:  ?|  =(%.n mining.m)
+          =(*page:t candidate-block.m)
           no-keys-set
       ==
     ::  not mining or no candidate block is set so no need to update
@@ -113,18 +131,20 @@
   (add-txs-to-candidate c)
 ::
 ++  add-txs-to-candidate
+  ~/  %add-txs-to-candidate
   |=  c=consensus-state:dk
   ^-  mining-state:dk
   ::  if the mining pubkey is not set, do nothing
-  ?:  no-keys-set  m
-  %-  ~(rep z-in (candidate-txs c))
-  |=  [raw=raw-tx:t min=_m]
+  ?:  ?|(=(%.n mining.m) no-keys-set)  m
+  %-  ~(rep h-by (candidate-txs c))
+  |=  [[=tx-id:t raw=raw-tx:t] min=_m]
   =.  m  min
   (heard-new-tx raw)
 ::
 ::
 ::  +heard-new-tx: potentially changes candidate block in reaction to a raw-tx
 ++  heard-new-tx
+  ~/  %heard-new-tx
   |=  raw=raw-tx:t
   ^-  mining-state:dk
   =/  =tx-id:t  ~(id get:raw-tx:t raw)
@@ -136,7 +156,7 @@
     ==
   ~>  %slog.[0 log-message]
   ::  if the mining pubkey is not set, do nothing
-  ?:  no-keys-set  m
+  ?:  ?|(=(%.n mining.m) no-keys-set)  m
   ::
   ::  if the transaction is already in the candidate block, do nothing
   ?:  (~(has z-in ~(tx-ids get:page:t candidate-block.m)) tx-id)
@@ -237,8 +257,10 @@
 ::    over any transactions we had previously been attempting to include that werent
 ::    included in the most recent block.
 ++  heard-new-block
+  ~/  %heard-new-block
   |=  [c=consensus-state:dk now=@da]
   ^-  mining-state:dk
+  ?.  mining.m  m
   ::
   ::  do a sanity check that we have a heaviest block, and that the heaviest block
   ::  is not the parent of our current candidate block
@@ -276,36 +298,22 @@
         (to-b58:hash:t u.heaviest-block.c)
     ==
   ~>  %slog.[0 log-message]
-  =/  parent-local=local-page:t  (~(got z-by blocks.c) u.heaviest-block.c)
+  =/  parent-local=local-page:t  (~(got h-by blocks.c) u.heaviest-block.c)
   =/  parent=page:t  (to-page:local-page:t parent-local)
   ::  determine the target the candidate (child of .parent) must have.
-  ::    post-activation: compute aserti3-2d fresh from the anchor and the
-  ::    parent's stored median-of-11. pre-activation: read the next target
-  ::    stored at parent.digest by the epoch rule.
   =/  candidate-height=@  +(~(height get:page:t parent))
+  ::  The shared candidate is ZK-targeted. The kernel derives and emits the
+  ::  corresponding AI-targeted variant after AI activation. Before ASERT,
+  ::  target selection falls through to the epoch-stored target.
   =/  candidate-target=bignum:bignum:t
     ?:  (post-asert-activation:t candidate-height)
-      =/  parent-min-ts=@
-        (~(got z-by min-timestamps.c) u.heaviest-block.c)
-      ::  phase 2 of 014-aletheia: the anchor's median-of-11 is a
-      ::  hardcoded protocol constant. paired with the [%65.499 ...]
-      ::  checkpoint, only the canonical anchor block is admissible
-      ::  at the anchor height, so reading the constant is consensus-
-      ::  identical to the phase-1 parent-walk.
-      =/  anchor-min-ts=@
-        asert-anchor-min-timestamp.blockchain-constants
-      %-  chunk:bignum:t
-      %-  compute-target:asert
-      :*  asert-anchor-target-atom.blockchain-constants
-          anchor-min-ts
-          asert-anchor-height.blockchain-constants
-          parent-min-ts
-          candidate-height
-          asert-ideal-block-time.blockchain-constants
-          asert-half-life.blockchain-constants
-          max-target-atom:t
-      ==
-    (~(got z-by targets.c) u.heaviest-block.c)
+      ::  ZK target selection uses the 150s pre-AI regime or the branch-local
+      ::  214s post-AI regime according to candidate height.
+      ::
+      ::  The immediate parent's branch-local state carries the latest ZK head
+      ::  and count, so long AI-only gaps remain O(1) and cannot influence ZK.
+      (~(compute-target-zk-asert dcon c d blockchain-constants) candidate-height u.heaviest-block.c)
+    (~(got h-by targets.c) u.heaviest-block.c)
   =.  candidate-block.m
     ?^  -.parent
       ::  v0 parent -
@@ -313,12 +321,12 @@
       ::    otherwise use v1 new-candidate with v1 shares
       ?:  (lth +(height.parent) v1-phase.blockchain-constants)
         (new-candidate:v0:page:t parent now candidate-target v0-shares.m)
-      (new-candidate:page:t parent now candidate-target shares.m asert-phase.blockchain-constants)
+      (new-candidate:page:t parent now candidate-target shares.m phase.zk-asert.blockchain-constants)
     ::  v1 parent - use v1 new-candidate with v1 shares
-    (new-candidate:page:t parent now candidate-target shares.m asert-phase.blockchain-constants)
+    (new-candidate:page:t parent now candidate-target shares.m phase.zk-asert.blockchain-constants)
   =.  candidate-acc.m
     %+  new:tx-acc:t
-      (~(get z-by balance.c) u.heaviest-block.c)
+      (~(get h-by balance.c) u.heaviest-block.c)
     ~(height get:page:t candidate-block.m)
   ::
   ::  roll over the candidate txs and try to include them in the new candidate block

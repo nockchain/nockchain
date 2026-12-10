@@ -1,4 +1,4 @@
-/=  *   /common/zoon
+/=  *   /common/h-zoon
 /=  zeke  /common/zeke
 /=  w   /common/wrapper
 /=  dt  /common/tx-engine
@@ -17,7 +17,22 @@
       kernel-state-6
       kernel-state-7
       kernel-state-8
+      kernel-state-9
+      kernel-state-10
+      kernel-state-11
+      kernel-state-12
   ==
+::
+::  Branch-local per-puzzle ASERT state. Counts provide each puzzle's virtual
+::  height and heads provide its latest median timestamp. Anchor target and
+::  timestamp come from the shared puzzle-keyed re-pin schedule.
++$  puzzle-asert-state
+  $:  zk-count=@
+      ai-count=@
+      zk-head=(unit block-id:dt)
+      ai-head=(unit block-id:dt)
+  ==
+::
 ::
 +$  kernel-state-0
   $:  %0
@@ -122,6 +137,23 @@
       asert-half-life=@
   ==
 ::
+::  Frozen pre-AI snapshot of blockchain-constants:v1. State 10 was serialized
+::  before the per-puzzle schedules replaced these six flat ASERT fields.
++$  blockchain-constants-v1-pre-ai
+  $:  v1-phase=@
+      bythos-phase=@
+      data=[max-size=@ min-fee=@]
+      base-fee=@
+      input-fee-divisor=@
+      blockchain-constants:v0:dt
+      asert-phase=@
+      asert-anchor-height=@
+      asert-anchor-target-atom=@
+      asert-ideal-block-time=@
+      asert-half-life=@
+      asert-anchor-min-timestamp=@
+  ==
+::
 ::  kernel-state-7 originally had the same shape as kernel-state-6 but
 ::  tracked the schema change in blockchain-constants:v1: five ASERT fields
 ::  (asert-phase, anchor-height, anchor-target-atom, ideal-block-time,
@@ -131,11 +163,11 @@
 ::  snapshot so old %7 states still decode.
 +$  kernel-state-7
   $:  %7
-      c=consensus-state-6
-      a=admin-state-6
-      m=mining-state-6
+      c=consensus-state-7
+      a=admin-state-7
+      m=mining-state-7
     ::
-      d=derived-state-6
+      d=derived-state-7
       constants=blockchain-constants-v1-phase-1
   ==
 ::
@@ -145,15 +177,62 @@
 ::  +update-constants reseed from *blockchain-constants:t on mainnet.
 +$  kernel-state-8
   $:  %8
-      c=consensus-state-6
-      a=admin-state-6
-      m=mining-state-6
+      c=consensus-state-8
+      a=admin-state-8
+      m=mining-state-8
     ::
-      d=derived-state-6
+      d=derived-state-8
       constants=blockchain-constants:v1:dt
   ==
 ::
-+$  kernel-state  kernel-state-8
+::  kernel-state-9 moves consensus core maps and sets to h-zoon
+::  containers while preserving the post-phase-2 constants shape.
++$  kernel-state-9
+  $:  %9
+      c=consensus-state-9
+      a=admin-state-9
+      m=mining-state-9
+    ::
+      d=derived-state-9
+      constants=blockchain-constants:v1:dt
+  ==
+:::
+::  Kernel state 10 carries the pre-AI constants shape.
++$  kernel-state-10
+  $:  %10
+      c=consensus-state-10
+      a=admin-state-9
+      m=mining-state-9
+    ::
+      d=derived-state-9
+      constants=blockchain-constants-v1-pre-ai
+  ==
+::
+::  Kernel state 11 marks adoption of Zoe's proof and ASERT cutover semantics.
+::  Its payload is frozen so old persistent states decode independently of later
+::  state changes.
++$  kernel-state-11
+  $:  %11
+      c=consensus-state-10
+      a=admin-state-9
+      m=mining-state-9
+    ::
+      d=derived-state-9
+      constants=blockchain-constants:v1:dt
+  ==
+::
+::  Kernel state 12 stores proof and branch-local puzzle metadata.
++$  kernel-state-12
+  $:  %12
+      c=consensus-state-12
+      a=admin-state-9
+      m=mining-state-9
+    ::
+      d=derived-state-12
+      constants=blockchain-constants:v1:dt
+  ==
+::
++$  kernel-state  kernel-state-12
 ::
 +$  consensus-state-0
   $+  consensus-state-0
@@ -294,7 +373,137 @@
     ==
   ==
 ::
-+$  consensus-state  consensus-state-6
++$  consensus-state-7  $+(consensus-state-7 consensus-state-6)
+::
++$  consensus-state-8  $+(consensus-state-8 consensus-state-7)
+::
++$  consensus-state-9
+  $+  consensus-state-9
+  ::
+  ::  indexes and not-fully-validated state
+  $:
+    $:
+    :: keys in raw-txs must be in EXACTLY ONE OF blocks-needed-by or excluded-txs
+        blocks-needed-by=(h-jug tx-id:dt block-id:dt) :: dependencies
+        excluded-txs=(h-set tx-id:dt) :: transactions unneeded by any block
+    ::
+    ::  every tx-id in spent-by must be in raw-txs and vice-versa
+        spent-by=(h-jug nname:dt tx-id:dt)
+    ::
+        pending-blocks=(h-map block-id:dt [=page:dt heard-at=@])  :: pending blocks
+    ==
+  ::
+  ::  core consensus state
+    $:  balance=(h-mip block-id:dt nname:dt nnote:dt)
+        txs=(h-mip block-id:dt tx-id:dt tx:dt) ::  fully validated transactions
+      ::
+      :: keys in raw-txs must be in EXACTLY ONE OF blocks-needed-by or excluded-txs
+        raw-txs=(h-map tx-id:dt [=raw-tx:dt heard-at=@]) :: raw transactions
+      ::
+        blocks=(h-map block-id:dt local-page:dt)  ::  fully validated blocks
+      ::
+        heaviest-block=(unit block-id:dt) ::  most recent heaviest block
+      ::
+      ::  min timestamp of block that is a child of this block
+        min-timestamps=(h-map block-id:dt @)
+      ::  this map is used to calculate epoch duration. it is a map of each
+      ::  block-id to the first block-id in that epoch.
+        epoch-start=(h-map block-id:dt block-id:dt)
+      ::  this map contains the expected target for the child
+      ::  of a given block-id.
+        targets=(h-map block-id:dt bignum:bignum:dt)
+      ::
+      ::  Bitcoin block hash for genesis block
+      ::>)  TODO: change face to btc-hash?
+        btc-data=(unit (unit btc-hash:dt))
+        =genesis-seal:dt  ::  desired seal for genesis block
+    ==
+  ==
+:::
++$  consensus-state-10
+  $+  consensus-state-10
+  ::
+  ::  indexes and not-fully-validated state
+  $:
+    $:
+    :: keys in raw-txs must be in EXACTLY ONE OF blocks-needed-by or excluded-txs
+        blocks-needed-by=(h-jug tx-id:dt block-id:dt) :: dependencies
+        excluded-txs=(h-set tx-id:dt) :: transactions unneeded by any block
+    ::
+    ::  every tx-id in spent-by must be in raw-txs and vice-versa
+        spent-by=(h-jug nname:dt tx-id:dt)
+    ::
+        pending-blocks=(h-map block-id:dt [=page:dt heard-at=@])  :: pending blocks
+    ==
+  ::
+  ::  core consensus state
+    $:  balance=(h-mip block-id:dt nname:dt nnote:dt)
+        txs=(h-mip block-id:dt tx-id:dt tx:dt) ::  fully validated transactions
+      ::
+      :: keys in raw-txs must be in EXACTLY ONE OF blocks-needed-by or excluded-txs
+        raw-txs=(h-map tx-id:dt [=raw-tx:dt heard-at=@]) :: raw transactions
+      ::
+        blocks=(h-map block-id:dt local-page:dt)  ::  fully validated blocks
+      ::
+        heaviest-block=(unit block-id:dt) ::  most recent heaviest block
+      ::
+      ::  min timestamp of block that is a child of this block
+        min-timestamps=(h-map block-id:dt @)
+      ::  dynamic scheduled ASERT anchor timestamps, isolated by puzzle type
+        asert-anchor-min-timestamps=(map @tas (h-map block-id:dt @))
+      ::  this map is used to calculate epoch duration. it is a map of each
+      ::  block-id to the first block-id in that epoch.
+        epoch-start=(h-map block-id:dt block-id:dt)
+      ::  this map contains the expected target for the child
+      ::  of a given block-id.
+        targets=(h-map block-id:dt bignum:bignum:dt)
+      ::
+      ::  Bitcoin block hash for genesis block
+      ::>)  TODO: change face to btc-hash?
+        btc-data=(unit (unit btc-hash:dt))
+        =genesis-seal:dt  ::  desired seal for genesis block
+    ==
+  ==
+
+::
+::
+::  consensus-state-12 records proof versions for blocks whose puzzle type is
+::  not derivable from height alone.
++$  consensus-state-12
+  $+  consensus-state-12
+  ::
+  ::  indexes and not-fully-validated state
+  $:
+    $:
+    :: keys in raw-txs must be in EXACTLY ONE OF blocks-needed-by or excluded-txs
+        blocks-needed-by=(h-jug tx-id:dt block-id:dt) :: dependencies
+        excluded-txs=(h-set tx-id:dt) :: transactions unneeded by any block
+    ::
+    ::  every tx-id in spent-by must be in raw-txs and vice-versa
+        spent-by=(h-jug nname:dt tx-id:dt)
+    ::
+        pending-blocks=(h-map block-id:dt [=page:dt heard-at=@])  :: pending blocks
+    ==
+  ::
+  ::  core consensus state
+    $:  balance=(h-mip block-id:dt nname:dt nnote:dt)
+        txs=(h-mip block-id:dt tx-id:dt tx:dt) ::  fully validated transactions
+      ::
+        raw-txs=(h-map tx-id:dt [=raw-tx:dt heard-at=@]) :: raw transactions
+      ::
+        blocks=(h-map block-id:dt local-page:dt)
+        heaviest-block=(unit block-id:dt)
+        min-timestamps=(h-map block-id:dt @)
+        asert-anchor-min-timestamps=(map @tas (h-map block-id:dt @))
+        epoch-start=(h-map block-id:dt block-id:dt)
+        targets=(h-map block-id:dt bignum:bignum:dt)
+        btc-data=(unit (unit btc-hash:dt))
+        =genesis-seal:dt
+        block-versions=(h-map block-id:dt proof-version:sp)
+    ==
+  ==
+::
++$  consensus-state  consensus-state-12
 ::
 ::  you will not have lost any chain state if you lost pending state, you'd just have to
 ::  request data again from peers and reset your mining state
@@ -323,9 +532,9 @@
   $+  admin-state-0
   $:  desk-hash=(unit @uvI)               ::  hash of zkvm desk
       init=init-phase                     ::  boolean flag denoting whether kernel is in the init phase.
-      retain=$~([~ 20] (unit @))          ::  how long to retain transactions before dropping
-                                          ::  value of ~ indicates never drop transactions,
-                                          ::  value of [~ 0] indicates drop everything every new block
+      retain=$~([~ 20] (unit @))          ::  finite age window for pending blocks and txs
+                                          ::  value of ~ disables pending-block age GC and
+                                          ::  gives txs a bounded safety lease
   ==
 ::
 +$  admin-state-1  $+(admin-state-1 admin-state-0)
@@ -340,7 +549,13 @@
 ::
 +$  admin-state-6  $+(admin-state-6 admin-state-5)
 ::
-+$  admin-state  admin-state-6
++$  admin-state-7  $+(admin-state-7 admin-state-6)
+::
++$  admin-state-8  $+(admin-state-8 admin-state-7)
+::
++$  admin-state-9  $+(admin-state-9 admin-state-8)
+::
++$  admin-state  admin-state-9
 ::
 +$  derived-state-0
   $+  derived-state-0
@@ -367,7 +582,22 @@
       heaviest-chain=(z-map page-number:dt block-id:dt)
   ==
 ::
-+$  derived-state  derived-state-6
++$  derived-state-7  $+(derived-state-7 derived-state-6)
+::
++$  derived-state-8  $+(derived-state-8 derived-state-7)
+::
++$  derived-state-9  $+(derived-state-9 derived-state-8)
+::
+::  Current derived state. `puzzle-asert-states` is complete for every accepted
+::  post-activation block and follows forks independently.
++$  derived-state-12
+  $+  derived-state-12
+  $:  highest-block-height=(unit page-number:dt)
+      heaviest-chain=(z-map page-number:dt block-id:dt)
+      puzzle-asert-states=(h-map block-id:dt puzzle-asert-state)
+  ==
+::
++$  derived-state  derived-state-12
 ::
 +$  mining-state-0
   $+  mining-state-0
@@ -395,11 +625,25 @@
       shares=(z-map hash:dt @)              ::  shares of coinbase+fees among sighashes (v1)
       v0-shares=(z-map sig:v0:dt @)         ::  shares of coinbase+fees among sigs (v0)
       candidate-block=page:dt            ::  the next block we will attempt to mine.
+      candidate-acc=*                   ::  old candidates are discarded by upgrades
+      next-nonce=noun-digest:tip5:zeke  :: nonce being mined
+  ==
+::
++$  mining-state-7  $+(mining-state-7 mining-state-6)
+::
++$  mining-state-8  $+(mining-state-8 mining-state-7)
+::
++$  mining-state-9
+  $+  mining-state-9
+  $:  mining=?                        ::  build candidate blocks?
+      shares=(z-map hash:dt @)              ::  shares of coinbase+fees among sighashes (v1)
+      v0-shares=(z-map sig:v0:dt @)         ::  shares of coinbase+fees among sigs (v0)
+      candidate-block=page:dt            ::  the next block we will attempt to mine.
       candidate-acc=tx-acc:dt           ::  accumulator for txs in candidate block
       next-nonce=noun-digest:tip5:zeke  :: nonce being mined
   ==
 ::
-+$  mining-state  mining-state-6
++$  mining-state  mining-state-9
 ::
 +$  init-phase  $~(%.y ?)
 ::
@@ -411,13 +655,56 @@
       [%command p=command]  ::  originate locally
   ==
 ::
+::  At activation, proof hashes bind one encoding of each Horner-evaluated polynomial.
+++  canonical-pow-polynomial-height  112.500
+++  canonical-pow-polynomials
+  |=  proof=proof:sp
+  ^-  ?
+  %+  levy  objects.proof
+  |=  pd=proof-data:sp
+  ?+  -.pd  %.y
+    %poly  =(p.pd (bpcan:zeke p.pd))
+  ==
+++  canonical-pow-proof
+  |=  [height=@ proof=proof:sp]
+  ^-  ?
+  ?:  (lth height canonical-pow-polynomial-height)
+    %.y
+  (canonical-pow-polynomials proof)
+:::
++$  ai-blake  ai-blake:dt
++$  ai-pow-nonce  ai-pow-nonce:dt
++$  ai-ext2  ai-ext2:dt
++$  ai-ext2s  ai-ext2s:dt
++$  ai-ext2-vec  ai-ext2-vec:dt
++$  ai-pow-commitments  ai-pow-commitments:dt
++$  ai-pow-public-inputs  ai-pow-public-inputs:dt
++$  ai-proof-node  ai-proof-node:dt
++$  ai-recursive-certificate  ai-recursive-certificate:dt
++$  ai-pow-certificate  ai-pow-certificate:dt
++$  ai-pow-artifact  ai-pow-artifact:dt
+::
+::  Tagged union of proof-of-work variants. The miner pokes the consensus
+::  kernel with `[%command %pow pv=pow-variant]`; the consensus kernel
+::  dispatches on `-.pv` so additional puzzle types (e.g. %ai-pow) can be
+::  added without changing the outer `%command` shape.
++$  pow-variant
+  $+  pow-variant
+  $%  [%dumb-zkpow prf=proof:sp dig=tip5-hash-atom:zeke bc=noun-digest:tip5:zeke nonce=noun-digest:tip5:zeke]  ::  the existing puzzle-nock STARK PoW
+      ::  AI matmul PoW wire shape. Carries a Rust-owned nonce plus the
+      ::  recursive certificate only; raw Layer-0 proofs and the plain
+      ::  MatmulProof are not persisted in blocks. This arm is verified via
+      ::  the recursive-certificate jet (%ai-pow-verify).
+      [%ai-pow nonce=ai-pow-nonce cert=ai-pow-certificate]
+  ==
+::
 +$  command
   $+  command
-  $%  [%pow prf=proof:sp dig=tip5-hash-atom:zeke bc=noun-digest:tip5:zeke nonce=noun-digest:tip5:zeke] :: check if a proof of work is good for the next block, issue a block if so
+  $%  [%pow pv=pow-variant]  ::  check if a proof of work is good for the next block, issue a block if so
       [%set-mining-key v0=@t v1=@t]  ::  set $lock for coinbase in mined blocks
       [%set-mining-key-advanced v0=(list [share=@ m=@ keys=(list @t)]) v1=(list [share=@ phk=@t])]  :: multisig and/or split coinbases
       [%enable-mining p=?]  ::  switch for generating candidate blocks for mining
-      [%timer p=~] ::  ask for heaviest block and any needed transactions for pending blocks
+      [%timer p=~] :: ask for heaviest block, needed txs, and miner tx refresh
       [%born p=~]  ::  initial event the king sends on boot
       [%genesis p=[=btc-hash:dt block-height=@ message=cord]]  ::  emit genesis block with this template
       :: set expected btc height and msg hash of genesis block
@@ -458,13 +745,24 @@
     ==
   ==
 ::
+::  Internal producer context; not part of the network fact.
++$  gossip-origin  ?(%peer %local %chain %mining %kernel)
++$  gossip-phase
+  ?(%initial-acceptance %local-resend %pending-head %new-head %mining-regossip)
++$  gossip-context
+  [origin=gossip-origin phase=gossip-phase source=(unit peer-id)]
+::
 +$  effect
   $+  effect
-  $%  [%gossip p=fact]  :: broadcast tx or block to network
+  $%  [%gossip context=gossip-context p=fact]  :: broadcast tx or block to network
       [%request p=request]  :: request specific tx or block
       [%track p=track]  :: runtime tracking of blocks for %liar-block-id effect
       [%seen p=seen]    ::  seen so don't reprocess
-      [%mine mine-start]
+      ::  Mining candidate emissions. `%mine-zk` is emitted when the
+      ::  candidate block changes. `%mine-ai` is emitted for the AI puzzle
+      ::  once at/after the AI-PoW activation height.
+      [%mine-zk mine-start]
+      [%mine-ai mine-start]
       lie
       span-effect
       [%exit code=@]
@@ -474,6 +772,11 @@
   $%  [%0 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@]
       [%1 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@]
       [%2 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@]
+      [%3 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@]
+      ::  %4 identifies the AI-PoW artifact emitted only through %mine-ai.
+      [%4 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@ candidate-height=page-number:dt]
+      ::  %5 is the post-147500 ZK proof version.
+      [%5 block-commitment=noun-digest:tip5:zeke target=bignum:bignum:dt pow-len=@]
   ==
 ::
 +$  seen
@@ -529,11 +832,10 @@
       ::  poke.
       [%liar-peer p=peer-id cause=term]  ::  block-id is wrong, or raw-tx did not validate
       ::
-      ::  block-id is correct, block did not validate. this is only returned once
-      ::  a block's fields are all checked as having been valid - so we know
-      ::  the block-id and powork are valid in particular. so only bad tx data
-      ::  can cause this to be emitted - and the libp2p driver will ban all nodes
-      ::  that sent us this block-id as a result.
+      ::  block-id is correct, but a failure shared by every representation of
+      ::  that semantic block was found. the libp2p driver will ban all nodes
+      ::  that sent us this block-id as a result. do not use this for a v5 proof
+      ::  witness failure: the block ID intentionally excludes that envelope.
       [%liar-block-id p=block-id:dt cause=term]
   ==
 ::

@@ -1,0 +1,30 @@
+--- a/builder/cc_builder.rs
++++ b/builder/cc_builder.rs
+@@ -21,7 +21,7 @@
+ use crate::{
+     cargo_env, compiler_is_cl_like, emit_warning, env_var_to_bool, execute_command,
+     export_crate_compilers, find_clang_cl, get_crate_cc, get_crate_cflags, is_cross_compiling,
+-    is_link_whole_archive, is_no_asm, is_small, out_dir, requested_c_std, set_env_for_target,
++    is_link_whole_archive, is_no_asm, is_small, out_dir, requested_c_std, set_env, set_env_for_target,
+     should_build_jitter_entropy, target, target_arch, target_env, target_is_msvc, target_os,
+     target_vendor, use_prebuilt_nasm, CStdRequested, EnvGuard, OutputLibType,
+ };
+@@ -368,8 +368,16 @@
+     }
+ 
+     pub fn prepare_builder(&self) -> cc::Build {
+-        if let Some(cflags) = get_crate_cflags() {
+-            set_env_for_target("CFLAGS", cflags);
++        if let Some(mut cflags) = get_crate_cflags() {
++            if target_vendor() == "apple" {
++                cflags = cflags
++                    .split_whitespace()
++                    .filter(|flag| !flag.starts_with("-mmacosx-version-min="))
++                    .collect::<Vec<_>>()
++                    .join(" ");
++                set_env("CFLAGS", &cflags);
++            }
++            set_env_for_target("CFLAGS", &cflags);
+         }
+         export_crate_compilers();
+ 

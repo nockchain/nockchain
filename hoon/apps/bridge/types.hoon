@@ -6,9 +6,11 @@
 /=  *   /common/zeke
 /=  *   /common/zoon
 /=  *  /common/wrapper
+/=  wt  /apps/wallet/lib/types
 /=  dumb  /apps/dumbnet/lib/types
 ::>)  TODO: review all hashables in types.hoon
 ::
+~%  %bridge-types  ..ut  ~
 |%
 ::
 ::    $node-config: bridge node configuration
@@ -17,9 +19,17 @@
 ::  of all 5 bridge nodes including their network addresses and
 ::  cryptographic keys for both ethereum and nockchain.
 ::
++$  node-config-legacy
+  $:  =node-id                       :: which of the 5 nodes (0-4)
+      nodes=(list node-info)         :: all 5 node configs
+      my-eth-key=eth-seckey          :: this node's eth private key
+      my-nock-key=schnorr-seckey:t   :: this node's nock private key
+  ==
+::
 +$  node-config
   $:  =node-id                       :: which of the 5 nodes (0-4)
       nodes=(list node-info)         :: all 5 node configs
+      =bridge-lock-root              :: active bridge multisig lock root for this environment
       my-eth-key=eth-seckey          :: this node's eth private key
       my-nock-key=schnorr-seckey:t   :: this node's nock private key
   ==
@@ -120,16 +130,17 @@
 ::
 ::  semantic aliases for blist - use these in type signatures for clarity
 ::
-++  beid  blist  ::  base event id (Base chain tx ID added to log index as a based list)
+++  beid  blist  ::  internal base event id key, stored as a based list for z-map safety
 ++  btid  blist  ::  based tx id (Base chain tx ID as based list)
 ++  bbid  blist  ::  based block id (Base chain block ID as based list)
++$  epoch  @     ::  withdrawal proposal / attempt index
 ::
 ::  alises so we can differentiate between nock and base blocks hashes
 ++  nock-hash  $+(nock-hash hash:t)
 ++  base-hash  $+(base-hash hash:t)
 ::
 ::  TODO: should probably be called lock-root?
-++  nock-addr  hash:t
+++  nock-lock-root  hash:t
 ::
 ::
 ++  coins  coins:t
@@ -184,7 +195,6 @@
 +$  nicks-fee-per-nock  $~(195 @)  ::  2^16 * 0.003 = 196.6, rounded down to nearest factor of 5 for easy division between the bridge nodes
 +$  base-blocks-chunk  $~(100 @)
 +$  base-start-height  $~(39.694.000 @)
-::>)  !TODO!: set this to the proper cutoff for the bridge to start accepting deposits
 +$  nockchain-start-height  $~(46.810 @)
 ::
 ++  bridge-lock-root-default
@@ -212,7 +222,7 @@
 ::  $bridge-state: state of the bridge
 +$  bridge-state-0
   $:  %0
-      config=node-config                                    ::  node configuration
+      config=node-config-legacy                             ::  node configuration
       constants=bridge-constants                            ::  static bridge parameters
       hash-state=hash-state-0                               ::  hashlogged cross-chain state
       next-nonce=$~(1 @)                                    ::  DEPRECATED: runtime assigns deposit nonces
@@ -223,7 +233,7 @@
 ::
 +$  bridge-state-1
   $:  %1
-      config=node-config                                    ::  node configuration
+      config=node-config-legacy                             ::  node configuration
       constants=bridge-constants                            ::  static bridge parameters
       hash-state=hash-state-1                               ::  hashlogged cross-chain state
       last-nock-deposit-height=@                            ::  last nockchain height containing a deposit (0 = none)
@@ -232,12 +242,151 @@
       stop=(unit stop-info)                                 ::  flag to stop the bridge. populated with last known good block hashes if stop is true.
   ==
 ::
++$  bridge-state-2
+  $:  %2
+      config=node-config-legacy                             ::  node configuration
+      constants=bridge-constants                            ::  static bridge parameters
+      nockchain-constants=(unit blockchain-constants-v1-pre-ai:dumb) ::  pre-Logos node-reported constants
+      hash-state=hash-state-2-old                           ::  hashlogged cross-chain state
+      last-nock-deposit-height=@                            ::  last nockchain height containing a deposit (0 = none)
+      last-block=page:t                                     ::  for determining proposer
+      =bridge-lock-root                                     ::  script hash: receive address for bridge deposits
+      stop=(unit stop-info)                                 ::  flag to stop the bridge. populated with last known good block hashes if stop is true.
+  ==
+::
++$  bridge-state-3
+  $:  %3
+      config=node-config                                    ::  node configuration
+      constants=bridge-constants                            ::  static bridge parameters
+      nockchain-constants=(unit blockchain-constants-v1-pre-ai:dumb) ::  pre-Logos node-reported constants
+      hash-state=hash-state-2                               ::  hashlogged cross-chain state
+      last-nock-deposit-height=@                            ::  last nockchain height containing a deposit (0 = none)
+      last-block=page:t                                     ::  for determining proposer
+      stop=(unit stop-info)                                 ::  flag to stop the bridge. populated with last known good block hashes if stop is true.
+  ==
+::
++$  bridge-state-4
+  $:  %4
+      config=node-config                                    ::  node configuration
+      constants=bridge-constants                            ::  static bridge parameters
+      nockchain-constants=(unit blockchain-constants:t)     ::  node-reported tx-engine constants from boot-time handshake
+      hash-state=hash-state-2                               ::  hashlogged cross-chain state
+      last-nock-deposit-height=@                            ::  last nockchain height containing a deposit (0 = none)
+      last-block=page:t                                     ::  for determining proposer
+      stop=(unit stop-info)                                 ::  flag to stop the bridge. populated with last known good block hashes if stop is true.
+  ==
+::
++$  bridge-state-5
+  $:  %5
+      config=node-config                                    ::  node configuration
+      constants=bridge-constants                            ::  static bridge parameters
+      nockchain-constants=(unit blockchain-constants:t)     ::  node-reported tx-engine constants from boot-time handshake
+      hash-state=hash-state-3                               ::  hashlogged cross-chain state
+      last-nock-deposit-height=@                            ::  last nockchain height containing a deposit (0 = none)
+      last-block=page:t                                     ::  for determining proposer
+      stop=(unit stop-info)                                 ::  flag to stop the bridge. populated with last known good block hashes if stop is true.
+  ==
+::
+::
 +$  versioned-bridge-state
   $%  bridge-state-0
       bridge-state-1
+      bridge-state-2
+      bridge-state-3
+      bridge-state-4
+      bridge-state-5
   ==
 ::
-+$  bridge-state  bridge-state-1
++$  bridge-state  bridge-state-5
+++  upgrade-pre-ai-constants
+  |=  old=blockchain-constants-v1-pre-ai:dumb
+  ^-  blockchain-constants:t
+  =/  current=blockchain-constants:t  *blockchain-constants:t
+  :*  v1-phase.old
+      bythos-phase.old
+      data.old
+      base-fee.old
+      input-fee-divisor.old
+      :*  max-block-size.old
+          blocks-per-epoch.old
+          target-epoch-duration.old
+          update-candidate-interval.old
+          max-future-timestamp.old
+          min-past-blocks.old
+          genesis-target-atom.old
+          max-target-atom.old
+          check-pow-flag.old
+          coinbase-timelock-min.old
+          pow-len.old
+          max-coinbase-split.old
+          first-month-coinbase-min.old
+      ==
+      :*  asert-phase.old
+          asert-anchor-height.old
+          asert-anchor-target-atom.old
+          asert-ideal-block-time.old
+          asert-half-life.old
+          asert-anchor-min-timestamp.old
+      ==
+      zk-asert-post-ai.current
+      ai-pow-activation-height.current
+      ai-asert.current
+  ==
+::
+++  upgrade-pre-logos-state
+  |=  old=bridge-state-3
+  ^-  bridge-state-4
+  =/  upgraded-constants=(unit blockchain-constants:t)
+    ?~  nockchain-constants.old
+      ~
+    [~ (upgrade-pre-ai-constants u.nockchain-constants.old)]
+  :*  %4
+      config.old
+      constants.old
+      upgraded-constants
+      hash-state.old
+      last-nock-deposit-height.old
+      last-block.old
+      stop.old
+  ==
+::
+++  upgrade-deferred-settlement-state
+  |=  old=bridge-state-4
+  ^-  bridge-state
+  =/  new-hash-state=hash-state
+    %*  .  *hash-state
+        last-nock-block            last-nock-block.hash-state.old
+        last-base-blocks           last-base-blocks.hash-state.old
+        nock-hashchain             nock-hashchain.hash-state.old
+        base-hashchain             base-hashchain.hash-state.old
+        nock-hold                  nock-hold.hash-state.old
+        base-hold                  base-hold.hash-state.old
+        nock-hashchain-next-height  nock-hashchain-next-height.hash-state.old
+        base-hashchain-next-height  base-hashchain-next-height.hash-state.old
+        unsettled-deposits         unsettled-deposits.hash-state.old
+        unsettled-withdrawals      unsettled-withdrawals.hash-state.old
+        deferred-deposit-settlements     *(z-mip nock-hash beid deposit-settlement)
+        deferred-withdrawal-settlements  *(z-mip base-hash nname:t withdrawal-settlement)
+        pending-base-block-commit  pending-base-block-commit.hash-state.old
+    ==
+  :*  %5
+      config.old
+      constants.old
+      nockchain-constants.old
+      new-hash-state
+      last-nock-deposit-height.old
+      last-block.old
+      stop.old
+  ==
+::
+++  resume-bridge-state
+  |=  old=bridge-state
+  ^-  bridge-state
+  =.  stop.old  ~
+  =.  nock-hold.hash-state.old  ~
+  =.  base-hold.hash-state.old  ~
+  old
+::
 ::
 ++  get-stop-info
   |=  state=bridge-state
@@ -257,7 +406,7 @@
   ==
 ::
 :::
-+$  hash-state  hash-state-1
++$  hash-state  hash-state-3
 ++  hash-state-0
   =<  form
   |%
@@ -331,8 +480,10 @@
         ::  added to this one
         unconfirmed-settled-deposits=(z-mip nock-hash nname:t deposit)
         ::
-        ::  unsettled-withdrawals are tracked pre-fee, so the amount recorded
-        ::  is exact amount which is burned on Base NOCK, but not the exact amount which will be received on nockchain
+        ::  unsettled-withdrawals are tracked by the gross/pre-fee amount
+        ::  burned on Base. observed settlements carry the net/post-fee amount
+        ::  disbursed on Nockchain. kernel reconciliation enforces only basic
+        ::  amount bounds, not exact fee correctness.
         ::
         ::  withdrawals are removed from this set when we propose, sign, or
         ::  observe a transaction settling them, even if not posted to or
@@ -396,9 +547,10 @@
         ::  deposit notes are added to this set
         unsettled-deposits=(z-mip nock-hash nname:t deposit)
         ::
-        ::  unsettled-withdrawals are tracked pre-fee, so the amount recorded
-        ::  is exact amount which is burned on Base NOCK, but not the exact amount
-        ::  which will be received on nockchain
+        ::  unsettled-withdrawals are tracked by the gross/pre-fee amount
+        ::  burned on Base. observed settlements carry the net/post-fee amount
+        ::  disbursed on Nockchain. kernel reconciliation enforces only basic
+        ::  amount bounds, not exact fee correctness.
         ::
         ::  withdrawals are removed from this set when we the transaction settling
         ::  them is posted on nockchain
@@ -406,7 +558,171 @@
         ::
     ==
   --
-:::
+++  hash-state-2-old
+  =<  form
+  |%
+  +$  form
+    $+  hash-state-2-old
+    $:  version=%2
+        ::
+        ::  hashchains
+        last-nock-block=nock-hash
+        last-base-blocks=base-hash
+        nock-hashchain=(z-map nock-hash nock-block)
+        base-hashchain=(z-map base-hash base-blocks)
+        ::
+        ::
+        ::  nock-hold blocks the advancement of nock hashchain until the
+        ::  the base block with the specified hash is processed
+        nock-hold=(unit [hash=base-hash height=@])
+        ::
+        ::  base-hold blocks the advancement of base hashchain until the
+        ::  the nock block with the specified hash is processed
+        base-hold=(unit [hash=nock-hash height=@])
+        ::
+        :: Next Nockchain block height required for the hashchain
+        nock-hashchain-next-height=nockchain-start-height
+        ::
+        :: Next highest-in-the-batch height required for the BASE hashchain
+        base-hashchain-next-height=base-start-height
+        ::
+        ::  track unsettled asset allocations
+        ::
+        ::  For each hashchain we need:
+        ::
+        ::  unsettled-deposits tracks deposits
+        ::  which have confirmed on Nockchain but for which our node has never
+        ::  seen a settlement transaction.
+        ::
+        ::  If a deposit is not in this set we will not sign a settlement transaction for it.
+        ::
+        ::  unsettled-deposits are tracked post-fee, so the amount recorded
+        ::  is the exact amount which should be minted in Base NOCK
+        ::
+        ::  deposits are removed from this set when we propose, sign, or
+        ::  observe a transaction settling them, even if not posted to or
+        ::  confirmed on BASE
+        ::
+        ::  Populated by nock hashchain: when a nock block is confirmed,
+        ::  deposit notes are added to this set
+        unsettled-deposits=(z-mip nock-hash nname:t deposit)
+        ::
+        ::  unsettled-withdrawals are tracked by the gross/pre-fee amount
+        ::  burned on Base. observed settlements carry the net/post-fee amount
+        ::  disbursed on Nockchain. kernel reconciliation enforces only basic
+        ::  amount bounds, not exact fee correctness.
+        ::
+        ::  withdrawals are removed from this set when we the transaction settling
+        ::  them is posted on nockchain
+        unsettled-withdrawals=(z-mip base-hash beid withdrawal)
+    ==
+  --
+++  hash-state-2
+  =<  form
+  |%
+  +$  form
+    $+  hash-state-2
+    $:  version=%2
+        ::
+        ::  hashchains
+        last-nock-block=nock-hash
+        last-base-blocks=base-hash
+        nock-hashchain=(z-map nock-hash nock-block)
+        base-hashchain=(z-map base-hash base-blocks)
+        ::
+        ::
+        ::  nock-hold blocks the advancement of nock hashchain until the
+        ::  the base block with the specified hash is processed
+        nock-hold=(unit [hash=base-hash height=@])
+        ::
+        ::  base-hold blocks the advancement of base hashchain until the
+        ::  the nock block with the specified hash is processed
+        base-hold=(unit [hash=nock-hash height=@])
+        ::
+        :: Next Nockchain block height required for the hashchain
+        nock-hashchain-next-height=nockchain-start-height
+        ::
+        :: Next highest-in-the-batch height required for the BASE hashchain
+        base-hashchain-next-height=base-start-height
+        ::
+        ::  track unsettled asset allocations
+        ::
+        ::  For each hashchain we need:
+        ::
+        ::  unsettled-deposits tracks deposits
+        ::  which have confirmed on Nockchain but for which our node has never
+        ::  seen a settlement transaction.
+        ::
+        ::  If a deposit is not in this set we will not sign a settlement transaction for it.
+        ::
+        ::  unsettled-deposits are tracked post-fee, so the amount recorded
+        ::  is the exact amount which should be minted in Base NOCK
+        ::
+        ::  deposits are removed from this set when we propose, sign, or
+        ::  observe a transaction settling them, even if not posted to or
+        ::  confirmed on BASE
+        ::
+        ::  Populated by nock hashchain: when a nock block is confirmed,
+        ::  deposit notes are added to this set
+        unsettled-deposits=(z-mip nock-hash nname:t deposit)
+        ::
+        ::  unsettled-withdrawals are tracked by the gross/pre-fee amount
+        ::  burned on Base. observed settlements carry the net/post-fee amount
+        ::  disbursed on Nockchain. kernel reconciliation enforces only basic
+        ::  amount bounds, not exact fee correctness.
+        ::
+        ::  withdrawals are removed from this set when we the transaction settling
+        ::  them is posted on nockchain
+        unsettled-withdrawals=(z-mip base-hash beid withdrawal)
+        ::
+        ::  Base batches waiting for Rust to durably persist derived withdrawal
+        ::  requests before the hashchain is advanced.
+        pending-base-block-commit=(unit pending-base-block-commit-data)
+    ==
+  --
+::
+++  hash-state-3
+  =<  form
+  |%
+  +$  form
+    $+  hash-state-3
+    $:  version=%3
+        ::
+        ::  hashchains
+        last-nock-block=nock-hash
+        last-base-blocks=base-hash
+        nock-hashchain=(z-map nock-hash nock-block)
+        base-hashchain=(z-map base-hash base-blocks)
+        ::
+        ::  Legacy single-dependency holds. Version %3 no longer creates new
+        ::  holds; unresolved cross-chain settlements are persisted below and
+        ::  reconciled when their counterpart blocks arrive.
+        nock-hold=(unit [hash=base-hash height=@])
+        base-hold=(unit [hash=nock-hash height=@])
+        ::
+        ::  Next Nockchain block height required for the hashchain.
+        nock-hashchain-next-height=nockchain-start-height
+        ::
+        ::  Next highest-in-the-batch height required for the Base hashchain.
+        base-hashchain-next-height=base-start-height
+        ::
+        ::  Confirmed cross-chain events not yet observed as settled.
+        unsettled-deposits=(z-mip nock-hash nname:t deposit)
+        unsettled-withdrawals=(z-mip base-hash beid withdrawal)
+        ::
+        ::  Settlements observed before their referenced future counterpart.
+        ::  Each value-release counterpart is globally unique across hash
+        ::  buckets. Reconciliation requires the exact source hash and position,
+        ::  except for the one complete immutable mainnet migration fact defined
+        ::  below; unknown stale or cross-hash dependencies stop before effects.
+        deferred-deposit-settlements=(z-mip nock-hash beid deposit-settlement)
+        deferred-withdrawal-settlements=(z-mip base-hash nname:t withdrawal-settlement)
+        ::
+        ::  Base batches waiting for Rust to durably persist derived withdrawal
+        ::  requests before the hashchain is advanced.
+        pending-base-block-commit=(unit pending-base-block-commit-data)
+    ==
+  --
 ++  nock-block
   =<  form
   |%
@@ -507,6 +823,24 @@
     (~(got z-by blocks.form) n)
   --
 :::
++$  pending-base-block-withdrawals
+  $:  blocks-hash=base-hash
+      first-height=@
+      last-height=@
+      withdrawals=(list nock-withdrawal-request:effect)
+  ==
+::
++$  pending-base-block-commit-data
+  $:  blocks=base-blocks
+      metadata=pending-base-block-withdrawals
+  ==
+::
++$  base-block-commit-ack
+  $:  blocks-hash=base-hash
+      first-height=@
+      last-height=@
+  ==
+:::
 ++  deposit
   =<  form
   |%
@@ -555,15 +889,74 @@
     %-  hash-hashable:tip5
     (hashable form)
   --
++$  withdrawal-id  [as-of=base-hash =base-event-id]
++$  withdrawal-snapshot  [height=@ block-id=block-id:t]
+++  withdrawal-proposal
+  =<  form
+  |%
+  +$  form
+    $+  withdrawal-proposal
+    $:  id=withdrawal-id
+        recipient=nock-lock-root
+        amount=coins
+        amount-burned=coins
+        base-batch-end=@
+        =epoch
+        snapshot=withdrawal-snapshot
+        selected-notes=(list nname:t)
+        transaction=transaction:wt
+    ==
+  ++  hashable-selected-notes
+    |=  inputs=(list nname:t)
+    ^-  hashable:tip5
+    ?~  inputs  leaf+~
+    :-  (hashable:nname i.inputs)
+    $(inputs t.inputs)
+  ++  hashable
+    |=  =form
+    ^-  hashable:tip5
+    :*  hash+as-of.id.form
+        leaf+base-event-id.id.form
+        hash+recipient.form
+        leaf+amount.form
+        leaf+amount-burned.form
+        leaf+base-batch-end.form
+        leaf+epoch.form
+        leaf+height.snapshot.form
+        hash+block-id.snapshot.form
+        (hashable-selected-notes selected-notes.form)
+        :: TODO: check this
+        leaf+name.transaction.form
+    ==
+  ++  hash
+    |=  =form
+    %-  hash-hashable:tip5
+    (hashable form)
+  --
++$  selected-withdrawal-note
+  $:  name=nname:t
+      note=nnote:t
+  ==
++$  create-withdrawal-tx
+  $:  id=withdrawal-id
+      recipient=nock-lock-root
+      amount=coins
+      amount-burned=coins
+      base-batch-end=@
+      =epoch
+      snapshot=withdrawal-snapshot
+      fee=coins
+      selected-notes=(list selected-withdrawal-note)
+  ==
++$  withdraw-info  [%0 =beid =base-hash lock-root=nock-lock-root base-batch-end=@]
 ++  withdrawal
   =<  form
   |%
   +$  form
     $+  withdrawal
     $:  =beid
-        dest=nock-addr
+        dest=nock-lock-root
         amount-burned=coins
-        fee=coins
     ==
   ++  hashable
     |=  =form
@@ -572,7 +965,6 @@
     :*  (hashable:beid beid.form)
         hash+dest.form
         leaf+amount-burned.form
-        leaf+fee.form
     ==
   ++  hashable-withdrawals
     |=  mp=(z-map beid form)
@@ -668,6 +1060,71 @@
     %-  hash-hashable:tip5
     (hashable form)
   --
+::
+::  Exact mainnet identity of the note restored at block 46,849.
+++  mainnet-legacy-deposit-name
+  ^-  nname:t
+  :*  [0xf480.0376.e5c6.138d 0x9a4c.e7c6.94db.95f1 0x6c18.a134.f480.fde0 0xbe1c.4b92.e6d4.61d0 0x6c6d.671d.8d73.ef3b]
+      [0xf68c.c7dd.f2ba.7818 0x828a.9a6d.3dcf.f822 0x409f.62b1.3f56.88d9 0x46ea.2f97.f8f8.c4d7 0x561d.0332.2829.9954]
+      ~
+  ==
+::
+::  This one settlement was finalized before the repaired lineage and before
+::  the bounded historical range below. Its complete Base event and Nock
+::  deposit identities form a one-shot migration fact.
+++  mainnet-pre-repair-deposit-settlement
+  ^-  [settlement=deposit-settlement counterpart=deposit]
+  =/  name=nname:t
+    :*  [0xf480.0376.e5c6.138d 0x9a4c.e7c6.94db.95f1 0x6c18.a134.f480.fde0 0xbe1c.4b92.e6d4.61d0 0x6c6d.671d.8d73.ef3b]
+        [0xb7be.bb2f.38cc.3b5d 0x313f.a17d.ecd8.7360 0x5f43.e97c.c3c3.29df 0xe7f0.bbec.e834.6559 0x7ac4.8e78.ae60.b21e]
+        ~
+    ==
+  =/  event-id=beid
+    ~[0xc570.d8e0.2619.70ed 0x1ca7.7790.11b0.8188 0x4ea6.2025.9c8f.d321 0x940c.a776.f9d0.b9d7]
+  =/  historical-as-of=nock-hash
+    :*  0x5215.1cbb.b7b7.6221
+        0xb849.bf6c.5152.fdef
+        0x12fc.4026.9f99.941f
+        0x62aa.8941.0da3.12e8
+        0xc0d6.c5c3.a5b1.19f0
+    ==
+  =/  recipient=base-addr  0x9ff8.e289.ef6b.a33c.6a82.491a.445f.b57a.740d.2150
+  =/  settlement=deposit-settlement
+    :*  event-id
+        name
+        historical-as-of
+        48.325
+        recipient
+        9.801.150.000
+        120
+    ==
+  =/  counterpart=deposit
+    :*  [0x883c.b79e.ad8b.7eb0 0x7a63.af71.e499.2184 0x2f6d.876b.caec.e4bb 0xb578.65a0.564d.cefa 0x693d.c6c9.1074.25b2]
+        name
+        `recipient
+        9.801.150.000
+        29.250.000
+    ==
+  [settlement counterpart]
+::
+:::  Base deposit nonces 121 through 529 were finalized against the old Nock
+:::  hash lineage before the repaired chain became authoritative. Base enforces
+:::  strictly increasing nonces, so this closed range cannot admit a future
+:::  event. The height and bridge-root bounds are the observed endpoints of the
+:::  immutable mainnet event range.
+++  mainnet-pre-repair-lineage-settlement
+  |=  [constants=bridge-constants settlement=deposit-settlement]
+  ^-  ?
+  =/  bridge-root=hash:t
+    [0xf480.0376.e5c6.138d 0x9a4c.e7c6.94db.95f1 0x6c18.a134.f480.fde0 0xbe1c.4b92.e6d4.61d0 0x6c6d.671d.8d73.ef3b]
+  ?&  =(46.810 nockchain-start-height.constants)
+      =(39.694.000 base-start-height.constants)
+      =(bridge-root -.counterpart.settlement)
+      (gte nonce.settlement 121)
+      (lte nonce.settlement 529)
+      (gte nock-height.settlement 48.390)
+      (lte nock-height.settlement 146.586)
+  ==
 :::
 ++  withdrawal-settlement
   =<  form
@@ -677,10 +1134,11 @@
     $:  =tx-id
         =nname
         counterpart=beid
+        base-batch-end=@
         as-of=base-hash
-        dest=nock-addr
+        dest=nock-lock-root
+        ::  net/post-fee amount disbursed on Nockchain
         settled-amount=coins
-        nock-tx-fee=coins
     ==
   ++  hashable
     |=  =form
@@ -688,10 +1146,10 @@
     :*  hash+tx-id.form
         (hashable:nname nname.form)
         (hashable:beid counterpart.form)
+        leaf+base-batch-end.form
         hash+as-of.form
         hash+dest.form
         leaf+settled-amount.form
-        leaf+nock-tx-fee.form
     ==
   ++  hashable-withdrawal-settlements
     |=  mp=(z-map nname form)
@@ -715,6 +1173,39 @@
     %-  hash-hashable:tip5
     (hashable form)
   --
+::
+++  check-deposit-settlement
+  |=  $:  counterpart=deposit
+          settlement=deposit-settlement
+      ==
+  =/  dest-matches=?
+    ?~  dest.counterpart  %.n
+    =(dest.settlement u.dest.counterpart)
+  =/  amount-matches=?
+    =(amount-to-mint.counterpart settled-amount.settlement)
+  ?.  dest-matches
+    ~>  %slog.[0 'settlement destination does not match deposit destination']  %.n
+  ?.  amount-matches
+    ~>  %slog.[0 'settlement amount does not match deposit amount']  %.n
+  %.y
+::
+++  check-withdrawal-settlement
+  |=  $:  counterpart=withdrawal
+          settlement=withdrawal-settlement
+      ==
+  =/  dest-matches=?  =(dest.settlement dest.counterpart)
+  ::  counterpart tracks the gross/pre-fee burn amount, while settlement
+  ::  carries the net/post-fee disbursed amount. exact fee correctness is
+  ::  validated in Rust proposal acceptance, so kernel only enforces bounds.
+  =/  amount-in-bounds=?
+    ?&  (gth settled-amount.settlement 0)
+        (lth settled-amount.settlement amount-burned.counterpart)
+    ==
+  ?.  dest-matches
+    ~>  %slog.[0 'settlement destination does not match withdrawal destination']  %.n
+  ?.  amount-in-bounds
+    ~>  %slog.[0 'settlement amount is out of bounds for withdrawal']  %.n
+  %.y
 ::    +active-proposer: determine which node should propose
 ::
 ::  computes which bridge node should propose the bundle at a given
@@ -857,9 +1348,13 @@
     $:  %0
       $%  [%cfg-load config=(unit node-config)]
           [%set-constants constants=bridge-constants]
+          [%set-blockchain-constants constants=blockchain-constants:t]
           [%base-blocks raw-base-blocks]
+          [%base-block-withdrawals-committed ack=base-block-commit-ack]
           [%nockchain-block nockchain-block]
-          [%proposed-nock-tx proposed-nock-tx]  ::  TODO: fill in when we do withdrawals
+          [%create-withdrawal-tx create-withdrawal-tx]
+          [%sign-tx withdrawal-proposal]
+          [%proposed-nock-tx withdrawal-proposal]
           [%stop last=stop-info]
           [%start ~]
       ==
@@ -869,11 +1364,6 @@
   ::
   +$  nockchain-block  [block=page:t txs=(z-map tx-id:t tx:t)]
   ::
-  +$  proposed-base-call  (list nock-deposit-request:effect)
-  ::
-  +$  proposed-nock-tx  raw-tx:t
-  ::
-  +$  base-call-sig  [sig=eth-signature data=@]
   --
 ::
 ++  effect
@@ -882,19 +1372,15 @@
   +$  form
     $+  effect
     $:  %0
-      $%  [%base-call base-call]
-          [%assemble-base-call data-part:deposit-settlement]
-          [%nock-deposit-request nock-deposit-request]
-          ::  broadcast signature requests to peer nodes for signing
+      $%  [%create-withdrawal-txs reqs=(list nock-withdrawal-request)]
+          [%base-block-withdrawals-pending pending=pending-base-block-withdrawals]
+          [%withdrawal-proposal-built proposal=withdrawal-proposal]
+          [%withdrawal-tx-signed proposal=withdrawal-proposal]
           [%commit-nock-deposits reqs=(list nock-deposit-request)]
-          [%nockchain-tx nockchain-tx]
-          [%propose-nockchain-tx propose-nockchain-tx]
           [%grpc grpc-effect]
           [%stop reason=cord last=stop-info]
       ==
     ==
-  ::
-  +$  base-call  [sigs=(list eth-signature) data=@]
   ::
   ::      bytes32 (nockchain) txId,
   ::      bytes name,
@@ -913,11 +1399,9 @@
   +$  nock-deposit-request
     [tx-id=tx-id:t name=nname:t recipient=base-addr amount=@ block-height=@ as-of=nock-hash]
   ::
-  +$  commit-nock-deposits  [peer=nock-pubkey req=nock-deposit-request]
+  +$  nock-withdrawal-request
+    [=base-event-id recipient=nock-lock-root amount=@ base-batch-end=@ as-of=base-hash]
   ::
-  +$  nockchain-tx  [tx=raw-tx:t]
-  ::
-  +$  propose-nockchain-tx  [peer=nock-pubkey data=@]
   ::
   +$  grpc-effect
     $%  [%peek pid=@ typ=@tas =path]

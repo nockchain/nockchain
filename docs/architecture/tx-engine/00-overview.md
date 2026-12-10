@@ -45,7 +45,7 @@ hoon/common/
 ### Rust: Serialization/Deserialization Mirror (for Networking & Applications)
 
 ```
-crates/nockchain-types/src/tx_engine/
+crates/lib/nockchain-types/src/tx_engine/
 ├── common/
 │   ├── mod.rs          # Hash, Name, Nicks, Version, Source, SchnorrPubkey/Signature, timelocks
 │   └── page.rs         # Page (block), BlockId, CoinbaseSplit, PageMsg
@@ -62,7 +62,7 @@ crates/nockchain-types/src/tx_engine/
 ### Protocol Specifications
 
 ```
-changelog/protocol/
+docs/protocol/upgrades/
 ├── 009-legacy-segwit-cutover-initial.md  # V0→V1 split (block 37350)
 ├── 010-legacy-v1-phase-39000.md          # V1 phase finalization
 ├── 011-legacy-lmp-axis-hotfix.md         # Lock merkle proof axis fix
@@ -113,3 +113,4 @@ Present
 | [13 — Merkle Trees & Commitments](13-merkle-trees-and-commitments.md) | Merkle proof construction and hashable commitment trees |
 | [14 — Goldilocks Field Arithmetic](14-goldilocks-field-arithmetic.md) | Base and extension field types (ztd one and two) |
 | [15 — ZTD STARK Proof Stack](15-ztd-stark-proof-stack.md) | Full STARK prover hierarchy (ztd three through eight) |
+| [16 — ZK PoW Proof Data Encoding](16-zk-pow-proof-data-encoding.md) | Proof transcript objects, packed polynomials, and canonical `%poly` encoding |
