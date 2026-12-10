@@ -87,6 +87,16 @@
           =((hash-proof-for-block v5) (hash-proof-for-block v5-index))
       ==
 ::
+++  test-proof-stream-assembly-rejects-retagged-version
+  =/  win=proof-stream-window:sp  (stream-window:sp pf [0 ~])
+  =/  good=prove-result:sp  (assemble-proof-stream:sp ~[win])
+  =/  retagged=proof-stream-window:sp  win(version %0)
+  =/  bad=prove-result:sp  (assemble-proof-stream:sp ~[retagged])
+  ;:  weld
+    (expect-eq !>(%.y) !>(?=(%& -.good)))
+    (expect-eq !>([%| [%invalid-stream ~]]) !>(bad))
+  ==
+::
 ++  test-bad-proof-empty-proof
   =/  pf  pf(objects *proof-objects)
   =/  res  (verify:vrf pf ~ 4)

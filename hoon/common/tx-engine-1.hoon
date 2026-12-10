@@ -826,6 +826,8 @@
   ++  new
     |=  [assets=coins =shares]
     ^-  form
+    ?:  =(0 assets)
+      *form
     =/  hashes=(list ^hash)  ~(tap z-in ~(key z-by shares))
     ?:  =(1 (lent hashes))
       ::  if only one lock hash, give all assets to it
@@ -922,7 +924,10 @@
     ?<  (~(has z-by shares) protocol-fund-address)
     =/  fund-coins=coins   (div emission 5)
     =/  miner-pool=coins   (add fees (sub emission fund-coins))
-    (~(put z-by (new miner-pool shares)) protocol-fund-address fund-coins)
+    =/  miner-split=form   (new miner-pool shares)
+    ?:  =(0 fund-coins)
+      miner-split
+    (~(put z-by miner-split) protocol-fund-address fund-coins)
   ::
   ++  hashable
     |=  =form
