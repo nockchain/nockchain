@@ -47,18 +47,20 @@ pub mod util {
     use crate::mug::mug;
     use crate::noun::{Noun, NounSpace, NO, YES};
 
-    pub fn dor(stack: &mut NockStack, a: Noun, b: Noun, space: &NounSpace) -> Noun {
+    pub fn dor(stack: &mut NockStack, mut a: Noun, mut b: Noun, space: &NounSpace) -> Noun {
         // Hoon ++dor uses deep value equality first: separately allocated
         // nouns with equal values must compare YES to preserve the total order.
         // heads_equal supplies deep equality with a pointer fast path and
-        // cached-mug pre-filter.
-        if heads_equal(stack, a, b, space) {
-            YES
-        } else {
+        // cached-mug pre-filter. Loop iteratively to keep stack usage O(1) on
+        // arbitrarily deep noun spines regardless of compiler tail-call elision.
+        loop {
+            if heads_equal(stack, a, b, space) {
+                return YES;
+            }
             match (a.as_either_atom_cell(), b.as_either_atom_cell()) {
-                (Left(atom_a), Left(atom_b)) => lth(stack, atom_a, atom_b, space),
-                (Left(_), Right(_)) => YES,
-                (Right(_), Left(_)) => NO,
+                (Left(atom_a), Left(atom_b)) => return lth(stack, atom_a, atom_b, space),
+                (Left(_), Right(_)) => return YES,
+                (Right(_), Left(_)) => return NO,
                 (Right(cell_a), Right(cell_b)) => {
                     let a_head = match slot(cell_a.as_noun(), 2, space) {
                         Ok(n) => n,
@@ -89,9 +91,11 @@ pub mod util {
                         )
                     });
                     if heads_equal(stack, a_head, b_head, space) {
-                        dor(stack, a_tail, b_tail, space)
+                        a = a_tail;
+                        b = b_tail;
                     } else {
-                        dor(stack, a_head, b_head, space)
+                        a = a_head;
+                        b = b_head;
                     }
                 }
             }
@@ -296,5 +300,75 @@ mod tests {
         let a = A(&mut c.stack, &ubig!(_0x3fffffffffffffff));
         let sam = T(&mut c.stack, &[a, a]);
         assert_jet(c, jet_mor, sam, YES);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "memfd_create unsupported in Miri")]
+    fn dor_deep_spine_does_not_overflow_small_stack() {
+        let handle = std::thread::Builder::new()
+            .name("dor-deep-spine".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let c = &mut init_context();
+                let depth = 100_000usize;
+                let mut a = D(1);
+                let mut b = D(2);
+                for _ in 0..depth {
+                    a = T(&mut c.stack, &[D(0), a]);
+                    b = T(&mut c.stack, &[D(0), b]);
+                }
+                let space = c.stack.noun_space();
+                let res = util::dor(&mut c.stack, a, b, &space);
+                assert!(unsafe { res.raw_equals(&YES) });
+                let rev = util::dor(&mut c.stack, b, a, &space);
+                assert!(unsafe { rev.raw_equals(&NO) });
+            })
+            .expect("spawn thread");
+        handle.join().expect("dor thread panicked");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "memfd_create unsupported in Miri")]
+    fn dor_left_spine_indirect_atoms_and_shared_dag_on_small_stack() {
+        use crate::ext::AtomExt;
+        let handle = std::thread::Builder::new()
+            .name("dor-left-spine-dag".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let c = &mut init_context();
+                let depth = 50_000usize;
+                // Left-leaning spine: [[[... 1] 0] 0] vs [[[... 2] 0] 0].
+                let mut a = D(1);
+                let mut b = D(2);
+                for _ in 0..depth {
+                    a = T(&mut c.stack, &[a, D(0)]);
+                    b = T(&mut c.stack, &[b, D(0)]);
+                }
+                let space = c.stack.noun_space();
+                assert!(unsafe { util::dor(&mut c.stack, a, b, &space).raw_equals(&YES) });
+                assert!(unsafe { util::dor(&mut c.stack, b, a, &space).raw_equals(&NO) });
+
+                // Identical pointer fast path on a huge shared DAG (2^40 logical leaves) must be O(1).
+                let mut dag = D(7);
+                for _ in 0..40 {
+                    dag = T(&mut c.stack, &[dag, dag]);
+                }
+                let start = std::time::Instant::now();
+                assert!(unsafe { util::dor(&mut c.stack, dag, dag, &space).raw_equals(&YES) });
+                assert!(
+                    start.elapsed() < std::time::Duration::from_millis(50),
+                    "identical-pointer dor on shared DAG must stay O(1)"
+                );
+
+                // Pointer-distinct equal indirect atoms (> 64 bits) must compare equal (YES both ways).
+                let big_bytes = [0xab_u8; 24];
+                let ind_a = crate::noun::Atom::from_bytes(&mut c.stack, &big_bytes).as_noun();
+                let ind_b = crate::noun::Atom::from_bytes(&mut c.stack, &big_bytes).as_noun();
+                assert!(!unsafe { ind_a.raw_equals(&ind_b) });
+                assert!(unsafe { util::dor(&mut c.stack, ind_a, ind_b, &space).raw_equals(&YES) });
+                assert!(unsafe { util::dor(&mut c.stack, ind_b, ind_a, &space).raw_equals(&YES) });
+            })
+            .expect("spawn thread");
+        handle.join().expect("dor left-spine/dag thread panicked");
     }
 }

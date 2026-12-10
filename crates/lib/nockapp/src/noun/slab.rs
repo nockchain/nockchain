@@ -1174,13 +1174,11 @@ impl Jammer for NockJammer {
             }
         }
 
-        // Open-addressed structural memo: (cached mug, noun, bit offset)
-        // entries with linear probing. Same dedup relation as `NounMap`
-        // (`slab_mug` + `noun_equality`), so backref choices — and output
-        // bytes — are identical; it just avoids a heap-allocated `Vec` bucket
-        // per distinct mug and `IntMap`'s rehash churn.
+        // Open-addressed structural memo keyed by 128-bit structural hash
+        // (eliminating 31-bit mug rho-cycle collisions on deep head-nested
+        // spines while keeping the exact same dedup relation and output bytes).
         struct JamMemo {
-            entries: Vec<(u32, Noun, u64)>,
+            entries: Vec<(u128, Noun, u64)>,
             empty: Vec<bool>,
             mask: usize,
             len: usize,
@@ -1198,9 +1196,8 @@ impl Jammer for NockJammer {
             }
 
             #[inline]
-            fn slot_of(&self, mug: u32) -> usize {
-                // splitmix64-style spread so linear probing stays short.
-                let mut key = mug as u64;
+            fn slot_of(&self, hash: u128) -> usize {
+                let mut key = (hash as u64) ^ ((hash >> 64) as u64);
                 key = (key ^ (key >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
                 key = (key ^ (key >> 27)).wrapping_mul(0x94d049bb133111eb);
                 (key ^ (key >> 31)) as usize & self.mask
@@ -1228,19 +1225,19 @@ impl Jammer for NockJammer {
             fn find(
                 &mut self,
                 noun: Noun,
-                mug: u32,
+                hash: u128,
                 space: &NounSpace,
             ) -> std::result::Result<u64, usize> {
                 if (self.len + 1) * 4 >= self.entries.len() * 3 {
                     self.grow();
                 }
-                let mut slot = self.slot_of(mug);
+                let mut slot = self.slot_of(hash);
                 loop {
                     if self.empty[slot] {
                         return Err(slot);
                     }
-                    let (entry_mug, entry_noun, offset) = self.entries[slot];
-                    if entry_mug == mug
+                    let (entry_hash, entry_noun, offset) = self.entries[slot];
+                    if entry_hash == hash
                         && (unsafe { noun.raw_equals(&entry_noun) }
                             || noun_equality(noun.in_space(space), entry_noun.in_space(space)))
                     {
@@ -1251,8 +1248,8 @@ impl Jammer for NockJammer {
             }
 
             #[inline]
-            fn insert_at(&mut self, slot: usize, noun: Noun, mug: u32, offset: u64) {
-                self.entries[slot] = (mug, noun, offset);
+            fn insert_at(&mut self, slot: usize, noun: Noun, hash: u128, offset: u64) {
+                self.entries[slot] = (hash, noun, offset);
                 self.empty[slot] = false;
                 self.len += 1;
             }
@@ -1292,12 +1289,13 @@ impl Jammer for NockJammer {
             }
         }
 
+        let hashes = nockvm::serialization::compute_structural_hashes_128(noun, space);
         let mut backref_map = JamMemo::new();
         let mut stack = vec![noun];
         let mut buffer = BitWriter::new();
         while let Some(noun) = stack.pop() {
-            let mug = slab_mug(noun, space);
-            match backref_map.find(noun, mug, space) {
+            let hash = nockvm::serialization::lookup_structural_hash_128(noun, space, &hashes);
+            match backref_map.find(noun, hash, space) {
                 Ok(backref) => {
                     if let Ok(atom) = noun.as_atom() {
                         if met0_u64_to_usize(backref) < met0_usize(atom, space) {
@@ -1310,7 +1308,7 @@ impl Jammer for NockJammer {
                     }
                 }
                 Err(slot) => {
-                    backref_map.insert_at(slot, noun, mug, buffer.len() as u64);
+                    backref_map.insert_at(slot, noun, hash, buffer.len() as u64);
                     match noun.as_either_atom_cell() {
                         Either::Left(atom) => {
                             mat_atom(&mut buffer, atom, space);
@@ -2445,6 +2443,29 @@ mod tests {
         noun_equality(slab.root.in_space(&space), test_noun.in_space(&space));
         // let peek_res = unsafe { bind_slab.root_owned() };
         // let bind_noun = T(&mut bind_slab, &[D(pid), D(tas!(b"bind")), peek_res]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "memfd_create unsupported in Miri")]
+    fn slab_jam_head_nested_spine_is_linear_time() {
+        let mut slab: NounSlab<NockJammer> = NounSlab::new();
+        let depth = 40_000usize;
+        let mut noun = D(0);
+        for _ in 0..depth {
+            noun = Cell::new(&mut slab, noun, D(0)).as_noun();
+        }
+        slab.set_root(noun);
+        let start = std::time::Instant::now();
+        let bytes = slab.jam();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "NockJammer::jam depth={depth} len={} elapsed={elapsed:?}",
+            bytes.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "NockJammer::jam on {depth}-deep head-nested spine took {elapsed:?} (quadratic blowup)"
+        );
     }
     // // This test _should_ fail under Miri
     // #[test]
