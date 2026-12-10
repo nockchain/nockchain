@@ -1,6 +1,6 @@
 /=  v0  /common/tx-engine-0
 /=  *  /common/zeke
-/=  *  /common/zoon
+/=  *  /common/h-zoon
 |%
 ::  import
 ++  hash  hash:v0
@@ -17,18 +17,201 @@
 ++  bn  bignum
 ++  page-msg  page-msg:v0
 ++  proof  proof:v0
++$  ai-blake  @uxblake  ::  32-byte BLAKE3 digest, little-endian atom bytes
++$  ai-pow-nonce  [len=@ud data=@uxaipownonce]  ::  Rust-owned AI-PoW nonce bytes
++$  ai-ext2   @uxfelt  ::  Goldilocks degree-2 scalar: low 8 bytes c0, high 8 bytes c1
++$  ai-ext2s  @uxfelts ::  Packed sequence of ai-ext2 scalars, 16 bytes per scalar
++$  ai-ext2-vec
+  $:  len=@ud
+      data=ai-ext2s
+  ==
++$  ai-pow-commitments
+  $:  h-a-chunk=ai-blake
+      h-b-chunk=ai-blake
+  ==
++$  ai-pow-public-inputs
+  $:  cumsum=[c0=@sd c1=@sd c2=@sd c3=@sd]
+      jackpot=[j0=@ud j1=@ud j2=@ud j3=@ud j4=@ud j5=@ud j6=@ud j7=@ud j8=@ud j9=@ud j10=@ud j11=@ud j12=@ud j13=@ud j14=@ud j15=@ud]
+      hash-a=ai-blake
+      hash-b=ai-blake
+      job-key=ai-blake
+      commitment-hash=ai-blake
+      hash-jackpot=ai-blake
+  ==
++$  ai-proof-node
+  $%  [%n ~]
+      [%b value=?]
+      [%u value=@ud]
+      [%i data=@]
+      [%ext2 value=ai-ext2]
+      [%ext2s len=@ud data=ai-ext2s]
+      [%bytes len=@ud data=@]
+      [%u64s len=@ud data=@]
+      [%i64s len=@ud data=@]
+      [%seq items=*]
+      [%map entries=*]
+      [%none ~]
+      [%some value=*]
+  ==
++$  ai-proof-bytes-envelope  [%bytes len=@ud data=@]
++$  ai-recursive-certificate  ai-proof-node
++$  ai-pow-certificate
+  $:  version=@ud
+      params=[m=@ud k=@ud n=@ud noise-rank=@ud tile=@ud difficulty-bits=@ud]
+      found-idx=@ud
+      trace-height=@ud
+      commitments=ai-pow-commitments
+      public-inputs=ai-pow-public-inputs
+      certificate=ai-recursive-certificate
+  ==
++$  ai-pow-certificate-envelope
+  $:  version=@ud
+      params=[m=@ud k=@ud n=@ud noise-rank=@ud tile=@ud difficulty-bits=@ud]
+      found-idx=@ud
+      trace-height=@ud
+      commitments=*
+      public-inputs=*
+      certificate=*
+  ==
++$  ai-pow-artifact-envelope
+  $:  nonce=ai-pow-nonce
+      certificate=ai-pow-certificate-envelope
+  ==
++$  ai-pow-artifact
+  $:  nonce=ai-pow-nonce
+      certificate=ai-pow-certificate
+  ==
++$  pow-artifact
+  *
+::
+::  AI-PoW artifact resource limits mirrored from the Rust consensus decoder.
+::  Hoon only performs cheap top-level shape and declared-byte checks before it
+::  jams or hashes the artifact; the mandatory verifier jet owns full decoding.
+++  ai-pow-max-atom-bytes  1.048.576
+++  ai-pow-max-artifact-jam-bytes  4.194.304
+++  ai-pow-max-artifact-jam-size  ^~((mul 8 ai-pow-max-artifact-jam-bytes))
+++  ai-pow-max-compact-certificate-bytes  150.000
+::
+++  ai-pow-compact-certificate-ok
+  |=  node=*
+  ^-  ?
+  =/  bytes=(unit ai-proof-bytes-envelope)  ((soft ai-proof-bytes-envelope) node)
+  ?~  bytes
+    %.n
+  ?&  (lte (met 3 data.u.bytes) len.u.bytes)
+      (lth len.u.bytes ai-pow-max-compact-certificate-bytes)
+  ==
+::
+++  ai-pow-artifact-resource-ok
+  |=  pow=*
+  ^-  ?
+  ?.  ?=([%ai-pow *] pow)
+    %.n
+  =/  art=(unit ai-pow-artifact-envelope)  ((soft ai-pow-artifact-envelope) +.pow)
+  ?~  art
+    %.n
+  =/  nonce=ai-pow-nonce  nonce.u.art
+  =/  cert=ai-pow-certificate-envelope  certificate.u.art
+  ?&  (gth len.nonce 0)
+      (lte (met 3 data.nonce) len.nonce)
+      (lte len.nonce ai-pow-max-atom-bytes)
+      (ai-pow-compact-certificate-ok certificate.cert)
+  ==
+::
+++  ai-pow-artifact-size
+  |=  pow=*
+  ^-  size
+  ?.  (ai-pow-artifact-resource-ok pow)
+    ai-pow-max-artifact-jam-size
+  =/  actual=size  (compute-size-jam pow)
+  ?:  (lte actual ai-pow-max-artifact-jam-size)
+    actual
+  ai-pow-max-artifact-jam-size
 ++  reason
   |$  object
   (each object term)
+::
+::  $protocol-fund-address: lock-script hash that receives the 20% protocol-fund
+::  share of every post-activation coinbase (014-aletheia, zk-asert-phase
+::  onward). The lock-root of a 3-of-4 multisig over the four pkhs in
+::  /asert-protocol-lock-fund.txt at the repo root; spending the fund
+::  therefore requires three of four signatures.
+::
+::  Computed once by /scripts/generate-fund-address.hoon and pasted in
+::  here as a base58 literal. Re-run that script after any change to
+::  the participant set, the threshold, or the lock-script structure
+::  to regenerate the value below. The pin is enforced by
+::  test-protocol-fund-address-is-3-of-4-multisig in
+::  /tests/dumb/mod/unit/coinbase-split.
+++  protocol-fund-address
+  ^-  hash
+  (from-b58:hash '9EhcJiGhAPcWLYrR9DL4ZPjU2Z9XT6FT2ZFkEEwmSQv7ES2TMC7p6Up')
+::
+::  $fund-note-firstname: the on-chain first-name (-.name) shared by every
+::  protocol-fund coinbase note. +make-name:coinbase wraps the coinbase-split
+::  key (here +protocol-fund-address, itself a 3-of-4 multisig lock-root) as a single
+::  %pkh primitive plus the coinbase timelock, then takes the nname:
+::
+::    note-lock      = ~[[%pkh m=1 {protocol-fund-address}] coinbase-tim-lp]
+::    note-lock-root = (hash:lock note-lock)
+::    first-name     = (first:nname note-lock-root)
+::
+::  Because the wrapped %pkh value is a lock-root (not the hash of any pubkey),
+::  the literal lock is unsatisfiable. +check:check-context special-cases this
+::  first-name and routes spends to the real 3-of-4 multisig instead. The
+::  value is parent-block-independent, so it is the same constant for every
+::  fund note. Computed by /scripts/generate-fund-note-name.hoon; pinned by
+::  test-fund-note-firstname in /tests/dumb/mod/unit/coinbase-split.
+++  fund-note-firstname
+  ^-  hash
+  (from-b58:hash '8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn')
+::
+::  $fund-multisig-lock: the real 3-of-4 multisig spend-condition that
+::  +protocol-fund-address is the lock-root of -- i.e. the preimage a fund spend must
+::  reveal so +check-multisig-lock's bind ((hash:lock sc) == protocol-fund-address)
+::  passes. Listed here as the single source of truth for the four
+::  participant pkhs so the wallet can construct the spend (it cannot recover
+::  the participant set from the +protocol-fund-address hash alone). Invariant:
+::  (hash:lock fund-multisig-lock) == protocol-fund-address, pinned by
+::  test-fund-multisig-lock-binds-protocol-fund-address in coinbase-split.
+++  fund-multisig-lock
+  ^-  spend-condition
+  =/  pkhs=(list hash)
+    :~  (from-b58:hash '7pGXggKU1AWk3d3wqX2kpKUatTqT68Cv8SQfGzGRQvJvYnQBvagSSjT')
+        (from-b58:hash '8Mc1U7kdujhPoEwog1BfNsFDtRp8St8UQCHk84iaLdhP4cX9a2CT1MU')
+        (from-b58:hash 'DAvp9ffoyNTBqAudZN29qc6s8GZfvvvAGvAfEFrqQsCVgSSSkg1SaSm')
+        (from-b58:hash '9LK7wEcQsmRpEot4qFaV9bwjSE9ZD6tB1kWbgNsFkDa2LEpvBV9WGY3')
+    ==
+  [%pkh [m=3 (z-silt pkhs)]]~
+::
+::  +post-asert-activation: 014-aletheia activation predicate, 2-arg form.
+::    Returns %.y when `height` is at or past the puzzle's asert-phase boundary.
+::    The 1-arg wrappers in /common/tx-engine close over the kernel's
+::    blockchain-constants; this 2-arg form is for callers (like
+::    +new-candidate below) that already have the asert-phase as a separate
+::    parameter rather than via blockchain-constants. Both forms share
+::    the same inclusive activation boundary.
+++  post-asert-activation
+  |=  [height=@ asert-phase=@]
+  ^-  ?
+  (gte height asert-phase)
+::
+::  +pre-asert-activation: inverse of +post-asert-activation, for readability at
+::  call sites that branch on the legacy / activated split.
+++  pre-asert-activation
+  |=  [height=@ asert-phase=@]
+  ^-  ?
+  (lth height asert-phase)
 ::
 ::  $page: page with v1 coinbase-split
 ++  page
   =<  form
   |%
   +$  form
+    $+  page
     $:  version=%1
         digest=block-id
-        pow=$+(pow (unit proof))
+        pow=$+(pow (unit pow-artifact))
         parent=block-id
         tx-ids=(z-set tx-id)
         coinbase=coinbase-split
@@ -40,8 +223,20 @@
         msg=page-msg
     ==
   ::
+  ::  `block-work` is the caller-supplied heaviness this block contributes.
+  ::  It is NOT derived from `target-bn` here: from AI activation on, every
+  ::  block contributes the same amount whichever puzzle produced it, so only a
+  ::  caller holding the activation height can compute it. Deriving it here
+  ::  would build candidates whose stored accumulated-work disagrees with what
+  ::  +block-compute-work checks at validation.
   ++  new-candidate
-    |=  [par=$^(page:v0 form) now=@da target-bn=bignum:bn =shares]
+    |=  $:  par=$^(page:v0 form)
+            now=@da
+            target-bn=bignum:bn
+            =shares
+            asert-phase=@
+            block-work=bignum:bn
+        ==
     ^-  form
     ::  extract common fields from either v0 or v1 parent
     =/  [par-accumulated-work=bignum:bn par-digest=hash par-epoch-counter=@ par-height=@]
@@ -50,13 +245,21 @@
       [accumulated-work.par digest.par epoch-counter.par height.par]
     =/  accumulated-work
       %-  chunk:bn
-      %+  add
-        (merge:bn (compute-work:page:v0 target-bn))
+      %+  add  (merge:bn block-work)
       (merge:bn par-accumulated-work)
     =/  epoch-counter=@
       ?:  =(+(par-epoch-counter) blocks-per-epoch:v0)  0
       +(par-epoch-counter)
     =/  height=@  +(par-height)
+    =/  emission=coins  (emission-calc:coinbase:v0 height)
+    ::  Pre-activation: 100% of emission to the miner per ++new:coinbase-split.
+    ::  Post-activation: 80% miner / 20% fund (014-aletheia). Fees are zero
+    ::  at candidate construction; the miner module re-runs the builder
+    ::  with the live fee total each time the mempool changes.
+    =/  cb=coinbase-split
+      ?:  (pre-asert-activation height asert-phase)
+        (new:coinbase-split emission shares)
+      (new-with-fund-share:coinbase-split emission 0 shares)
     %*  .  *form
       height            height
       parent            par-digest
@@ -64,15 +267,13 @@
       epoch-counter     epoch-counter
       target            target-bn
       accumulated-work  accumulated-work
-      coinbase          %+  new:coinbase-split
-                          (emission-calc:coinbase:v0 height)
-                        shares
+      coinbase          cb
     ==
   ::
   ++  to-local-page
     |=  pag=form
     ^-  local-page
-    pag(pow (bind pow.pag |=(p=proof (jam p))))
+    pag(pow (bind pow.pag |=(p=pow-artifact (jam p))))
   ::
   ++  hashable-block-commitment
     |=  =form
@@ -91,7 +292,7 @@
   ++  hashable-tx-ids
     |=  tx-ids=(z-set tx-id)
     ^-  hashable:tip5
-    ?~  tx-ids  leaf+tx-ids
+    ?@  tx-ids  leaf+tx-ids
     :+  hash+n.tx-ids
       $(tx-ids l.tx-ids)
     $(tx-ids r.tx-ids)
@@ -100,7 +301,14 @@
     |=  pag=form
     ^-  hashable:tip5
     :-  ?~  pow.pag  leaf+~
-        [leaf+~ hash+(hash-proof:v0 u.pow.pag)]
+        ?:  ?=([%ai-pow *] u.pow.pag)
+          ?:  (ai-pow-artifact-resource-ok u.pow.pag)
+            [leaf+%ai-pow hash+(hash-belts-list:tip5 (rip 5 (jam u.pow.pag)))]
+          [leaf+%ai-pow leaf+0]
+        =/  prf=(unit form:proof)  ((soft form:proof) u.pow.pag)
+        ?~  prf
+          [leaf+~ leaf+0]
+        [leaf+~ hash+(hash-proof-for-block:v0 u.prf)]
     (hashable-block-commitment pag)
   ::
   ++  block-commitment
@@ -123,10 +331,19 @@
   ++  compute-size-without-txs
     |=  pag=form
     ^-  size
+    ::  Size the jam of the page WITHOUT the digest or the powork body.
+    ::  Non-AI proof bodies reserve the legacy fixed bound; AI artifacts are
+    ::  charged by their actual jam size after cheap top-level resource checks.
+    =/  pow-size=size
+      ?~  pow.pag
+        max-size:proof:v0
+      ?:  ?=([%ai-pow *] u.pow.pag)
+        (ai-pow-artifact-size u.pow.pag)
+      max-size:proof:v0
     ;:  add
         max-size:block-id:v0
-        max-size:proof:v0
-        (compute-size-jam `*`+>.pag)
+        pow-size
+        (compute-size-jam `*`+>+.pag)
     ==
   --
 ::
@@ -153,26 +370,162 @@
   ++  to-page
     |=  lp=form
     ^-  page
-    lp(pow (biff pow.lp |=(j=@ ((soft proof) (cue j)))))
+    lp(pow (biff pow.lp |=(j=@ ((soft pow-artifact) (cue j)))))
+  ::
+  ++  to-page-no-pow
+    |=  lp=form
+    ^-  page
+    lp(pow ~)
   --
 ++  timelock-range  timelock-range:v0
 ++  size  size:v0
+::  aserti3-2d difficulty adjustment parameters — one named type per
+::  puzzle. Same field shape; each carries its own default-bunt so the
+::  parent blockchain-constants picks them up automatically via the
+::  `=name` shorthand on field declarations.
+::    .phase: activation height. at or after, target is computed
+::       per-block via aserti3-2d instead of epoch retarget.
+::    .anchor-height / .anchor-target-atom: the fixed (height, target)
+::       used as the aserti3-2d reference. The anchor block's
+::       median-of-11 timestamp is not a constant here: it's derived at
+::       compute-target time by walking .blocks back from the
+::       parent-digest of the SAME puzzle type to the puzzle's anchor
+::       and reading .min-timestamps.
+::    .ideal-block-time: post-activation interblock time target (sec).
+::    .half-life: real-time seconds of drift to halve or double.
+::    rbits is hardcoded to 16 in lib/asert.hoon.
+::
+::  ZK puzzle ASERT, pre-AI-activation regime. 150s ideal ⇒ 2.5 min
+::  average per ZK block. This is the current (single-puzzle) mainnet
+::  cadence and stays in force for blocks in [65500, ai-pow-activation).
+::  anchor-target = 2^291; half-life = 12 hours.
++$  zk-asert
+  $+  zk-asert
+  $~  :*  phase=65.500
+          anchor-height=65.499
+          anchor-target-atom=^~((bex 291))
+          ideal-block-time=150
+          half-life=^~((mul 12 ^~((mul 60 60))))
+          ::  Phase-2 of 014-aletheia: hardcoded median-of-11 at the
+          ::  canonical mainnet anchor block (height 65,499). Replaces
+          ::  the phase-1 runtime walk through .blocks/.min-timestamps.
+          anchor-min-timestamp=9.223.372.093.639.027.842
+      ==
+  $:  phase=@
+      anchor-height=@
+      anchor-target-atom=@
+      ideal-block-time=@
+      half-life=@
+      anchor-min-timestamp=@
+  ==
+::
+:::  ZK puzzle ASERT, post-AI-activation regime. A 214s target interval gives
+:::  ZK about 70% of blocks when paired with AI's 500s target interval. The
+:::  nearest whole-second ZK interval to 1,500 / 7 preserves the 150s combined
+:::  cadence within one tenth of a second. The computation re-anchors at height
+:::  (ai-pow-activation-height - 1).
++$  zk-asert-post-ai
+  $+  zk-asert-post-ai
+  $~  :*  phase=126.000
+          anchor-height=125.999
+          ::  Preserve the calibrated ZK work rate at the 214s interval.
+          anchor-target-atom=^~((div (mul 375 (bex 291)) 214))
+          ::  214s ideal ⇒ ZK wins about 70% of blocks (paired with AI's 500s).
+          ideal-block-time=214
+          half-life=^~((mul 12 ^~((mul 60 60))))
+          ::  Recovered from the activation predecessor's validated branch
+          ::  through the shared puzzle-keyed ASERT anchor cache.
+          anchor-min-timestamp=0
+      ==
+  $:  phase=@
+      anchor-height=@
+      anchor-target-atom=@
+      ideal-block-time=@
+      half-life=@
+      anchor-min-timestamp=@
+  ==
+::
+::  AI puzzle ASERT (matmul). Its schedule pins at the predecessor of the
+::  activation-height block, like every other ASERT re-pin. The first accepted
+::  AI block therefore uses virtual height 1 against that shared branch anchor.
++$  ai-asert
+  $+  ai-asert
+  $~  :*  phase=126.000
+          anchor-height=125.999
+          ::  Sets the AI puzzle's LAUNCH BLOCK INTERVAL and its launch
+          ::  fork-choice weight: a post-activation block's heaviness is the
+          ::  expected work at its own target, so 2^256/anchor below is also
+          ::  the anchor block's weight in MAC-equivalents.
+          ::
+          ::  An %ai-pow target prices one MAC-equivalent of matmul, so
+          ::    expected-MAC-equivalents-per-block == 2^256 / anchor
+          ::  and the launch cadence is that over the network's real MAC rate.
+          ::  bex 192 is 2^64 MAC-equivalents per block: ~3.7e16 MAC/s at the
+          ::  500s ideal, about a hundred consumer GPUs at the 200-400 TeraMAC/s
+          ::  a 4090/5090 does in Pearl pools.
+          ::
+          ::  Erring HARD is the safe direction. Too hard costs a slow AI ramp
+          ::  that ASERT heals at one doubling per half-life of ELAPSED time.
+          ::  Too easy mints blocks at the wrong rate, and ASERT only heals that
+          ::  at ideal/half-life doublings per ACCEPTED AI block (~86 blocks
+          ::  each).
+          anchor-target-atom=^~((bex 192))
+          ::  500s ideal ⇒ AI wins about 30% of blocks (paired with ZK's 214s).
+          ideal-block-time=500
+          half-life=^~((mul 12 ^~((mul 60 60))))
+          ::  Recovered from the activation predecessor's median timestamp
+          ::  through the puzzle-keyed ASERT anchor cache.
+          anchor-min-timestamp=0
+      ==
+  $:  phase=@
+      anchor-height=@
+      anchor-target-atom=@
+      ideal-block-time=@
+      half-life=@
+      anchor-min-timestamp=@
+  ==
+::
 +$  blockchain-constants
   $+  blockchain-constants
-  $~  :*
+  $~  :*  ::  activation heights
           v1-phase=39.000
+          bythos-phase=54.000
           ::  note data field constraints
           ::    max-size: maximum number of leaves in the data field noun
           ::    min-fee:  minimum fee (in nicks)
           data=[max-size=2.048 min-fee=256]
-          ::  base fee per word for witness and note-data storage
-          base-fee=(bex 15)
+          ::  post-bythos base fee per word for witness and note-data storage
+          base-fee=(bex 14)
+          ::  divisor for input fees (inputs cost 1/divisor of outputs)
+          input-fee-divisor=4
           *blockchain-constants:v0
+          ::  ZK ASERT regime 1 (pre-AI-activation, 150s ideal).
+          ::  Defaults (including phase-2 hardcoded anchor-min-timestamp)
+          ::  come from `+$ zk-asert`'s own $~ clause.
+          *zk-asert
+          ::  ZK ASERT regime 2 (post-AI-activation, 214s ideal).
+          ::  Active at and after ai-pow-activation-height.
+          *zk-asert-post-ai
+          ::  AI PoW activation threshold. At/after this height, %ai-pow
+          ::  blocks are verified via the recursive-certificate jet
+          ::  (%ai-pow-verify) and admitted like %pow blocks.
+          ai-pow-activation-height=126.000
+          ::  AI ASERT defaults come from `+$ ai-asert`'s own $~ clause.
+          *ai-asert
       ==
   $:  v1-phase=@
+      bythos-phase=@
       data=[max-size=@ min-fee=@]
       base-fee=@
+      input-fee-divisor=@
       blockchain-constants:v0
+      =zk-asert
+      =zk-asert-post-ai
+      ::  AI PoW puzzle (cf hoon/apps/dumbnet/lib/types.hoon::pow-variant
+      ::  for the wire side). At/after this height, %ai-pow blocks are
+      ::  verified via the recursive-certificate jet.
+      ai-pow-activation-height=@
+      =ai-asert
   ==
 :: $nname
 ++  nname
@@ -266,21 +619,15 @@
   +$  form  (z-map @tas *)
   ++  based
     |=  =form
-    |^
-      ^-  ?
-      %-  ~(rep by form)
-      |=  [[k=@tas v=*] a=?]
-      ?&(a (^based k) (based-noun v))
-    ++  based-noun
-      |=  n=*
-      ?^  n  ?&($(n -.n) $(n +.n))
-      (^based n)
-    --  ::  based:note-data
+    ^-  ?
+    %-  ~(rep z-by form)
+    |=  [[k=@tas v=*] a=?]
+    ?&(a (^based k) (based-noun v))
   ++  hashable
     |=  =form
     ^-  hashable:tip5
     |^
-      ?~  form  leaf+~
+      ?@  form  leaf+~
       :+  [leaf+p.n.form (hashable-noun q.n.form)]
         $(form l.form)
       $(form r.form)
@@ -334,6 +681,10 @@
       (based:^hash p.u.output-source.form)
     ?&  based-output-source
         (based:^hash lock-root.form)
+        ::  note-data values are hashed into the seed (and thus the tx id), so
+        ::  every value must be a valid field leaf or the id hash would assert.
+        ::  Reject deterministically here rather than crash during hashing.
+        (based:note-data note-data.form)
         (^based gift.form)
         (based:^hash parent-hash.form)
     ==
@@ -383,7 +734,7 @@
   ++  hashable
     |=  =form
     ^-  hashable:tip5
-    ?~  form  leaf+~
+    ?@  form  leaf+~
     :+  (hashable:seed n.form)
       $(form l.form)
     $(form r.form)
@@ -391,7 +742,7 @@
   ++  sig-hashable
     |=  =form
     ^-  hashable:tip5
-    ?~  form  leaf+form
+    ?@  form  leaf+form
     :+  (sig-hashable:seed n.form)
       $(form l.form)
     $(form r.form)
@@ -528,9 +879,21 @@
       recursion-depth  +(recursion-depth)
     ==
   ::
+  ::  +based: parser-level shape check for v1 coinbase-split.
+  ::    Allows up to `max-coinbase-split:v0 + 1` entries — the +1 is
+  ::    the post-asert-activation fund slot (014-aletheia). Pre-activation v1
+  ::    builders only emit one entry per `shares` key (capped at
+  ::    `max-coinbase-split` by ++validate:shares), so honest
+  ::    pre-asert-activation blocks never reach the relaxed bound.
+  ::
+  ::    NOTE: this parser is height-blind by design. The consensus-layer
+  ::    rule that pre-activation v1 blocks cap at `max-coinbase-split`
+  ::    (no fund slot before activation) is enforced in
+  ::    +validate-page-with-txs in apps/dumbnet/lib/consensus.hoon
+  ::    via the %coinbase-split-pre-activation-too-many reason.
   ++  based
     |=  =form
-    ?.  (lte ~(wyt z-by form) max-coinbase-split:v0)
+    ?.  (lte ~(wyt z-by form) +(max-coinbase-split:v0))
       %|
     %+  levy  ~(tap z-by form)
     |=  [h=^hash =coins]
@@ -539,10 +902,32 @@
         (based:^hash h)
     ==
   ::
+  ::  +new-with-fund-share: post-asert-activation 80/20 coinbase-split builder.
+  ::    Splits a block's coinbase between the protocol fund and the miner-side
+  ::    recipients:
+  ::      fund        = floor(emission / 5)               :: 20% of subsidy
+  ::      miner-pool  = (emission - fund) + fees          :: 80% + all fees
+  ::    The miner-pool is distributed across `shares` via the same
+  ::    proportional-allocation arm as ++new (per-block atom remainders
+  ::    accrue to the first share key in z-map order, preserving the
+  ::    legacy single-miner behaviour and supporting up-to-2 partner
+  ::    splits). The fund is added as one additional output keyed by
+  ::    +protocol-fund-address.
+  ::    `shares` must NOT include +protocol-fund-address.
+  ::    Fees are computed from the subsidy alone — folding fees into the
+  ::    fund slot would be rejected by +check-fund-split.
+  ++  new-with-fund-share
+    |=  [emission=coins fees=coins =shares]
+    ^-  form
+    ?<  (~(has z-by shares) protocol-fund-address)
+    =/  fund-coins=coins   (div emission 5)
+    =/  miner-pool=coins   (add fees (sub emission fund-coins))
+    (~(put z-by (new miner-pool shares)) protocol-fund-address fund-coins)
+  ::
   ++  hashable
     |=  =form
     ^-  hashable:tip5
-    ?~  form  leaf+form
+    ?@  form  leaf+form
     :+  [hash+p.n.form leaf+q.n.form]
       $(form l.form)
     $(form r.form)
@@ -698,15 +1083,21 @@
     |=  [h=^hash pre=*]
     =(h (hash-noun:hax pre))
   ::
-  ::  +verify-without-signatures: verify without checking signatures
-  ++  verify-without-signatures
+  ::  +verify-parent-hashes: bind every seed to the input note
+  ++  verify-parent-hashes
     |=  [sen=form parent-note=nnote]
     ^-  ?
     ?>  ?=(@ -.parent-note)
     =/  parent-hash=hash  (hash:nnote parent-note)
-    ::  check that parent hash of each seed matches the note's hash
-    ?.  (~(all z-in seeds.sen) |=(sed=seed =(parent-hash.sed parent-hash)))
+    (~(all z-in seeds.sen) |=(sed=seed =(parent-hash.sed parent-hash)))
+  ::
+  ::  +verify-without-signatures: verify without checking signatures
+  ++  verify-without-signatures
+    |=  [sen=form parent-note=nnote]
+    ^-  ?
+    ?.  (verify-parent-hashes sen parent-note)
       %.n
+    ?>  ?=(@ -.parent-note)
     ::  check that witness is valid
     ?.  (based:witness witness.sen)
       %.n
@@ -778,7 +1169,7 @@
     |=  =form
     ^-  hashable:tip5
     |-
-    ?~  form  leaf+form
+    ?@  form  leaf+form
     :+  [(hashable:nname p.n.form) (hashable:spend q.n.form)]
       $(form l.form)
     $(form r.form)
@@ -788,29 +1179,60 @@
     %-  hash-hashable:tip5
     (hashable form)
   ::
-  ++  validate-with-context
-    |=  [balance=(z-map nname nnote) sps=form page-num=page-number max-size=@]
-    ^-  (reason ~)
-    %+  roll  ~(tap z-by sps)
-    |=  [[nam=nname sp=spend] acc=(reason ~)]
-    ?.  ?=(%.y -.acc)  acc
-    ::  check note-data size limits
-    =/  seed-list=(list seed)
+  ::  merge note-data across all seeds by lock-root (same as build-outputs)
+  ++  note-data-by-lock-root
+    |=  sps=form
+    ^-  (z-mip ^hash @tas *)
+    =/  all-seeds=(list seed)
+      %-  zing
+      %+  turn  ~(tap z-by sps)
+      |=  [nam=nname sp=spend]
       ?-  -.sp
         %0  ~(tap z-in seeds.+.sp)
         %1  ~(tap z-in seeds.+.sp)
       ==
-    =/  exceeds-size=?
-      %+  lien  seed-list
-      |=  sed=seed
-      =/  data-size=@
-        %-  num-of-leaves:shape
-        %-  ~(rep z-by note-data.sed)
-        |=  [[k=@tas v=*] tree=*]
-        [k v tree]
-      (gth data-size max-size)
-    ?:  exceeds-size  [%.n %v1-note-data-exceeds-max-size]
-    =/  mnote=(unit nnote)  (~(get z-by balance) nam)
+    =/  by-lock-root=(z-mip ^hash @tas *)
+      %+  roll  all-seeds
+      |=  [sed=seed acc=(z-mip ^hash @tas *)]
+      =/  key=hash  lock-root.sed
+      =/  existing=(unit (z-map @tas *))
+        (~(get z-by acc) key)
+      ?~  existing
+        (~(put z-by acc) key note-data.sed)
+      =/  merged=(z-map @tas *)
+        (~(uni z-by u.existing) note-data.sed)
+      (~(put z-by acc) key merged)
+    by-lock-root
+  ::
+  ++  note-data-exceeds-max
+    |=  [sps=form max=@]
+    ^-  ?
+    %+  lien  ~(tap z-by (note-data-by-lock-root sps))
+    |=  [key=hash note-data=(z-map @tas *)]
+    =/  data-size=@
+      %-  num-of-leaves:shape
+      %-  ~(rep z-by note-data)
+      |=  [[k=@tas v=*] tree=*]
+      [k v tree]
+    (gth data-size max)
+  ::
+  ++  validate-with-context
+    |=  $:  balance=(h-map nname nnote)
+            sps=form
+            page-num=page-number
+            max-size=@
+            bythos-phase=page-number
+            ::  first page whose %1 spends bind seeds to their input note
+            parent-hash-phase=page-number
+            fund-minimum=(unit page-number)
+        ==
+    ^-  (reason ~)
+    ?:  (note-data-exceeds-max sps max-size)
+      [%.n %v1-note-data-exceeds-max-size]
+    %+  roll  ~(tap z-by sps)
+    |=  [[nam=nname sp=spend] acc=(reason ~)]
+    ?.  ?=(%.y -.acc)  acc
+    =/  mnote=(unit nnote)  (~(get h-by balance) nam)
     ?~  mnote  [%.n %v1-input-missing]
     =/  note=nnote  u.mnote
     ?-    -.sp
@@ -829,11 +1251,17 @@
       ::  v1 note must back a %1 spend
       ?:  ?=(^ -.note)  [%.n %v1-spend-version-mismatch]
       ?:  !=(%1 version.note)  [%.n %v1-note-version-mismatch]
+      ?.  ?|  (lth page-num parent-hash-phase)
+              (verify-parent-hashes:spend-1 +.sp note)
+          ==
+        [%.n %v1-spend-1-parent-hash-failed]
       =/  ctx=check-context
         :*  page-num
             origin-page.note
             (sig-hash:spend-1 +.sp)
             witness.+.sp
+            bythos-phase
+            fund-minimum
         ==
       ?.  %+  check:check-context  ctx
           (lock-hash:nnote-1 note)
@@ -841,6 +1269,28 @@
       ?.  (check-gifts-and-fee:spend sp note)
         [%.n %v1-spend-1-gifts-failed]
       [%.y ~]
+    ==
+  ::
+  ++  valid-stub-axis
+    |=  [nam=nname sp=spend]
+    ^-  ?
+    ?-  -.sp
+      %0  %.y
+      %1
+        ?:  =(-.nam fund-note-firstname)  %.y
+        =/  sen=spend-1  +.sp
+        =/  proof=lock-merkle-proof  lmp.witness.sen
+        ?@  -.proof  %.y
+        =+  [sc=* ax=@ mp=*]=proof
+        =(1 ax)
+    ==
+  ++  valid-stub-axes
+    |=  sps=form
+    ^-  ?
+    ?@  sps  %.y
+    ?&  (valid-stub-axis n.sps)
+        $(sps l.sps)
+        $(sps r.sps)
     ==
   ++  validate
     |=  =form
@@ -953,7 +1403,7 @@
   ++  hashable
     |=  =form
     ^-  hashable:tip5
-    ?~  form  leaf+form
+    ?@  form  leaf+form
     :+  [(hashable:nname p.n.form) (hashable:input q.n.form)]
       $(form l.form)
     $(form r.form)
@@ -1057,6 +1507,11 @@
           ==
       ==
     --
+  ++  valid-stub-axes
+    |=  raw=form
+    ^-  ?
+    (valid-stub-axes:spends spends.raw)
+  ::
   ++  validate
     |=  =form
     ^-  ?
@@ -1170,9 +1625,13 @@
     ^-  ?
     ?&  (based:lock-merkle-proof lmp.form)
         (based:pkh-signature pkh.form)
+        ::  hax preimage *values* are hashed into the witness (and thus the tx
+        ::  id), so every value's leaves must be valid field atoms or the id
+        ::  hash would assert. Validate values, not only keys, so a malformed
+        ::  preimage is rejected deterministically instead of crashing hashing.
         %-  ~(rep z-by hax.form)
         |=  [[k=^hash v=*] a=?]
-        &(a (based:^hash k))
+        ?&(a (based:^hash k) (based-noun v))
     ==
   ::
   ++  hashable
@@ -1187,7 +1646,7 @@
   ++  hashable-hax
     |=  m=(z-map ^hash *)
     ^-  hashable:tip5
-    ?~  m  leaf+m
+    ?@  m  leaf+m
     :+  [hash+p.n.m (hashable-noun q.n.m)]
         $(m l.m)
     $(m r.m)
@@ -1316,9 +1775,9 @@
       (hashable-v8 q.v16)
     --
   ::
-  ++  build-lock-merkle-proof
+  ++  build-lock-merkle-proof-stub
     |=  [=form leaf-number=@]
-    ^-  lock-merkle-proof
+    ^-  [=spend-condition axis=@ =merk-proof:merkle]
     |^
     ?>  !=(leaf-number 0)
     ::
@@ -1359,19 +1818,36 @@
           $(form 8+p.form, leaf-number leaf-number)
         $(form 8+q.form, leaf-number (sub leaf-number 8))
       ==
-    --  ::+build-lock-merkle-proof
-    ++  from-sig
-      |=  =sig
-      ^-  form
-      =/  hs=(z-set ^hash)
-        %+  roll  ~(tap z-in pubkeys.sig)
-        |=  [pk=schnorr-pubkey acc=(z-set ^hash)]
-        (~(put z-in acc) (hash:schnorr-pubkey pk))
-      [%pkh [m.sig hs]]~
+    --  ::+build-lock-merkle-proof-stub
+  ::
+  ++  build-lock-merkle-proof-full
+    |=  [=form leaf-number=@]
+    ^-  [version=%full =spend-condition axis=@ =merk-proof:merkle]
+      =/  lmp0=[=spend-condition axis=@ =merk-proof:merkle]
+        (build-lock-merkle-proof-stub form leaf-number)
+      [%full spend-condition.lmp0 axis.lmp0 merk-proof.lmp0]
+  ::
+  ++  build-lock-merkle-proof
+    |=  [=form leaf-number=@]
+    ^-  lock-merkle-proof
+    (build-lock-merkle-proof-full form leaf-number)
+  ::
+  ++  from-sig
+    |=  =sig
+    ^-  form
+    =/  hs=(z-set ^hash)
+    %+  roll  ~(tap z-in pubkeys.sig)
+    |=  [pk=schnorr-pubkey acc=(z-set ^hash)]
+    (~(put z-in acc) (hash:schnorr-pubkey pk))
+    [%pkh [m.sig hs]]~
   --
 ::
 ::  $lock-merkle-proof: merkle proof for a branch of a lock script
-++  lock-merkle-proof
+::
+::    stub: legacy / incorrect hashable that does not commit to axis and instead
+::          commits to the standard library hash (stopgap for determinism)
+::    full: corrected hashable that commits to axis as a leaf
+++  lock-merkle-proof-stub
   =<  form
   |%
   +$  form  [=spend-condition axis=@ =merk-proof:merkle]
@@ -1407,14 +1883,13 @@
     |=  =form
     %-  hash-hashable:tip5
     (hashable form)
-  ::  note that the hash comes from the nname and thus must be
-  ::  the hash of the merkle proof, paired with & (see v1-name:nname)
   ::
   ++  check
     |=  [=form parent-firstname=^hash]
     ^-  ?
+    ?~  spend-condition.form  %.n
     ?.  =(1 axis.form)
-      ~>  %slog.[0 'axis must be 1 until a protocol upgrade that properly commits to lmp in witness']
+      ~>  %slog.[0 'stub lmp axis must be 1']
       %.n
     =/  spend-firstname
       (hash-hashable:tip5 [leaf+& hash+root.merk-proof.form])
@@ -1422,9 +1897,176 @@
       ~>  %slog.[0 'spend first name does not match parent note first name']
       %.n
     =/  leaf-hash  (hash:spend-condition spend-condition.form)
-    =/  merk-verified
-      (verify-merk-proof:merkle leaf-hash axis.form merk-proof.form)
-    merk-verified
+    (verify-merk-proof:merkle leaf-hash axis.form merk-proof.form)
+  --
+++  lock-merkle-proof-full
+  =<  form
+  |%
+  +$  form
+    $:  version=%full
+        =spend-condition
+        axis=@
+        =merk-proof:merkle
+    ==
+  ++  based
+    |=  =form
+    ^-  ?
+    ?&  (based:spend-condition spend-condition.form)
+        (^based axis.form)
+        (based:^hash root.merk-proof.form)
+        (levy path.merk-proof.form based:^hash)
+    ==
+  ::
+  ++  hashable
+    |=  =form
+    ^-  hashable:tip5
+    |^
+    :*  leaf+version.form
+        hash+(hash:spend-condition spend-condition.form)
+        leaf+axis.form
+        (hashable-merk-proof merk-proof.form)
+    ==
+    ::
+    ++  hashable-merk-proof
+      |=  =merk-proof:merkle
+      ^-  hashable:tip5
+      :-  hash+root.merk-proof
+      |-  ^-  hashable:tip5
+      ?~  path.merk-proof
+        leaf+~
+      :-  hash+i.path.merk-proof
+      $(path.merk-proof t.path.merk-proof)
+    --
+  ::
+  ++  hash
+    |=  =form
+    %-  hash-hashable:tip5
+    (hashable form)
+  ::
+  ::  A full proof selects a whole condition, either the single lock or
+  ::  a leaf of a tagged balanced OR tree. Paths run from leaf to root;
+  ::  their final sibling must authenticate the arity at that depth.
+  ++  authorization-leaf
+    |=  [axis=@ path=(list ^hash)]
+    ^-  ?
+    ?:  =(axis 1)  %.y
+    =/  arity=@
+      ?:  &((gte axis 6) (lte axis 7))  2
+      ?:  &((gte axis 12) (lte axis 15))  4
+      ?:  &((gte axis 24) (lte axis 31))  8
+      ?:  &((gte axis 48) (lte axis 63))  16
+      0
+    ?:  =(arity 0)  %.n
+    ?~  path  %.n
+    =/  tag=^hash
+      ?+  arity  !!
+        %2   ^~((hash-hashable:tip5 leaf+2))
+        %4   ^~((hash-hashable:tip5 leaf+4))
+        %8   ^~((hash-hashable:tip5 leaf+8))
+        %16  ^~((hash-hashable:tip5 leaf+16))
+      ==
+    |-  ^-  ?
+    ?~  t.path  =(i.path tag)
+    $(path t.path)
+  ::
+  ++  check
+    |=  [=form parent-firstname=^hash]
+    ^-  ?
+    ?~  spend-condition.form  %.n
+    =/  spend-firstname
+      (hash-hashable:tip5 [leaf+& hash+root.merk-proof.form])
+    ?.  =(spend-firstname parent-firstname)
+      ~>  %slog.[0 'spend first name does not match parent note first name']
+      %.n
+    =/  leaf-hash  (hash:spend-condition spend-condition.form)
+    ?&  (verify-merk-proof:merkle leaf-hash axis.form merk-proof.form)
+        (authorization-leaf axis.form path.merk-proof.form)
+    ==
+  --
+++  lock-merkle-proof
+  =<  form
+  |%
+  +$  form
+    $^  [=spend-condition axis=@ =merk-proof:merkle]
+    [version=%full =spend-condition axis=@ =merk-proof:merkle]
+  ::
+  ++  based
+    |=  =form
+    ^-  ?
+    ?:  ?=([%full * * *] form)
+      =+  [ver sc ax mp]=form
+      =/  =spend-condition  sc
+      =/  mp=merk-proof:merkle  mp
+      ?&  (based:^spend-condition spend-condition)
+          (^based ax)
+          (based:^hash root.mp)
+          (levy path.mp based:^hash)
+      ==
+    =+  [sc ax mp]=form
+    =/  =spend-condition  sc
+    =/  mp=merk-proof:merkle  mp
+    ?&  (based:^spend-condition spend-condition)
+        (^based ax)
+        (based:^hash root.mp)
+        (levy path.mp based:^hash)
+    ==
+  ::
+  ++  hashable
+    |=  =form
+    ^-  hashable:tip5
+    |^
+    ?:  ?=([%full * * *] form)
+      =+  [ver sc ax mp]=form
+      =/  =spend-condition  sc
+      =/  mp=merk-proof:merkle  mp
+      :*  leaf+ver
+          hash+(hash:^spend-condition spend-condition)
+          leaf+ax
+          (hashable-merk-proof mp)
+      ==
+    =+  [sc ax mp]=form
+    =/  =spend-condition  sc
+    =/  mp=merk-proof:merkle  mp
+    :+  hash+(hash:^spend-condition spend-condition)
+      hash+(from-b58:^hash '6mhCSwJQDvbkbiPAUNjetJtVoo1VLtEhmEYoU4hmdGd6ep1F6ayaV4A')
+    (hashable-merk-proof mp)
+    ::
+    ++  hashable-merk-proof
+      |=  mp=merk-proof:merkle
+      ^-  hashable:tip5
+      :-  hash+root.mp
+      |-  ^-  hashable:tip5
+      ?~  path.mp
+        leaf+~
+      :-  hash+i.path.mp
+      $(path.mp t.path.mp)
+    --
+  ::
+  ++  hash
+    |=  =form
+    ^-  ^hash
+    %-  hash-hashable:tip5
+    (hashable form)
+  ::
+  ++  check
+    |=  [=form parent-firstname=^hash]
+    ^-  ?
+    ?:  ?=([%full * * *] form)
+      (check:lock-merkle-proof-full form parent-firstname)
+    =+  [sc=* ax=@ mp=*]=form
+    =/  =spend-condition  sc
+    =/  mp=merk-proof:merkle  mp
+    ?~  spend-condition  %.n
+    ?.  =(1 ax)
+      ~>  %slog.[0 'stub lmp axis must be 1']
+      %.n
+    =/  spend-firstname
+      (hash-hashable:tip5 [leaf+& hash+root.mp])
+    ?.  =(spend-firstname parent-firstname)
+      ~>  %slog.[0 'spend first name does not match parent note first name']
+      %.n
+    =/  leaf-hash  (hash:^spend-condition spend-condition)
+    (verify-merk-proof:merkle leaf-hash ax mp)
   --
 ::
 ::  $pkh: pay to public key hash
@@ -1448,7 +2090,7 @@
     ++  hashable-hashes
       |=  hs=(z-set ^hash)
       ^-  hashable:tip5
-      ?~  hs  leaf+hs
+      ?@  hs  leaf+hs
       :+  hash+n.hs
         $(hs l.hs)
       $(hs r.hs)
@@ -1489,7 +2131,7 @@
     based:^hash
   ++  hashable
     |=  =form
-    ?~  form  leaf+~
+    ?@  form  leaf+~
     :*  hash+n.form
         $(form l.form)
         $(form r.form)
@@ -1579,7 +2221,7 @@
     |=  =form
     ^-  hashable:tip5
     |^
-    ?~  form  leaf+form
+    ?@  form  leaf+form
     :+  [hash+p.n.form (hashable-val q.n.form)]
       $(form l.form)
     $(form r.form)
@@ -1613,6 +2255,8 @@
 ::    .since: page height of the note
 ::    .sig-hash: signature to be hashed for a spend
 ::    .witness: witness to spend conditions
+::    .bythos-phase: height at which bythos activates (for full LMP gating)
+:::    .fund-minimum: optional configured recovery maturity at spending height
 ++  check-context
   =<  form
   |%
@@ -1621,22 +2265,90 @@
         since=page-number
         sig-hash=hash
         =witness
+        bythos-phase=page-number
+        fund-minimum=(unit page-number)
     ==
   ::
   ++  check
     |=  [=form lock=hash]
     ^-  ?
+    ::  Protocol-fund notes (014-aletheia) committed an unsatisfiable lock:
+    ::  +make-name:coinbase wrapped +protocol-fund-address (itself the lock-root of a
+    ::  3-of-4 multisig) as a single %pkh value, so the literal on-chain lock
+    ::  demands a signature from a key whose hash equals a *lock-root* -- which
+    ::  no one holds. Every such note shares one first-name (+fund-note-
+    ::  firstname); recover spendability by routing it to the true multisig
+    ::  check. See /scripts/generate-fund-note-name.hoon.
+    ?:  =(lock fund-note-firstname)
+      (check-fund-lock protocol-fund-address form)
+    =/  bythos-ok=?
+      ?:  ?=([%full * * *] lmp.witness.form)
+        (gte now.form bythos-phase.form)
+      %.y
+    =/  sc=spend-condition
+      ?:  ?=([%full * * *] lmp.witness.form)
+        =+  [ver sc ax mp]=lmp.witness.form
+        sc
+      =+  [sc ax mp]=lmp.witness.form
+      sc
     ?&
+    ::  gate full proofs until bythos activation
+      bythos-ok
     ::  check the merkle proof for the lock script
       (check:lock-merkle-proof lmp.witness.form lock)
     ::  check each primitive
-      %+  levy  spend-condition.lmp.witness.form
+      %+  levy  sc
       |=  p=lock-primitive
       ^-  ?
       ?-  -.p
         %tim  (check:tim +.p form)
         %hax  (check:hax +.p form)
         %pkh  (check:pkh +.p form)
+        %brn  %|
+      ==
+    ==
+  ::
+  ++  check-fund-lock
+    |=  [target=hash =form]
+    ^-  ?
+    ?&
+      ?~  fund-minimum.form  %.y
+      (gte now.form (add since.form u.fund-minimum.form))
+      (check-multisig-lock target form)
+    ==
+  ::
+  ::  +check-multisig-lock: spend rule for a note whose committed lock is an
+  ::  unsatisfiable %pkh wrapper around a lock-root (the protocol-fund case --
+  ::  see +fund-note-firstname). Rather than the note's own (broken) merkle
+  ::  root, trust is re-derived from `target`: the spender reveals, via the
+  ::  witness LMP's spend-condition field, the real spend-condition whose
+  ::  +hash:lock equals `target`. Collision resistance means only the exact
+  ::  intended spend-condition passes that bind; we then require its primitives
+  ::  (the m-of-n %pkh) to be satisfied by the witness over the spend's
+  ::  sig-hash. The merkle proof is deliberately bypassed. Generic over
+  ::  `target` so the spend mechanism is testable with non-production keys;
+  ::  production passes +protocol-fund-address.
+  ++  check-multisig-lock
+    |=  [target=hash =form]
+    ^-  ?
+    =/  sc=spend-condition
+      ?:  ?=([%full * * *] lmp.witness.form)
+        =+  [ver msc ax mp]=lmp.witness.form
+        msc
+      =+  [msc ax mp]=lmp.witness.form
+      msc
+    ?~  sc  %.n
+    ?&
+    ::  the revealed spend-condition must BE the spend-condition `target` commits
+      =(target (hash:lock sc))
+    ::  ...and the witness must satisfy it (e.g. 3 of the 4 fund signatures)
+      %+  levy  `spend-condition`sc
+      |=  p=lock-primitive
+      ^-  ?
+      ?-  -.p
+        %pkh  (check:pkh +.p form)
+        %tim  (check:tim +.p form)
+        %hax  (check:hax +.p form)
         %brn  %|
       ==
     ==
@@ -1720,6 +2432,7 @@
             %=  note.child
               assets  new-assets
               name    (new-v1:nname [lock-root.sed src])
+              note-data  (~(uni z-by note-data.note.child) note-data.sed)
             ==
           (~(put z-by acc) key updated-child)
         =/  single=seeds  (~(put z-in *seeds) sed)

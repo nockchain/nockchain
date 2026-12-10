@@ -1,0 +1,29 @@
+[package]
+name = "nockchain-types"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+alloy = { workspace = true }
+anyhow = { workspace = true }
+bs58 = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+ibig = { workspace = true }
+nockapp = { workspace = true }
+nockchain-math = { workspace = true }
+nockvm = { workspace = true }
+nockvm_macros = { workspace = true }
+noun-serde = { workspace = true }
+num-bigint.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+quickcheck = { workspace = true }
+
+[lints]
+workspace = true

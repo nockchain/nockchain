@@ -34,54 +34,175 @@
           nonce=noun-digest:tip5
           pow-len=@
       ==
+  ::
+      $:  version=%3
+          header=noun-digest:tip5
+          nonce=noun-digest:tip5
+          pow-len=@
+      ==
+  ::
+      $:  version=%5
+          header=noun-digest:tip5
+          nonce=noun-digest:tip5
+          pow-len=@
+      ==
   ==
 ::
 +$  prove-result  (each =proof err=prove-err)
-+$  prove-err     $%([%too-big heights=(list @)])
++$  prove-err     $%([%too-big heights=(list @)] [%invalid-stream ~])
 +$  prover-output    [=proof deep-codeword=fpoly]
++$  proof-snapshot
+  $:  format=@
+      ext=codeword-commitments
+      =proof
+      num-tables=@
+      base=codeword-commitments
+      tables=(list table-mary)
+      chals-rd1=(list belt)
+      s=*
+      f=*
+      return=fock-return
+      heights=(list @)
+      num-extra-constraints=@
+      version=proof-version
+      constraint-map=(map @ constraints)
+      count-map=(map @ constraint-counts)
+  ==
+:::
++$  proof-stream-range
+  $:  start=@
+      end=(unit @)
+  ==
+:::
++$  proof-stream-context
+  $:  total=@
+      digest=noun-digest:tip5
+  ==
+:::
++$  proof-stream-window
+  $:  format=@
+      version=proof-version
+      range=proof-stream-range
+      objects=proof-objects
+      context=proof-stream-context
+  ==
+:::
++$  proof-stream-window-result
+  (each =proof-stream-window err=prove-err)
+:::
+::
++$  proof-work
+  $:  ext=codeword-commitments
+      =proof
+      num-tables=@
+      base=codeword-commitments
+      tables=(list table-dat)
+      chals-rd1=(list belt)
+      heights=(list @)
+      fri-domain-len=@
+      num-extra-constraints=@
+  ==
+::
+::
+::  Keep version construction and hardened-polynomial preparation outside the
+::  large +prove-door core. Besides making the invariants reusable, this avoids
+::  growing +generate-proof's subject axes past the native compiler's current
+::  64-bit axis representation.
+++  empty-proof-for-version
+  |=  version=proof-version
+  ^-  proof
+  ?-  version
+    %0  [%0 ~ ~ 0]
+    %1  [%1 ~ ~ 0]
+    %2  [%2 ~ ~ 0]
+    %3  [%3 ~ ~ 0]
+    %4  ~|(%zk-prover-cannot-generate-v4-ai-proof !!)
+    %5  [%5 ~ ~ 0]
+  ==
+::
+++  prepare-extra-composition-poly
+  |=  $:  version=proof-version
+          heights=(list @)
+          constraint-map=(map @ constraints)
+          extra=bpoly
+      ==
+  ^-  bpoly
+  ?.  ?=(?(%3 %5) version)  extra
+  =/  canonical  (bpcan extra)
+  =/  extra-dp  (degree-processing heights constraint-map %.y)
+  ?>  (lte len.canonical (add 1 fri-deg-bound.extra-dp))
+  ?>  ~(cank bop canonical)
+  canonical
+::
+++  evaluate-puzzle
+  |=  [header=noun-digest:tip5 nonce=noun-digest:tip5 pow-len=@]
+  ^-  [s=* f=* prod=* return=fock-return]
+  =/  [s=* f=*]  (puzzle-nock header nonce pow-len)
+  =/  [prod=* return=fock-return]  (fink:fock [s f])
+  [s f prod return]
+::
+++  puzzle-proof-data
+  |=  [header=noun-digest:tip5 nonce=noun-digest:tip5 pow-len=@]
+  ^-  proof-data
+  =/  [s=* f=* prod=* return=fock-return]
+    (evaluate-puzzle header nonce pow-len)
+  [%puzzle header nonce pow-len prod]
+::
 ::
 ::  +prove: prove the Nock computation [s f]
 ++  prove
   ~/  %prove
   |=  prover-input
   ^-  prove-result
-  =/  [s=* f=*]  (puzzle-nock header nonce pow-len)
-  =/  [prod=* return=fock-return]  (fink:fock [s f])
+  =/  [s=* f=* prod=* return=fock-return]
+    (evaluate-puzzle header nonce pow-len)
   =/  nock-common=_nock-common-v0-v1
     ?-  version
       %0  nock-common-v0-v1
       %1  nock-common-v0-v1
       %2  nock-common-v2
+      %3  nock-common-v2
+      %5  nock-common-v2
     ==
   =/  compute-funcs=table-funcs
     ?-  version
       %0  funcs:compute-table-v0-v1
       %1  funcs:compute-table-v0-v1
       %2  funcs:compute-table-v2
+      %3  funcs:compute-table-v2
+      %5  funcs:compute-table-v2
     ==
   =/  compute-common=static-table-common
     ?-  version
       %0  static:common:compute-table-v0-v1
       %1  static:common:compute-table-v0-v1
       %2  static:common:compute-table-v2
+      %3  static:common:compute-table-v2
+      %5  static:common:compute-table-v2
     ==
   =/  memory-funcs=table-funcs
     ?-  version
       %0  funcs:memory-table-v0-v1
       %1  funcs:memory-table-v0-v1
       %2  funcs:memory-table-v2
+      %3  funcs:memory-table-v2
+      %5  funcs:memory-table-v2
     ==
   =/  memory-common=static-table-common
     ?-  version
       %0  static:common:memory-table-v0-v1
       %1  static:common:memory-table-v0-v1
       %2  static:common:memory-table-v2
+      %3  static:common:memory-table-v2
+      %5  static:common:memory-table-v2
     ==
   =/  pre=preprocess-data
     ?-  version
       %0  p.pre-0-1.prep.stark-config
       %1  p.pre-0-1.prep.stark-config
       %2  p.pre-2.prep.stark-config
+      %3  p.pre-2.prep.stark-config
+      %5  p.pre-2.prep.stark-config
     ==
   %-  %~  generate-proof
         prove-door
@@ -94,6 +215,146 @@
         ==
   [version header nonce pow-len s f prod return]
 ::
+++  snapshot
+  ~/  %snapshot
+  |=  prover-input
+  ^-  proof-snapshot
+  =/  [s=* f=* prod=* return=fock-return]
+    (evaluate-puzzle header nonce pow-len)
+  =/  nock-common=_nock-common-v0-v1
+    ?-  version
+      %0  nock-common-v0-v1
+      %1  nock-common-v0-v1
+      %2  nock-common-v2
+      %3  nock-common-v2
+      %5  nock-common-v2
+    ==
+  =/  compute-funcs=table-funcs
+    ?-  version
+      %0  funcs:compute-table-v0-v1
+      %1  funcs:compute-table-v0-v1
+      %2  funcs:compute-table-v2
+      %3  funcs:compute-table-v2
+      %5  funcs:compute-table-v2
+    ==
+  =/  compute-common=static-table-common
+    ?-  version
+      %0  static:common:compute-table-v0-v1
+      %1  static:common:compute-table-v0-v1
+      %2  static:common:compute-table-v2
+      %3  static:common:compute-table-v2
+      %5  static:common:compute-table-v2
+    ==
+  =/  memory-funcs=table-funcs
+    ?-  version
+      %0  funcs:memory-table-v0-v1
+      %1  funcs:memory-table-v0-v1
+      %2  funcs:memory-table-v2
+      %3  funcs:memory-table-v2
+      %5  funcs:memory-table-v2
+    ==
+  =/  memory-common=static-table-common
+    ?-  version
+      %0  static:common:memory-table-v0-v1
+      %1  static:common:memory-table-v0-v1
+      %2  static:common:memory-table-v2
+      %3  static:common:memory-table-v2
+      %5  static:common:memory-table-v2
+    ==
+  =/  pre=preprocess-data
+    ?-  version
+      %0  p.pre-0-1.prep.stark-config
+      %1  p.pre-0-1.prep.stark-config
+      %2  p.pre-2.prep.stark-config
+      %3  p.pre-2.prep.stark-config
+      %5  p.pre-2.prep.stark-config
+    ==
+  %-  %~  make-proof-snapshot
+        prove-door
+      :*  nock-common
+          compute-funcs
+          compute-common
+          memory-funcs
+          memory-common
+          pre
+        ==
+  [version header nonce pow-len s f prod return]
+::
+::
+++  make-proof-stream-window
+  |=  [input=prover-input range=proof-stream-range]
+  ^-  proof-stream-window-result
+  =/  res=prove-result  (prove input)
+  ?-  -.res
+    %|  [%| p.res]
+    %&  [%& (stream-window p.res range)]
+  ==
+::
+:::
+++  assemble-proof-stream
+  |=  windows=(list proof-stream-window)
+  ^-  prove-result
+  ?~  windows  [%| [%invalid-stream ~]]
+  =/  first=proof-stream-window  i.windows
+  ?.  =(format.first 0)  [%| [%invalid-stream ~]]
+  =/  ctx=proof-stream-context  context.first
+  =/  version=proof-version  version.first
+  =/  expected=@  0
+  =/  objects=proof-objects  ~
+  =/  remaining=(list proof-stream-window)  windows
+  |-  ^-  prove-result
+  ?~  remaining
+    ?.  =(expected total.ctx)  [%| [%invalid-stream ~]]
+    =/  proof=proof
+      ?-  version
+        %0  [%0 objects ~ 0]
+        %1  [%1 objects ~ 0]
+        %2  [%2 objects ~ 0]
+        %3  [%3 objects ~ 0]
+        %4  ~|(%zk-prover-cannot-generate-v4-ai-proof !!)
+        %5  [%5 objects ~ 0]
+      ==
+    ?.  =(digest.ctx (hash-proof proof))  [%| [%invalid-stream ~]]
+    [%& proof]
+  =/  win=proof-stream-window  i.remaining
+  ?.  =(format.win 0)  [%| [%invalid-stream ~]]
+  ?.  =(version.win version)  [%| [%invalid-stream ~]]
+  ?.  =(context.win ctx)  [%| [%invalid-stream ~]]
+  ?.  =(start.range.win expected)  [%| [%invalid-stream ~]]
+  =/  end=@  ?~(end.range.win total.ctx u.end.range.win)
+  ?.  =(end (add start.range.win (lent objects.win)))  [%| [%invalid-stream ~]]
+  $(remaining t.remaining, expected end, objects (weld objects objects.win))
+:::
+++  assemble-proof-continuation
+  |=  [snapshot=proof-snapshot context=proof-stream-context windows=(list proof-stream-window)]
+  ^-  prove-result
+  ?.  =(format.snapshot 0)  [%| [%invalid-stream ~]]
+  =/  p=proof  proof.snapshot
+  =/  prefix-len=@  (lent objects.p)
+  =/  prefix=proof-stream-window
+    :*  0
+        version.snapshot
+        [0 (some prefix-len)]
+        objects.p
+        context
+    ==
+  (assemble-proof-stream [prefix windows])
+::
+++  stream-window
+  |=  [p=proof range=proof-stream-range]
+  ^-  proof-stream-window
+  =/  total=@  (lent objects.p)
+  =/  end=@  ?~(end.range total u.end.range)
+  ?>  ?&  (lte start.range end)
+          (lte end total)
+      ==
+  =/  count=@  (sub end start.range)
+  :*  0
+      version.p
+      range
+      (scag count (slag start.range objects.p))
+      [total (hash-proof p)]
+  ==
 ++  prove-door
   ~/  %prove-door
   |_  $:  nock-common=_nock-common-v0-v1
@@ -103,6 +364,109 @@
           memory-common=static-table-common
           pre=preprocess-data
       ==
+  ::
+  ++  make-proof-snapshot
+    |=  $:  version=proof-version
+            header=noun-digest:tip5
+            nonce=noun-digest:tip5
+            pow-len=@
+            s=*
+            f=*
+            prod=*
+            return=fock-return
+        ==
+    ^-  proof-snapshot
+    =/  work=proof-work  (make-proof-work +<)
+    :*  0
+        ext.work
+        proof.work
+        num-tables.work
+        base.work
+        (turn tables.work |=(t=table-dat p.t))
+        chals-rd1.work
+        s
+        f
+        return
+        heights.work
+        num-extra-constraints.work
+        version
+        constraint-map.pre
+        count-map.pre
+    ==
+  ::
+  ++  make-proof-work
+    |=  $:  version=proof-version
+            header=noun-digest:tip5
+            nonce=noun-digest:tip5
+            pow-len=@
+            s=*
+            f=*
+            prod=*
+            return=fock-return
+        ==
+    ^-  proof-work
+    =/  proof=proof  (empty-proof-for-version version)
+    =.  proof  (~(push proof-stream proof) [%puzzle header nonce pow-len prod])
+    =/  tables=(list table-dat)
+      (build-table-dats return)
+    =/  num-tables  (lent tables)
+    =/  heights=(list @)
+      %+  turn  tables
+      |=  t=table-dat
+      =/  len  len.array.p.p.t
+      ?:(=(len 0) 0 (bex (xeb (dec len))))
+    =.  proof  (~(push proof-stream proof) [%heights heights])
+    =/  clc  ~(. calc heights cd.pre)
+    =*  fri-domain-len=@  init-domain-len:fri:clc
+    =/  [base-marys=(list mary) width=@]
+      %^  spin  tables
+        0
+      |=([t=table-dat width=@] [p.p.t (add width base-width.p.t)])
+    =/  base=codeword-commitments
+      (compute-codeword-commitments base-marys fri-domain-len width)
+    =.  proof  (~(push proof-stream proof) [%m-root h.q.merk-heap.base])
+    =/  rng  ~(prover-fiat-shamir proof-stream proof)
+    =^  chals-rd1=(list belt)  rng  (belts:rng num-chals-rd1:chal)
+    =/  table-exts=(list table-mary)
+      %+  turn  tables
+      |=  t=table-dat
+      ^-  table-mary
+      (extend:q.t p.t chals-rd1 return)
+    =.  tables
+      %+  turn
+      (zip-up tables table-exts)
+      |=  [t=table-dat ext=table-mary]
+      ^-  table-dat
+      :_  [q.t r.t]
+      (weld-exts:tlib p.t ext)
+    =/  [ext-marys=(list mary) width=@]
+      %^  spin  table-exts
+        0
+      |=([t=table-mary width=@] [p.t (add width ext-width.t)])
+    =/  ext=codeword-commitments
+      (compute-codeword-commitments ext-marys fri-domain-len width)
+    =/  num-extra-constraints=@
+      %+  roll  (range num-tables)
+      |=  [i=@ acc=@]
+      =/  cs  (~(got by count-map.pre) i)
+      ;:  add
+        acc
+        boundary.cs
+        row.cs
+        transition.cs
+        terminal.cs
+        extra.cs
+      ==
+    :*  ext
+        proof
+        num-tables
+        base
+        tables
+        chals-rd1
+        heights
+        fri-domain-len
+        num-extra-constraints
+    ==
   ::
   :: generate-proof is the main body of the prover.
   ++  generate-proof
@@ -118,94 +482,22 @@
             return=fock-return
         ==
     ^-  prove-result
-    =|  =proof  ::  the proof stream
-    =.  proof  (~(push proof-stream proof) [%puzzle header nonce pow-len prod])
-    ::
-    ::  build tables
-    ::~&  %building-tables
-    =/  tables=(list table-dat)
-      (build-table-dats return)
-    ::
-    ::  check that the tables have correct base width. Comment this out for production.
-    ::?:  %+  levy  tables
-    ::    |=  t=table-dat
-    ::    !=(step.p.p.t base-width.p.t)
-    ::  ~&  %widths-mismatch
-    ::  ~|("prove: mismatch between table full widths and actual widths" !!)
-    ::
-    =/  num-tables  (lent tables)
-    =/  table-names  (turn tables |=(t=table-dat name.p.t))
-    =/  heights=(list @)
-      %+  turn  tables
-      |=  t=table-dat
-      =/  len  len.array.p.p.t
-      ?:(=(len 0) 0 (bex (xeb (dec len))))
-    ::~&  heights+heights
-    ::
-    =.  proof  (~(push proof-stream proof) [%heights heights])
-    ::
+    =/  original-version=proof-version  version
+    =/  work=proof-work
+      (make-proof-work [version header nonce pow-len s f prod return])
+    =/  proof  proof.work
+    =/  tables  tables.work
+    =/  num-tables  num-tables.work
+    =/  heights  heights.work
+    =/  fri-domain-len  fri-domain-len.work
     =/  clc  ~(. calc heights cd.pre)
-    =*  num-colinearity-tests=@  num-colinearity-tests:fri:clc
-    =*  fri-domain-len=@  init-domain-len:fri:clc
-    ::
-    ::  convert the base columns to marys, this is a temporary preprocessing step until
-    ::  we change the table struct to contain a mary rather than a (list fpoly)
-    ::
-    ::  think of each mary as a list of the table's rows
-    =/  [base-marys=(list mary) width=@]
-      %^  spin  tables
-        0
-      |=([t=table-dat width=@] [p.p.t (add width base-width.p.t)])
-    =/  base=codeword-commitments
-      (compute-codeword-commitments base-marys fri-domain-len width)
-    =.  proof  (~(push proof-stream proof) [%m-root h.q.merk-heap.base])
-    ::
-    ::  generate first round of randomness
-    =/  rng  ~(prover-fiat-shamir proof-stream proof)
-    ::
-    ::  get coefficients for table extensions, extend tables
-    ::  round one challenges: a, b, c, ..., α
-    =^  chals-rd1=(list belt)  rng  (belts:rng num-chals-rd1:chal)
-    ::
-    ::  extension columns: list or mary? probably should be a list
-    ::
-    ::  build extension columns
-    =/  table-exts=(list table-mary)
-      %+  turn  tables
-      |=  t=table-dat
-      ^-  table-mary
-      (extend:q.t p.t chals-rd1 return)
-    =.  tables
-      %+  turn
-      (zip-up tables table-exts)
-      |=  [t=table-dat ext=table-mary]
-      ^-  table-dat
-      :_  [q.t r.t]
-      (weld-exts:tlib p.t ext)
-    ::
-    ::  check that the tables have correct num of ext cols. Comment this out for production.
-    ::
-    ::?:  %+  levy  (zip-up tables table-exts)
-        ::|=  [table=table-dat ext=table-mary]
-        ::!=(step.p.ext ext-width.p.table)
-      ::~&  %widths-mismatch
-      ::~|("prove: mismatch between table ext widths and actual ext widths" !!)
-    ::~&  %ext-cols
-    ::
-    ::  convert the ext columns to marys
-    ::
-    ::  think of each mary as a list of the table's rows
-    =/  [ext-marys=(list mary) width=@]
-      %^  spin  table-exts
-        0
-      |=([t=table-mary width=@] [p.t (add width ext-width.t)])
-    ::
-    =/  ext=codeword-commitments
-      (compute-codeword-commitments ext-marys fri-domain-len width)
+    =/  base  base.work
+    =/  ext  ext.work
+    =/  chals-rd1  chals-rd1.work
     =.  proof  (~(push proof-stream proof) [%m-root h.q.merk-heap.ext])
     ::
     ::  reseed the rng
-    =.  rng  ~(prover-fiat-shamir proof-stream proof)
+    =/  rng  ~(prover-fiat-shamir proof-stream proof)
     ::
     ::  get coefficients for table extensions, extend tables
     ::  round two challenges: β, z
@@ -395,6 +687,9 @@
           dyn-list
           %.y
       ==
+    =.  extra-composition-poly
+      %-  prepare-extra-composition-poly
+      [original-version heights constraint-map.pre extra-composition-poly]
     =.  proof
       (~(push proof-stream proof) [%poly extra-composition-poly])
     =.  rng  ~(prover-fiat-shamir proof-stream proof)
@@ -543,24 +838,58 @@
     ::
     ::  compute weights used in linear combination of deep polynomial. These
     ::  are from the extension field.
+    =/  num-base-deep-weights=@
+      (add (mul 4 total-cols) max-constraint-degree)
+    =/  num-deep-weights=@
+      ?:  ?=(?(%3 %5) original-version)
+        (add num-base-deep-weights total-cols)
+      num-base-deep-weights
     =^  deep-weights=fpoly  rng
       =^  felt-list  rng
         %-  felts:rng
-        (add (mul 4 total-cols) max-constraint-degree)
+        num-deep-weights
       [(init-fpoly felt-list) rng]
     =/  all-evals  (~(weld fop trace-evaluations) extra-trace-evaluations)
     ::~&  %computing-deep-poly
     =/  deep-poly=fpoly
-      %-  compute-deep
-      :*  trace-polys
-          all-evals
-          composition-pieces-fpoly
-          composition-piece-evaluations
-          deep-weights
-          omicrons-fpoly
-          deep-challenge
-          extra-comp-eval-point
-      ==
+      =/  base-deep-poly=fpoly
+        %-  compute-deep
+        :*  trace-polys
+            all-evals
+            composition-pieces-fpoly
+            composition-piece-evaluations
+            deep-weights
+            omicrons-fpoly
+            deep-challenge
+            extra-comp-eval-point
+        ==
+      ?.  ?=(?(%3 %5) original-version)
+        base-deep-poly
+      ::  Hardened ZK versions batch every trace column against its declared
+      ::  table degree. An honest table-height-h column has degree <h, so
+      ::  X^(H-h)*T(X) has degree <H. Adding a multiple of X^h-1 reaches
+      ::  degree H and is rejected by the existing strict FRI bound.
+      =/  trace-degree-weights=fpoly
+        (~(slag fop deep-weights) num-base-deep-weights)
+      =/  [trace-degree-poly=fpoly weight-idx=@]
+        %^  zip-roll  (range (lent heights))  trace-polys
+        |=  [[table-idx=@ polys=mary] acc=_zero-fpoly weight-idx=@]
+        =/  height=@  (snag table-idx heights)
+        =/  degree-shift=@  (sub max-height height)
+        =/  [table-poly=fpoly weight-idx=@]
+          %+  roll  (range len.array.polys)
+          |=  [column-idx=@ acc=_zero-fpoly weight-idx=_weight-idx]
+          =/  poly=fpoly
+            (bpoly-to-fpoly (~(snag-as-bpoly ave polys) column-idx))
+          =/  normalized=fpoly
+            %-  ~(weld fop (init-fpoly (reap degree-shift (lift 0))))
+            (fpscal (~(snag fop trace-degree-weights) weight-idx) poly)
+          :_  +(weight-idx)
+          (fpadd acc normalized)
+        :_  weight-idx
+        (fpadd acc table-poly)
+      ?>  =(weight-idx total-cols)
+      (fpadd base-deep-poly trace-degree-poly)
     ::
     ::  create DEEP codeword and push to proof
     ::~&  %computing-deep-codeword
@@ -619,6 +948,9 @@
       %0  [%& %0 objects.proof ~ 0]
       %1  [%& %1 objects.proof ~ 0]
       %2  [%& %2 objects.proof ~ 0]
+      %3  [%& %3 objects.proof ~ 0]
+      %4  ~|(%zk-prover-cannot-generate-v4-ai-proof !!)
+      %5  [%& %5 objects.proof ~ 0]
     ==
   ::
   ::
