@@ -565,7 +565,10 @@ struct Cli {
     test: bool,
 }
 
-const BLACKLISTED_DIRS: &[&str] = &["packages", "node_modules", ".git", "target"];
+// `compiler-errors` holds Hoon fixtures that fail to compile on purpose
+// (hoon/tests/compiler-errors); hoon/tests/BUILD.bazel leaves them out too.
+const BLACKLISTED_DIRS: &[&str] =
+    &["packages", "node_modules", ".git", "target", "compiler-errors"];
 const VALID_EXTENSIONS: &[&str] =
     &["jock", "hoon", "txt", "jam", "html", "css", "js", "jpg", "png", "gif"];
 

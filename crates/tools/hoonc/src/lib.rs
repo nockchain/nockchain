@@ -898,7 +898,10 @@ pub async fn initialize_hoonc_(
     .await
 }
 
-const BLACKLISTED_DIRS: &[&str] = &["packages", "node_modules", ".git", "target"];
+// `compiler-errors` holds Hoon fixtures that fail to compile on purpose
+// (hoon/tests/compiler-errors); hoon/tests/BUILD.bazel leaves them out too.
+const BLACKLISTED_DIRS: &[&str] =
+    &["packages", "node_modules", ".git", "target", "compiler-errors"];
 
 pub fn is_valid_file_or_dir(entry: &DirEntry) -> bool {
     let metadata = entry.metadata().unwrap_or_else(|_| {
@@ -1073,6 +1076,25 @@ mod tests {
         let targets = super::build_parse_targets(&entry, &deps_dir).expect("parse targets");
         assert!(targets.iter().any(|target| target == "/tests/entry.hoon"));
         assert!(targets.iter().any(|target| target == "/tests/alias.hoon"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn dependency_walk_skips_compiler_error_fixtures() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let deps_dir = temp_dir.path().join("deps");
+        let fixtures = deps_dir.join("tests").join("compiler-errors");
+        fs::create_dir_all(&fixtures).expect("fixtures dir");
+        fs::write(deps_dir.join("tests").join("kept.hoon"), ":: kept").expect("kept file");
+        fs::write(fixtures.join("bad.hoon"), "+(a").expect("fixture file");
+
+        let walked: Vec<_> = walkdir::WalkDir::new(&deps_dir)
+            .into_iter()
+            .filter_entry(super::is_valid_file_or_dir)
+            .map(|entry| entry.expect("entry").path().to_path_buf())
+            .collect();
+        assert!(walked.iter().any(|p| p.ends_with("tests/kept.hoon")));
+        assert!(!walked.iter().any(|p| p.starts_with(&fixtures)));
     }
 
     #[test]
