@@ -531,15 +531,14 @@
   ::    derives the i-th child from the master key. for hardened keys,
   ::    (bex 31) should be already added to `i`.
   ::
+  ::    returns the ancestry-bearing core and stored coils with the same material version.
   ++  derive-child
     |=  i=@u
-    ^-  (set coil:wt)
+    ^-  [child-core=_(from-private:s10 *keyc:s10) derived-keys=(set coil:wt)]
     ?:  (gte i (bex 32))
       ~|("Child index {<i>} out of range. Child indices are capped to values between [0, 2^32)" !!)
     ?~  active-master.state
       ~|("No master keys available for derivation" !!)
-    =;  coils=(list coil:wt)
-      (silt coils)
     =/  hardened  (gte i (bex 31))
     ::
     ::  Grab the prv master key if it exists (cold wallet)
@@ -549,10 +548,15 @@
         ~(master get %prv)
       ~(master get %pub)
     =/  keyc=keyc:s10  ~(keyc get:coil:wt parent)
+    ?>  |(!hardened ?=(%prv -.key.parent))
+    =/  child-core
+      ?:  ?=(%prv -.key.parent)
+        (derive:s10 keyc %prv i)
+      (derive:s10 keyc %pub i)
+    =/  coils=(list coil:wt)
     ?:  hardened
-      ?>  ?=(%prv -.key.parent)
       ::
-      =>  (derive:s10 keyc %prv i)
+      =>  child-core
       ?:  =(%1 +..)
         :~  [%1 [%prv private-key] `@ux`chain-code]
             [%1 [%pub public-key] `@ux`chain-code]
@@ -567,7 +571,7 @@
     ?-    -.key.parent
      ::  if the parent is a private key, we can derive the unhardened prv and pub child
         %prv
-      =>  [(derive:s10 keyc %prv i) version=ver.keyc]
+      =>  [child-core version=ver.keyc]
       ?:  =(%1 version)
         :~  [%1 [%prv private-key] `@ux`chain-code]
             [%1 [%pub public-key] `@ux`chain-code]
@@ -578,11 +582,15 @@
     ::
      ::  if the parent is a public key, we can only derive the unhardened pub child
         %pub
-      =>  [(derive:s10 keyc %pub i) version=ver.keyc]
+      =>  [child-core version=ver.keyc]
       ?:  =(%1 version)
         ~[[%1 [%pub public-key] `@ux`chain-code]]
       ~[[%0 [%pub public-key] `@ux`chain-code]]
     ==
+    =/  child-coil=coil:wt  (snag 0 coils)
+    ?>  (levy coils |=(=coil:wt =(-.coil -.child-coil)))
+    ::  Reconstruct ancestry without changing the stored child material version.
+    [child-core(ver -.child-coil) (silt coils)]
   -- ::vault
   ::
   ++  display
@@ -900,6 +908,23 @@
         |=  note=nnote-1:v1:transact
         (^note note (lock-data note-data.note) %.n)
     ::
+      ++  lock-metadata-first-name
+        |=  data=lock-metadata:wt
+        ^-  hash:transact
+        =?  data  ?=(^ -.data)
+          [%1 %lock data]
+        ?>  ?=(@ -.data)
+        ?-    -.+.data
+            %lock
+          (first:nname:transact (hash:lock:transact lock.data))
+            %lock-root
+          (first:nname:transact root.data)
+            %bridge-deposit
+          (first:nname:transact root.data)
+            %bridge-withdrawal
+          (first:nname:transact root.data)
+        ==
+    ::
       ++  note-from-output
         ~/  %disp-nfo
         |=  $:  note=nnote-1:v1:transact
@@ -909,6 +934,11 @@
         =/  lock-info=@t
           ?~  metadata
             (lock-data note-data.note)
+          ?.  =((lock-metadata-first-name u.metadata) -.name.note)
+            ;:  (cury cat 3)
+                '\0a  - WARNING: output lock metadata does not match committed first-name: '
+                (to-b58:hash:transact -.name.note)
+            ==
           (lock-metadata u.metadata)
         (^note note lock-info %.y)
     ::
