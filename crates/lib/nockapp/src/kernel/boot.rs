@@ -1727,6 +1727,47 @@ INSERT INTO events (
 
     #[tokio::test(flavor = "current_thread")]
     #[cfg_attr(miri, ignore)]
+    async fn idempotent_noop_poke_does_not_grow_durable_event_log() {
+        let temp = TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("idempotent-noop-dedup");
+
+        let mut app = setup_test_app(&data_dir).await;
+        poke_inc(&app).await;
+        assert_eq!(app.kernel.serf.event_number.load(Ordering::SeqCst), 1);
+
+        // Send a state-preserving no-op poke (command/timer on test-ker) five times.
+        for _ in 0..5 {
+            let mut slab = NounSlab::new();
+            let cause = T(&mut slab, &[D(tas!(b"command")), D(tas!(b"timer")), D(0)]);
+            slab.set_root(cause);
+            app.kernel
+                .poke(SystemWire.to_wire(), slab)
+                .await
+                .expect("noop poke should succeed");
+        }
+
+        assert_eq!(
+            app.kernel.serf.event_number.load(Ordering::SeqCst),
+            1,
+            "state-preserving no-op pokes must not advance event_num or append durable event rows"
+        );
+        let mut event_log = crate::event_log::EventLog::open(crate::event_log::EventLogConfig {
+            path: data_dir.join("event-log.sqlite3"),
+        })
+        .expect("open event log");
+        let replayed = event_log.replay_events_after(0).expect("read events");
+        assert_eq!(
+            replayed.len(),
+            1,
+            "durable SQLite event log must not grow on idempotent state-unchanged pokes"
+        );
+
+        stop_app(&mut app).await;
+        drop(app);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
     async fn falls_back_from_manifest_only_corruption() {
         let temp = TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("manifest-only-fallback");
