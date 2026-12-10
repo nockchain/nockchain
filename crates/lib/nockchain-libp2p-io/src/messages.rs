@@ -31,6 +31,9 @@ const HEARD_ELDERS_MAX_IDS: usize = 24;
 /// amplification before the decoder allocates an attacker-selected number of
 /// nodes.
 pub(crate) const NETWORK_CUE_MAX_NODES: usize = 1_000_000;
+/// Maximum logical tree depth permitted for inbound P2P jammed nouns before
+/// handing them to the Hoon kernel's pre-validation mold clam.
+pub(crate) const NETWORK_CUE_MAX_DEPTH: usize = 2_048;
 
 /// Additional heap budget for decoded container elements. Byte strings and
 /// string contents remain bounded by the codec's 10 MB wire limit; this budget
@@ -258,8 +261,11 @@ impl NockchainFact {
 
     pub fn from_message_bytes(message: &[u8]) -> Result<Self, NockAppError> {
         let mut slab = NounSlab::new();
-        let noun =
-            slab.cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
+        let noun = slab.cue_into_with_limits(
+            Bytes::copy_from_slice(message),
+            NETWORK_CUE_MAX_NODES,
+            NETWORK_CUE_MAX_DEPTH,
+        )?;
         slab.set_root(noun);
         Self::from_rooted_message_slab(slab)
     }
@@ -526,16 +532,22 @@ pub(crate) fn decode_request_item_message(
     message: &[u8],
 ) -> Result<NockchainDataRequest, NockAppError> {
     let mut request_slab: NounSlab = NounSlab::new();
-    let request_noun = request_slab
-        .cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
+    let request_noun = request_slab.cue_into_with_limits(
+        Bytes::copy_from_slice(message),
+        NETWORK_CUE_MAX_NODES,
+        NETWORK_CUE_MAX_DEPTH,
+    )?;
     let space = request_slab.noun_space();
     NockchainDataRequest::from_noun(request_noun, &space)
 }
 
 pub(crate) fn request_slab_from_message(message: &[u8]) -> Result<NounSlab, NockAppError> {
     let mut request_slab = NounSlab::new();
-    let request_noun = request_slab
-        .cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
+    let request_noun = request_slab.cue_into_with_limits(
+        Bytes::copy_from_slice(message),
+        NETWORK_CUE_MAX_NODES,
+        NETWORK_CUE_MAX_DEPTH,
+    )?;
     request_slab.set_root(request_noun);
     Ok(request_slab)
 }
@@ -1941,5 +1953,33 @@ mod tests {
     fn test_heard_block_range_envelope_rejects_empty_blocks() {
         let empty = ResponseEnvelope::heard_block_range_with_txs(Vec::new());
         assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn from_message_bytes_rejects_deep_degenerate_ztree_payload() {
+        let mut slab: NounSlab = NounSlab::new();
+        // Build a 4,000-level deep degenerate ztree-like spine [leaf [0 next]]
+        // (~8,000 cell depth, well under 1M nodes, ~25 KB jammed).
+        let shared_leaf = T(&mut slab, &[D(1), D(2), D(3), D(4), D(5)]);
+        let mut tree = D(0);
+        for _ in 0..4_000 {
+            let children = T(&mut slab, &[D(0), tree]);
+            tree = T(&mut slab, &[shared_leaf, children]);
+        }
+        let tx_id = T(&mut slab, &[D(11), D(12), D(13), D(14), D(15)]);
+        let raw_tx = T(&mut slab, &[D(1), tx_id, tree]);
+        let heard_tx_tag = super::make_tas(&mut slab, "heard-tx").as_noun();
+        let data = T(&mut slab, &[heard_tx_tag, raw_tx]);
+        slab.set_root(data);
+        let bytes = slab.jam();
+
+        assert!(
+            NockchainFact::from_message_bytes(bytes.as_ref()).is_err(),
+            "network fact decode must reject deeply nested payloads before kernel mold clamming"
+        );
+        assert!(
+            super::request_slab_from_message(bytes.as_ref()).is_err(),
+            "network request decode must reject deeply nested payloads before kernel mold clamming"
+        );
     }
 }
