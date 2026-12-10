@@ -823,6 +823,15 @@ pub async fn persist_commit_nock_deposits_requests(
     nonce_epoch: &NonceEpochConfig,
 ) -> Result<u64, BridgeError> {
     requests.retain(|req| {
+        if req.recipient == EthAddress::ZERO {
+            tracing::warn!(
+                target: "bridge.propose",
+                block_height = req.block_height,
+                tx_id = %req.tx_id.to_base58(),
+                "deposit has zero EVM recipient address, skipping CDC insert"
+            );
+            return false;
+        }
         if nonce_epoch.is_before_start_key(req.block_height, &req.tx_id) {
             tracing::warn!(
                 target: "bridge.propose",
@@ -1768,5 +1777,51 @@ mod tests {
             check_deposit_log_against_chain_nonce_prefix_with_last_nonce(5, deposit_log, epoch)
                 .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn persist_commit_nock_deposits_skips_zero_recipient_without_claiming_nonce() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("deposit-log.sqlite");
+        let log = DepositLog::open(path).await.expect("open deposit log");
+        let epoch = NonceEpochConfig {
+            base: 0,
+            start_height: 10,
+            start_tx_id: None,
+        };
+
+        let zero_req = NockDepositRequestKernelData {
+            tx_id: tip5(1, 0, 0, 0, 0),
+            name: Name::new(tip5(10, 0, 0, 0, 0), tip5(11, 0, 0, 0, 0)),
+            recipient: EthAddress::ZERO,
+            amount: 100_000,
+            block_height: 10,
+            as_of: tip5(9, 9, 9, 9, 9),
+        };
+        let honest_req = NockDepositRequestKernelData {
+            tx_id: tip5(2, 0, 0, 0, 0),
+            name: Name::new(tip5(12, 0, 0, 0, 0), tip5(13, 0, 0, 0, 0)),
+            recipient: addr(0x22),
+            amount: 200_000,
+            block_height: 10,
+            as_of: tip5(9, 9, 9, 9, 9),
+        };
+
+        let inserted =
+            persist_commit_nock_deposits_requests(vec![zero_req, honest_req.clone()], &log, &epoch)
+                .await
+                .expect("persist must succeed");
+        assert_eq!(inserted, 1, "zero-address recipient must not claim a nonce");
+        let snapshot = log
+            .snapshot(
+                &epoch,
+                DepositLogView {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .expect("deposit log snapshot");
+        assert_eq!(snapshot.total_count, 1);
     }
 }

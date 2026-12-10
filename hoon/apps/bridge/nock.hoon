@@ -450,8 +450,11 @@
     %-  mole
     |.
     =+  deposit-data=;;(bridge-deposit-data bridge-data)
-    ::  convert from based representation to raw EVM address
-    (based-to-evm-address addr.deposit-data)
+    ::  convert from based representation to raw EVM address and enforce
+    ::  non-zero 20-byte (160-bit) EVM address bounds.
+    =/  addr=evm-address  (based-to-evm-address addr.deposit-data)
+    ?>  ?&((gth addr 0) (lte (met 3 addr) 20))
+    addr
   ::
   ::    +credit-entries: credit each %bridge entry with its own seeds, and
   ::    find the one that qualifies
