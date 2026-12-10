@@ -1,8 +1,7 @@
 //! Arena-indexed, hash-consed Nock formula DAG.
 //!
-//! Unlike the historical `Rc<Formula>` shadow, this representation is designed
-//! to be the compiler's live formula value. Every child edge is a compact
-//! [`FormulaId`], structurally equal nodes share one ID, and a formula is
+//! This is the compiler's live formula representation. Every child edge is a
+//! compact [`FormulaId`], structurally equal nodes share one ID, and a formula is
 //! materialized into the compile slab at most once. Quoted constants and hint
 //! clues remain opaque leaves: importing `[1 constant]` never walks the
 //! potentially large constant noun.
@@ -19,10 +18,12 @@ use smallvec::SmallVec;
 
 use super::leaf::Leaf;
 use crate::errors::{CompilerError, Result};
+use crate::native::identity::*;
 use crate::native::noun::noun_pair;
 
 /// Compile-local identity of one canonical Nock formula node.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct FormulaId(pub(crate) u32);
 
 /// Arbitrary-precision Nock axis.
@@ -105,7 +106,7 @@ enum FormulaNode {
         body: FormulaId,
     },
     Op {
-        code: u8,
+        code: NockOpcode,
         args: SmallVec<[FormulaId; 2]>,
     },
 }
@@ -120,8 +121,8 @@ struct FormulaEntry {
 #[derive(Default)]
 pub struct FormulaArena {
     entries: Vec<FormulaEntry>,
-    buckets: HashMap<u64, Vec<FormulaId>>,
-    imported_by_raw: HashMap<u64, FormulaId>,
+    buckets: HashMap<NodeHash, Vec<FormulaId>>,
+    imported_by_raw: HashMap<NounIdentity, FormulaId>,
     pub requested: u64,
     pub hits: u64,
     pub imports: u64,
@@ -151,7 +152,7 @@ impl FormulaArena {
         self.requested += 1;
         let mut hasher = DefaultHasher::new();
         node.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = NodeHash(hasher.finish());
         if let Some(bucket) = self.buckets.get(&hash) {
             if let Some(id) = bucket
                 .iter()
@@ -228,19 +229,37 @@ impl FormulaArena {
         })
     }
 
-    pub fn op(&mut self, code: u8, args: &[FormulaId]) -> FormulaId {
+    /// Construct an opcode formula from existing argument IDs.
+    ///
+    /// ```
+    /// use honk::native::ir::formula_dag::FormulaArena;
+    /// use nockapp::noun::slab::NounSlab;
+    /// use nockvm::noun::{NounAllocator, D, T};
+    ///
+    /// let mut arena = FormulaArena::new();
+    /// let subject = arena.slot_u64(1);
+    /// let query = arena.slot_u64(2);
+    /// let built = arena.op(13u8.into(), &[subject, query]);
+    ///
+    /// let mut slab: NounSlab = NounSlab::new();
+    /// let subject = T(&mut slab, &[D(0), D(1)]);
+    /// let query = T(&mut slab, &[D(0), D(2)]);
+    /// let formula = T(&mut slab, &[D(13), subject, query]);
+    /// assert_eq!(arena.import(formula, &slab.noun_space()).expect("valid formula"), built);
+    /// ```
+    pub fn op(&mut self, code: NockOpcode, args: &[FormulaId]) -> FormulaId {
         self.intern(FormulaNode::Op {
             code,
             args: SmallVec::from_slice(args),
         })
     }
 
-    /// Import a legacy formula noun once. Quoted constants and hint clues are
+    /// Import a formula noun once. Quoted constants and hint clues are
     /// opaque leaves, so this is proportional to formula structure rather than
     /// to the data embedded in it.
     pub fn import(&mut self, noun: Noun, space: &NounSpace) -> Result<FormulaId> {
         if !noun.is_direct() {
-            let raw = unsafe { noun.as_raw() };
+            let raw = NounIdentity::of(noun);
             if let Some(id) = self.imported_by_raw.get(&raw).copied() {
                 return Ok(id);
             }
@@ -277,13 +296,13 @@ impl FormulaArena {
                     FormulaNode::Eval(self.import(subject, space)?, self.import(formula, space)?)
                 }
                 3 | 4 => FormulaNode::Op {
-                    code: op as u8,
+                    code: NockOpcode(op as u8),
                     args: smallvec::smallvec![self.import(tail, space)?],
                 },
                 5 | 7 | 8 | 12 | 13 => {
                     let (left, right) = pair(tail)?;
                     FormulaNode::Op {
-                        code: op as u8,
+                        code: NockOpcode(op as u8),
                         args: smallvec::smallvec![
                             self.import(left, space)?,
                             self.import(right, space)?
@@ -325,13 +344,12 @@ impl FormulaArena {
                 _ => FormulaNode::Raw(Leaf::from_noun_raw(noun, space)),
             })
         })();
-        // `%hand` deliberately admits extension and malformed formulas. Treat
-        // anything outside the canonical shape as an opaque leaf rather than
-        // rejecting source the historical noun compiler accepted.
+        // `%hand` admits extension and malformed formulas. Anything outside the
+        // canonical shape becomes an opaque leaf rather than an error.
         let node = decoded.unwrap_or_else(|_| FormulaNode::Raw(Leaf::from_noun_raw(noun, space)));
         let id = self.intern_with_materialized(node, Some(noun));
         if !noun.is_direct() {
-            self.imported_by_raw.insert(unsafe { noun.as_raw() }, id);
+            self.imported_by_raw.insert(NounIdentity::of(noun), id);
         }
         Ok(id)
     }
@@ -404,12 +422,12 @@ impl FormulaArena {
             FormulaNode::Op { code, args } => match args.as_slice() {
                 [arg] => {
                     let arg = self.materialize(*arg, slab);
-                    T(slab, &[D(u64::from(code)), arg])
+                    T(slab, &[D(u64::from(code.0)), arg])
                 }
                 [left, right] => {
                     let left = self.materialize(*left, slab);
                     let right = self.materialize(*right, slab);
-                    T(slab, &[D(u64::from(code)), left, right])
+                    T(slab, &[D(u64::from(code.0)), left, right])
                 }
                 _ => unreachable!("native formula opcodes have arity one or two"),
             },
@@ -509,18 +527,18 @@ impl FormulaArena {
                         }
                     }
                 }
-                return self.op(7, &[mal, buz]);
+                return self.op(NockOpcode::COMPOSE, &[mal, buz]);
             }
         }
         if let FormulaNode::Cell(head, tail) = self.entry(mal).node {
             if self.slot_axis(tail).is_some_and(Axis::is_one) {
-                return self.op(8, &[head, buz]);
+                return self.op(NockOpcode::PUSH, &[head, buz]);
             }
         }
         if self.slot_axis(buz).is_some_and(Axis::is_one) {
             return mal;
         }
-        self.op(7, &[mal, buz])
+        self.op(NockOpcode::COMPOSE, &[mal, buz])
     }
 
     /// `++cond`, preserving constant-folding order.
@@ -630,8 +648,8 @@ mod tests {
         let mut arena = FormulaArena::new();
         let one_a = arena.slot_u64(1);
         let one_b = arena.slot_u64(1);
-        let composed_a = arena.op(7, &[one_a, one_b]);
-        let composed_b = arena.op(7, &[one_b, one_a]);
+        let composed_a = arena.op(NockOpcode::COMPOSE, &[one_a, one_b]);
+        let composed_b = arena.op(NockOpcode::COMPOSE, &[one_b, one_a]);
         assert_eq!(one_a, one_b);
         assert_eq!(composed_a, composed_b);
         assert_eq!(arena.distinct(), 2);
@@ -641,8 +659,8 @@ mod tests {
     #[test]
     fn import_preserves_noncanonical_hand_formula_as_opaque() {
         let mut slab = NounSlab::new();
-        // `%hand`'s historical AST encoder uses this noncanonical `%10`
-        // shape. It is source data we must preserve, not reject or reinterpret.
+        // `%hand` source can carry this noncanonical `%10` shape. Import must
+        // preserve it, not reject or reinterpret it.
         let core = T(&mut slab, &[D(0), D(1)]);
         let noun = T(&mut slab, &[D(10), D(2), core]);
         let mut arena = FormulaArena::new();
