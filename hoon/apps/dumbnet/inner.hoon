@@ -2029,14 +2029,12 @@
           ~>  %slog.[0 'do-born: Requesting genesis block']
           :_  k
           [%request %block %by-height *page-number:t]~
-        :: yes, so get height N of heaviest block and request the block
-        :: of height N+1
-        :: Also emit %seen for the heaviest block so our cache can start to update
+        ::  Seed the driver's accepted frontier before requesting its next height.
         =/  height=page-number:t
-          +(~(height get:local-page:t (~(got h-by blocks.c.k) u.heaviest-block.c.k)))
+          ~(height get:local-page:t (~(got h-by blocks.c.k) u.heaviest-block.c.k))
         =/  born-effects=(list effect:dk)
-          :~  [%request %block %by-height height]
-              [%seen %block u.heaviest-block.c.k `height]
+          :~  [%seen %block u.heaviest-block.c.k `height]
+              [%request %block %by-height +(height)]
           ==
         =/  k=kernel-state:dk  k
         =^  mine-effects=(list effect:dk)  k

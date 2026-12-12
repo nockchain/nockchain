@@ -650,9 +650,9 @@
     !>([%.n %proof-version-invalid])
   !>((validate-page-with-txs:con pag))
 ::
-++  zoe-genesis-chain
+++  zoe-cold-born
   |=  strict=?
-  ^-  _nockchain:h
+  ^-  [(list effect:h) _nockchain:h]
   =/  selected-constants=blockchain-constants:tx-engine
     ?:(strict constants(check-pow-flag %.y) constants)
   =/  chain=_nockchain:h  nockchain:h
@@ -661,8 +661,13 @@
   =^  effects  chain  (pok:h [%command %btc-data ~] chain)
   =^  effects  chain
     (pok:h [%command %set-genesis-seal 0 default-genesis-seal:h] chain)
-  =^  effects  chain  (pok:h [%command %born ~] chain)
-  chain
+  (pok:h [%command %born ~] chain)
+::
+++  zoe-genesis-chain
+  |=  strict=?
+  ^-  _nockchain:h
+  =/  born  (zoe-cold-born strict)
+  +.born
 ::
 ++  zoe-wrong-version-genesis-page
   ^-  page:t
@@ -694,23 +699,47 @@
     |.((pok:h [%fact %0 %heard-block v1-page] chain))
   ~
 ::
-++  test-zoe-genesis-intake-accepts-check-disabled-fakenet-test-page
+++  zoe-check-disabled-genesis-page
+  ^-  page:t
   =/  base-page=page:t  default-genesis-page:h
   =.  base-page
     ?^  -.base-page
       base-page(pow mock-pow:h)
     base-page(pow mock-pow:h)
   =/  digest=block-id:t  (compute-digest:page:t base-page)
-  =.  base-page
-    ?^  -.base-page
-      base-page(digest digest)
+  ?^  -.base-page
     base-page(digest digest)
+  base-page(digest digest)
+::
+++  test-zoe-genesis-intake-accepts-check-disabled-fakenet-test-page
+  =/  base-page=page:t  zoe-check-disabled-genesis-page
   =/  chain=_nockchain:h  (zoe-genesis-chain %.n)
   =^  effects=(list effect:h)  chain
     (pok:h [%fact %0 %heard-block base-page] chain)
   %+  expect-eq
     !>(`~(digest get:page:t base-page))
   !>(heaviest-block.c.internal.outer.chain)
+::
+++  test-warm-born-seeds-accepted-frontier
+  =/  [cold=(list effect:h) chain=_nockchain:h]  (zoe-cold-born %.n)
+  =/  genesis=page:t  zoe-check-disabled-genesis-page
+  =^  effects=(list effect:h)  chain
+    (pok:h [%fact %0 %heard-block genesis] chain)
+  =/  tip=page:t  (make-empty-page:h genesis)
+  =^  effects  chain  (pok:h [%fact %0 %heard-block tip] chain)
+  =/  bid=block-id:t  ~(digest get:page:t tip)
+  ~|  %fixture-tip-not-accepted
+  ?>  =(`bid heaviest-block.c.internal.outer.chain)
+  =^  warm=(list effect:h)  chain  (pok:h [%command %born ~] chain)
+  =/  expected-cold=(list effect:h)  [%request %block %by-height 0]~
+  =/  expected-warm=(list effect:h)
+    :~  [%seen %block bid `1]
+        [%request %block %by-height 2]
+    ==
+  ;:  weld
+    (expect-eq !>(expected-cold) !>(cold))
+    (expect-eq !>(expected-warm) !>(warm))
+  ==
 ::
 ++  test-zoe-genesis-intake-rejects-missing-production-proof
   =/  base-page=page:t  default-genesis-page:h
