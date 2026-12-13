@@ -1524,6 +1524,18 @@
       ^-  [(list effect:dk) kernel-state:dk]
       ~>  %slog.[0 'heard-tx: Received raw transaction']
       ::
+      ::  a peer re-gossiping a tx we already hold, byte for byte, is
+      ::  answered here, before the based/compute-id/validate checks below,
+      ::  which take tens of seconds for a heavy tx. A different body under the
+      ::  same claimed id and local grpc re-submissions take the full path.
+      =/  held-id=tx-id:t  ~(id get:raw-tx:t raw)
+      ?:  ?&  !(local-tx-submission wir)
+              =(`raw (get-raw-tx:con held-id))
+          ==
+        ~>  %slog.[1 (cat 3 'heard-tx: Transaction id already seen: ' (to-b58:hash:t held-id))]
+        :_  k
+        [%seen %tx held-id]~
+      ::
       ::  check if the raw-tx contents are in base field
       ?.  (based:raw-tx:t raw)
         :_  k
