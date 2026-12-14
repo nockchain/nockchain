@@ -883,12 +883,20 @@ mod term_tests {
         let right = node(vec![1], 4, last, D(0));
         let fork = node(vec![3], 5, left, right);
         let root = node(vec![2], u64::MAX, malformed, fork);
+        // At the longest observed length, distinguish keys that differ
+        // only in the last word and retain the final zero coefficient.
+        let final_key = node(vec![1, 2, 3, 4, 5, 6, 7], 0, D(0), D(0));
+        let near_key = node(vec![1, 2, 3, 4, 5, 6, 8], 9, malformed, final_key);
+        let repeated = node(vec![1, 2, 3, 4, 5, 6, 7], 2, near_key, D(0));
         let space = stack.noun_space();
-        for map in [D(0), leaf, left, right, fork, malformed, root] {
+        for map in [D(0), leaf, left, right, fork, malformed, root, repeated] {
             let owned = MPMega::try_from(map, &space).expect("owned map");
             let borrowed = MPMegaSlice::try_from(map, &space).expect("borrowed map");
             assert!(borrowed.iter().eq(owned.to_slice().iter()));
         }
+        let map = MPMegaSlice::try_from(repeated, &space).expect("long keys");
+        let actual: Vec<_> = map.iter().map(|(key, v)| (key[6], v)).collect();
+        assert_eq!(actual, [(Belt(7), Belt(0)), (Belt(8), Belt(9))]);
     }
 
     #[test]

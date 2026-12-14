@@ -25,9 +25,10 @@ impl<'a> Iterator for HoonList<'a> {
                     option_env!("GIT_SHA")
                 )
             });
-            let tail = cell.tail().noun();
+            let (head, tail) = cell.head_tail();
+            let tail = tail.noun();
             self.next = if tail.is_cell() { Some(tail) } else { None };
-            cell.head().noun()
+            head.noun()
         })
     }
 }
@@ -114,37 +115,21 @@ impl<'a> HoonMap<'a> {
         }
     }
 
+    #[inline]
     pub fn try_from(n: NounHandle<'a>) -> std::result::Result<Self, nockvm::noun::Error> {
-        if n.is_cell() {
-            let cell = n.as_cell().unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            });
-            HoonMap::try_from_cell(cell)
-        } else {
-            not_cell()
-        }
+        Self::try_from_cell(n.as_cell()?)
     }
 
+    #[inline]
     pub fn try_from_cell(c: CellHandle<'a>) -> std::result::Result<Self, nockvm::noun::Error> {
-        let tail = c.tail();
-        if let Ok(cell_tail) = tail.as_cell() {
-            let left = cell_tail.head().noun();
-            let right = cell_tail.tail().noun();
-
-            Ok(Self {
-                node: c.head().noun(),
-                left: left.is_cell().then_some(left),
-                right: right.is_cell().then_some(right),
-                space: c.space(),
-            })
-        } else {
-            not_cell()
-        }
+        let (node, tail) = c.head_tail();
+        let (left, right) = tail.as_cell()?.head_tail();
+        Ok(Self {
+            node: node.noun(),
+            left: left.is_cell().then(|| left.noun()),
+            right: right.is_cell().then(|| right.noun()),
+            space: c.space(),
+        })
     }
 }
 #[derive(Clone)]
@@ -174,9 +159,6 @@ impl<'a> Iterator for HoonMapIter<'a> {
         None
     }
 }
-fn not_cell<T>() -> core::result::Result<T, nockvm::noun::Error> {
-    Err(nockvm::noun::Error::NotCell)
-}
 
 impl<'a> HoonMapIter<'a> {
     pub fn new(n: &'a NounHandle) -> Self {
@@ -204,22 +186,22 @@ impl<'a> HoonMapIter<'a> {
 pub fn collect_zmap_entries_strict<'a>(
     root: &NounHandle<'a>,
 ) -> std::result::Result<Vec<NounHandle<'a>>, nockvm::noun::Error> {
-    let space = root.space();
     let mut out: Vec<NounHandle<'a>> = Vec::new();
     let mut stack: Vec<NounHandle<'a>> = vec![*root];
     while let Some(noun) = stack.pop() {
         if !noun.is_cell() {
             // A non-cell subtree is only valid as the empty-map marker `~` (0).
             if noun.as_atom()?.as_u64()? != 0 {
-                return not_cell();
+                return Err(nockvm::noun::Error::NotCell);
             }
             continue;
         }
         let cell = noun.as_cell()?;
-        let children = cell.tail().as_cell()?;
-        stack.push(children.tail().noun().in_space(space));
-        stack.push(children.head().noun().in_space(space));
-        out.push(cell.head().noun().in_space(space));
+        let (entry, children) = cell.head_tail();
+        let (left, right) = children.as_cell()?.head_tail();
+        stack.push(right);
+        stack.push(left);
+        out.push(entry);
     }
     Ok(out)
 }
