@@ -385,11 +385,21 @@ pub(crate) fn verify_snapshot(
         "snapshot verify stage done: validate_cold_offset"
     );
 
-    let structure_stats = match mode {
-        SnapshotVerifyMode::Fast => None,
-        SnapshotVerifyMode::Full => {
+    let structure_stats = match (mode, manifest.structure_blake3) {
+        (SnapshotVerifyMode::Fast, _) => None,
+        (SnapshotVerifyMode::Full, None) => {
             let stage_start = Instant::now();
-            let stats = verify_structure(&mut reader, &manifest)?;
+            validate_graph(&mut reader, manifest.kernel_root_raw)?;
+            debug!(
+                event_num = manifest.event_num,
+                elapsed_ms = duration_ms(stage_start.elapsed()),
+                "snapshot verify stage done: validate_graph"
+            );
+            None
+        }
+        (SnapshotVerifyMode::Full, Some(expected)) => {
+            let stage_start = Instant::now();
+            let stats = verify_structure(&mut reader, manifest.kernel_root_raw, expected)?;
             debug!(
                 mode = ?mode,
                 event_num = manifest.event_num,
@@ -865,13 +875,45 @@ fn validate_cold_offset(
     Ok(())
 }
 
+// The used-range digest already covers every atom byte. Without a jam digest,
+// only cell edges and indirect atom extents need walking. Mark cells only:
+// an indirect reference to the same offset must still validate its own header.
+fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), SnapshotVerifyError> {
+    // Allocate one bitmap page per touched 256 KiB, not per declared file size.
+    let mut seen = HashMap::<u64, Box<[u64; 512]>>::new();
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        match classify_pma_noun(raw)? {
+            PmaRawNounKind::Direct(_) => {}
+            PmaRawNounKind::Indirect { offset } => {
+                reader.indirect_atom_bits(offset.words())?;
+            }
+            PmaRawNounKind::Cell { offset } => {
+                let word = offset.words();
+                let page = seen.entry(word >> 15).or_insert_with(|| Box::new([0; 512]));
+                let slot = &mut page[((word >> 6) & 511) as usize];
+                let mask = 1 << (word % 64);
+                if *slot & mask != 0 {
+                    continue;
+                }
+                *slot |= mask;
+                let (head, tail) = reader.read_cell(word)?;
+                stack.push(tail);
+                stack.push(head);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_structure(
     reader: &mut PmaDirectReader,
-    manifest: &SnapshotManifest,
+    root: u64,
+    expected: HashBytes,
 ) -> Result<JamStreamStats, SnapshotVerifyError> {
-    let mut writer = StructureBitWriter::new(manifest.structure_blake3.is_some());
+    let mut writer = StructureBitWriter::new();
     let mut backrefs: HashMap<u64, usize> = HashMap::new();
-    let mut stack = vec![manifest.kernel_root_raw];
+    let mut stack = vec![root];
 
     while let Some(noun_raw) = stack.pop() {
         let kind = classify_pma_noun(noun_raw)?;
@@ -918,12 +960,9 @@ fn verify_structure(
         }
     }
 
-    let (stats, actual_hash) = writer.finish();
-    if let Some(expected) = manifest.structure_blake3 {
-        let actual = actual_hash.expect("structure hash requested");
-        if actual != expected {
-            return Err(SnapshotVerifyError::StructureHashMismatch { expected, actual });
-        }
+    let (stats, actual) = writer.finish();
+    if actual != expected {
+        return Err(SnapshotVerifyError::StructureHashMismatch { expected, actual });
     }
     Ok(stats)
 }
@@ -1028,16 +1067,16 @@ fn current_time_ms() -> Result<i64, io::Error> {
 }
 
 struct StructureBitWriter {
-    hasher: Option<Hasher>,
+    hasher: Hasher,
     current_byte: u8,
     current_bits: u8,
     bit_len: usize,
 }
 
 impl StructureBitWriter {
-    fn new(hash_output: bool) -> Self {
+    fn new() -> Self {
         Self {
-            hasher: hash_output.then(Hasher::new),
+            hasher: Hasher::new(),
             current_byte: 0,
             current_bits: 0,
             bit_len: 0,
@@ -1049,9 +1088,7 @@ impl StructureBitWriter {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if let Some(hasher) = self.hasher.as_mut() {
-            hasher.update(bytes);
-        }
+        self.hasher.update(bytes);
     }
 
     fn push_zero_bytes(&mut self, mut count: usize) {
@@ -1114,19 +1151,15 @@ impl StructureBitWriter {
         }
     }
 
-    fn finish(mut self) -> (JamStreamStats, Option<HashBytes>) {
+    fn finish(mut self) -> (JamStreamStats, HashBytes) {
         self.flush_current_byte();
         let byte_len = self.bit_len.div_ceil(8);
-        let hash = self
-            .hasher
-            .take()
-            .map(|hasher| *hasher.finalize().as_bytes());
         (
             JamStreamStats {
                 bit_len: self.bit_len,
                 byte_len,
             },
-            hash,
+            *self.hasher.finalize().as_bytes(),
         )
     }
 }
@@ -1451,7 +1484,26 @@ mod tests {
             verify_snapshot(&manifest_path, &pma_path, SnapshotVerifyMode::Full).expect("verify");
         assert_eq!(verification.manifest, manifest);
         assert_eq!(verification.file_metadata.alloc_words, manifest.alloc_words);
-        assert!(verification.structure_stats.is_some());
+        assert!(verification.structure_stats.is_none());
+    }
+
+    #[test]
+    fn full_verification_enforces_declared_structure_digest() {
+        let (_sandbox, pma_path, manifest_path, mut manifest, _) = build_test_snapshot();
+        manifest.structure_blake3 = Some([0; OUT_LEN]);
+        manifest.checksum = manifest.compute_checksum().expect("checksum");
+        manifest.write_to_path(&manifest_path).expect("manifest");
+        let err = verify_snapshot(&manifest_path, &pma_path, SnapshotVerifyMode::Full)
+            .expect_err("incorrect structure digest");
+        let SnapshotVerifyError::StructureHashMismatch { actual, .. } = err else {
+            panic!("unexpected verification error: {err:?}");
+        };
+        manifest.structure_blake3 = Some(actual);
+        manifest.checksum = manifest.compute_checksum().expect("checksum");
+        manifest.write_to_path(&manifest_path).expect("manifest");
+        let verified =
+            verify_snapshot(&manifest_path, &pma_path, SnapshotVerifyMode::Full).expect("verify");
+        assert!(verified.structure_stats.is_some());
     }
 
     #[test]
@@ -1466,6 +1518,58 @@ mod tests {
         let err = verify_snapshot(&manifest_path, &pma_path, SnapshotVerifyMode::Fast)
             .expect_err("mismatch");
         assert!(matches!(err, SnapshotVerifyError::UsedHashMismatch { .. }));
+    }
+
+    #[test]
+    fn graph_walk_validates_shared_cells_across_bitmap_pages() {
+        use nockvm::noun::{Cell, IndirectAtom};
+
+        let dir = TempDir::new().expect("tempdir");
+        let pma_path = dir.path().join("graph.pma");
+        let root = Cell::from_offset_words(PmaOffsetWords::from_words(0));
+        // SAFETY: only inspecting offset tags, never dereferencing a pointer.
+        let cell = unsafe { root.as_noun().as_raw() };
+        let end = 1 << 15;
+        let mut words = vec![0u64; end + 3];
+        words[1] = cell + end as u64;
+        words[2] = words[1];
+        let walk = |words: &[u64]| {
+            let mut file = io::BufWriter::new(File::create(&pma_path).expect("create graph"));
+            for word in words {
+                file.write_all(&word.to_ne_bytes()).expect("write graph");
+            }
+            file.flush().expect("flush graph");
+            let len = words.len() as u64;
+            let mut reader = PmaDirectReader::from_path(
+                &pma_path,
+                len,
+                len,
+                PmaDirectJamConfig {
+                    require_direct_io: false,
+                    ..Default::default()
+                },
+            )
+            .expect("reader");
+            validate_graph(&mut reader, cell)
+        };
+        walk(&words).expect("valid sharing");
+        words[end + 2] = u64::MAX;
+        assert!(matches!(walk(&words), Err(SnapshotVerifyError::Direct(_))));
+        words[end + 2] = cell + words.len() as u64;
+        assert!(matches!(walk(&words), Err(SnapshotVerifyError::Direct(_))));
+        words[end + 2] = 42;
+        let atom = IndirectAtom::from_offset_words(PmaOffsetWords::from_words(end as u64));
+        // SAFETY: only copying the tagged offset into the test graph.
+        words[2] = unsafe { atom.as_noun().as_raw() };
+        words[end + 1] = 1;
+        walk(&words).expect("valid indirect extent");
+        words[end + 1] = 2;
+        assert!(matches!(
+            walk(&words),
+            Err(SnapshotVerifyError::Direct(
+                PmaDirectJamError::IndirectSizeOutOfBounds { .. }
+            ))
+        ));
     }
 
     #[test]
