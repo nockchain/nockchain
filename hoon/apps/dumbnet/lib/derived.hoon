@@ -16,7 +16,7 @@
   =/  heaviest-page=page:t
     ?:  =(~ heaviest-block.c)
       pag  :: genesis block
-    (to-page:local-page:t (~(got h-by blocks.c) (need heaviest-block.c)))
+    (to-page-no-pow:local-page:t (~(got h-by blocks.c) (need heaviest-block.c)))
   =/  next-parent=block-id:t    ~(digest get:page:t heaviest-page)
   =/  next-height=page-number:t  ~(height get:page:t heaviest-page)
   ::  must precede the walk, which returns at the first height that agrees

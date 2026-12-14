@@ -121,6 +121,11 @@
       ?^  -.form  height.form
       height.form
     ::
+    ++  timestamp
+      ^-  @
+      ?^  -.form  timestamp.form
+      timestamp.form
+    ::
     ++  digest
       ^-  block-id
       ?^  -.form  digest.form

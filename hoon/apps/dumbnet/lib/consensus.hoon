@@ -815,7 +815,7 @@
     %.y
   ?.  ai-target-valid
     [%.n %ai-pow-target-outside-minable-domain]
-  =/  par=page:t  (to-page:local-page:t (~(got h-by blocks.c) ~(parent get:page:t pag)))
+  =/  par=page:t  (to-page-no-pow:local-page:t (~(got h-by blocks.c) ~(parent get:page:t pag)))
   ::  this is already checked in +heard-block but is done here again
   ::  to avoid a footgun
   ?.  (check-digest:page:t pag)
@@ -1126,8 +1126,7 @@
     ?:  =(*page-number:t cur-height)
       (median:t prev-timestamps)
     =/  cur=local-page:t  (~(got h-by blocks.c) cur-bid)
-    =/  cur-page=page:t  (to-page:local-page:t cur)
-    =/  next-timestamps  [~(timestamp get:page:t cur-page) prev-timestamps]
+    =/  next-timestamps  [~(timestamp get:local-page:t cur) prev-timestamps]
     ?:  =(*page-number:t ~(height get:local-page:t cur))
       (median:t next-timestamps)
     =.  cur-height  ~(height get:local-page:t cur)
@@ -1262,8 +1261,7 @@
   ?~  retain
     ~
   ?~  heaviest-block.c  ~
-  =/  pag=page:t  (to-page:local-page:t (~(got h-by blocks.c) u.heaviest-block.c))
-  =/  height  ~(height get:page:t pag)
+  =/  height  ~(height get:local-page:t (~(got h-by blocks.c) u.heaviest-block.c))
   ?:  (lth height u.retain)
     ~
   =/  min-height  (sub height u.retain)
