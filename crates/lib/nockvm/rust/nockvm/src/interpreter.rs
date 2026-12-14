@@ -1795,59 +1795,38 @@ fn edit_with_space(
 
     let mut res = patch;
     let mut dest: *mut Noun = &mut res;
+    let mut descend = |descend_tail: bool| {
+        let (head, tail) = tree.as_cell().ok()?.head_tail(space);
+        // SAFETY: dest is res or the unfilled child of a fresh stack cell.
+        // Copy the sibling and leave the chosen child for the next step or patch.
+        unsafe {
+            let (cell, cellmem) = Cell::new_raw_mut(stack);
+            *dest = cell.as_noun();
+            if descend_tail {
+                (*cellmem).head = head;
+                dest = &raw mut (*cellmem).tail;
+                tree = tail;
+            } else {
+                (*cellmem).tail = tail;
+                dest = &raw mut (*cellmem).head;
+                tree = head;
+            }
+        }
+        Some(())
+    };
 
     match edit_axis.as_either() {
         Left(direct) => {
             // Axis 0 is not a valid edit axis (mirrors DirectAxisIterator::new → None).
             let mut axis_iter = DirectAxisIterator::new(direct.data())?;
-
             while let Some(descend_tail) = axis_iter.next() {
-                let tree_cell = tree.in_space(space).as_cell().ok()?;
-                if descend_tail {
-                    unsafe {
-                        let (cell, cellmem) = Cell::new_raw_mut(stack);
-                        *dest = cell.as_noun();
-                        (*cellmem).head = tree_cell.head().noun();
-                        dest = &mut ((*cellmem).tail);
-                    }
-                    tree = tree_cell.tail().noun();
-                } else {
-                    unsafe {
-                        let (cell, cellmem) = Cell::new_raw_mut(stack);
-                        *dest = cell.as_noun();
-                        (*cellmem).tail = tree_cell.tail().noun();
-                        dest = &mut ((*cellmem).head);
-                    }
-                    tree = tree_cell.head().noun();
-                }
+                descend(descend_tail)?;
             }
         }
         Right(indirect) => {
-            let indirect_handle = indirect.as_atom().in_space(space);
-            let indirect_slice = unsafe {
-                std::slice::from_raw_parts(indirect_handle.data_pointer(), indirect_handle.size())
-            };
-            let mut axis_iter = IndirectAxisIterator::new(indirect_slice)?;
-
+            let mut axis_iter = IndirectAxisIterator::new(indirect.as_slice(space))?;
             while let Some(descend_tail) = axis_iter.next() {
-                let tree_cell = tree.in_space(space).as_cell().ok()?;
-                if descend_tail {
-                    unsafe {
-                        let (cell, cellmem) = Cell::new_raw_mut(stack);
-                        *dest = cell.as_noun();
-                        (*cellmem).head = tree_cell.head().noun();
-                        dest = &mut ((*cellmem).tail);
-                    }
-                    tree = tree_cell.tail().noun();
-                } else {
-                    unsafe {
-                        let (cell, cellmem) = Cell::new_raw_mut(stack);
-                        *dest = cell.as_noun();
-                        (*cellmem).tail = tree_cell.tail().noun();
-                        dest = &mut ((*cellmem).head);
-                    }
-                    tree = tree_cell.head().noun();
-                }
+                descend(descend_tail)?;
             }
         }
     }
@@ -2307,6 +2286,27 @@ mod tests {
         let result = interpret(context, subject, formula).expect("valid edit must not error");
         let expected = T(&mut context.stack, &[D(99), D(5)]);
         assert_noun_eq(&mut context.stack, result, expected);
+    }
+
+    #[test]
+    fn edit_preserves_siblings_across_direct_and_multiword_axes() {
+        let mut context = init_context();
+        // Both paths end in a head edit after one or 63 tail descents.
+        let long_axis = A(&mut context.stack, &(UBig::from(u64::MAX) << 1));
+        for (axis, tails) in [(D(6), 1), (long_axis, 63)] {
+            let stack = &mut context.stack;
+            let mut subject = T(stack, &[D(4), D(5)]);
+            let mut expected = T(stack, &[D(99), D(5)]);
+            for sibling in 0..tails {
+                subject = T(stack, &[D(sibling), subject]);
+                expected = T(stack, &[D(sibling), expected]);
+            }
+            let patch = T(stack, &[D(1), D(99)]);
+            let axis_patch = T(stack, &[axis, patch]);
+            let formula = T(stack, &[D(10), axis_patch, D(0), D(1)]);
+            let result = interpret(&mut context, subject, formula).expect("valid nested edit");
+            assert_noun_eq(&mut context.stack, result, expected);
+        }
     }
 
     #[test]
