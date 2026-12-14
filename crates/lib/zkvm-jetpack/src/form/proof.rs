@@ -345,21 +345,30 @@ impl MPMega {
 
 // A permutation contains no nouns or coefficients. Repeated compositions often
 // visit the same keys in the same order, even when their coefficients change.
-// Both shipped constraint sets have three 90,127-term maps. Four slots
-// retain at most 2 MiB of indices per active decoder thread.
-#[derive(Default)]
-struct TermOrders {
-    orders: [Vec<u32>; 4],
+// The shipped maps include three 90,127-term and twelve 1k–8k polynomials.
+// Separate rings keep the smaller maps from evicting the large permutations.
+struct TermOrders<const N: usize> {
+    orders: [Vec<u32>; N],
     next: usize,
 }
 
-impl TermOrders {
+impl<const N: usize> TermOrders<N> {
+    const fn new() -> Self {
+        Self {
+            orders: [const { Vec::new() }; N],
+            next: 0,
+        }
+    }
+
     fn ordered<'a>(&mut self, terms: &[(&'a [Belt], Belt)]) -> MPMegaSlice<'a> {
         let mut result = Vec::with_capacity(terms.len());
-        for order in &self.orders {
-            if order.len() != terms.len() {
-                continue;
-            }
+        // Bound speculative scans even if every map has the same size.
+        for order in self
+            .orders
+            .iter()
+            .filter(|o| o.len() == terms.len())
+            .take(4)
+        {
             result.clear();
             let mut previous = None;
             for &index in order {
@@ -390,15 +399,23 @@ impl TermOrders {
 }
 
 thread_local! {
-    static TERM_ORDERS: std::cell::RefCell<TermOrders> = std::cell::RefCell::default();
+    // (16 × 8,192 + 3 × 131,072) u32 indices: at most 2 MiB per decoder.
+    static MEDIUM_ORDERS: std::cell::RefCell<TermOrders<16>> =
+        const { std::cell::RefCell::new(TermOrders::new()) };
+    static LARGE_ORDERS: std::cell::RefCell<TermOrders<3>> =
+        const { std::cell::RefCell::new(TermOrders::new()) };
 }
 
 impl<'a> MPMegaSlice<'a> {
     fn from_terms(mut terms: Vec<(&'a [Belt], Belt)>) -> Self {
         // The evaluator only scans terms. Preserve sorted map order and the
         // last coefficient for each key in the original traversal order.
-        if (16_384..=131_072).contains(&terms.len()) {
-            return TERM_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms));
+        match terms.len() {
+            1_024..=8_192 => return MEDIUM_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms)),
+            8_193..=131_072 => {
+                return LARGE_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms))
+            }
+            _ => {}
         }
         terms.sort_by_key(|&(key, _)| key);
         Self::from_sorted(terms)
@@ -937,7 +954,28 @@ mod term_tests {
 
     #[test]
     fn large_maps_recheck_order_and_use_current_coefficients() {
-        let keys: Vec<_> = (0..16_384).map(|n| [Belt(n)]).collect();
+        check_order_reuse(16_384);
+    }
+
+    #[test]
+    fn order_reuse_preserves_duplicates_across_size_classes() {
+        for len in [1_023, 1_024, 8_192, 8_193] {
+            check_order_reuse(len);
+        }
+    }
+
+    #[test]
+    fn ordered_terms_match_across_the_permutation_limit() {
+        let keys: Vec<_> = (0..=131_072).map(|i| [Belt(i)]).collect();
+        for len in [131_072, 131_073, 131_072] {
+            let expected = keys[..len].iter().map(|k| (&k[..], k[0]));
+            let terms = MPMegaSlice::from_terms(expected.clone().rev().collect());
+            assert!(terms.iter().eq(expected));
+        }
+    }
+
+    fn check_order_reuse(len: u64) {
+        let keys: Vec<_> = (0..len).map(|n| [Belt(n)]).collect();
         let mut terms: Vec<_> = keys.iter().rev().map(|k| (&k[..], Belt(1))).collect();
         let check = |terms: &[(&[Belt], Belt)]| {
             let expected: ProofMap<_, _> = terms.iter().copied().collect();

@@ -32,6 +32,15 @@ fn felt_power(value: &Felt, exponent: u64) -> Felt {
     }
 }
 
+// Eight KiB, local to one polynomial and its fixed args/dependencies. The
+// high byte of the Fibonacci hash selects a slot, never proves a match.
+const PRODUCT_SLOTS: usize = 256;
+
+#[inline]
+fn product_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - PRODUCT_SLOTS.ilog2())) as usize
+}
+
 #[inline(always)]
 fn mpeval_mega_felt(
     mp_mega: &MPMegaSlice,
@@ -40,13 +49,14 @@ fn mpeval_mega_felt(
     dyns: &[Belt],
     deps: &[Felt],
 ) -> Result<Felt, JetErr> {
-    if mp_mega.iter().size_hint().0 >= 16_384 {
+    if mp_mega.iter().size_hint().0 >= 1_024 {
         mpeval_mega_felt_inner::<true>(mp_mega, args, chals, dyns, deps)
     } else {
         mpeval_mega_felt_inner::<false>(mp_mega, args, chals, dyns, deps)
     }
 }
 
+#[inline]
 fn mpeval_mega_felt_inner<const REUSE: bool>(
     mp_mega: &MPMegaSlice,
     args: &[Felt],
@@ -54,22 +64,35 @@ fn mpeval_mega_felt_inner<const REUSE: bool>(
     dyns: &[Belt],
     deps: &[Felt],
 ) -> Result<Felt, JetErr> {
+    eval_mega_terms::<REUSE>(mp_mega.iter(), args, chals, dyns, deps, Felt::zero())
+}
+
+fn eval_mega_terms<'a, const REUSE: bool>(
+    mut terms: impl Iterator<Item = (&'a [Belt], Belt)>,
+    args: &[Felt],
+    chals: &[Belt],
+    dyns: &[Belt],
+    deps: &[Felt],
+    mut acc: Felt,
+) -> Result<Felt, JetErr> {
     use crate::form::proof::ConstraintMegaTyp::*;
 
-    // Sorted terms often share the first few extension factors. Only these
-    // factors enter the product; coefficients and base-field factors vary.
-    let mut prefix = [(Belt::zero(), Felt::zero()); 8];
-    let mut valid = 0;
-    let mut acc = Felt::zero();
-    for (megas, coefficient) in mp_mega.iter() {
+    // Sorted terms can repeat the same extension factors far apart, with
+    // different coefficients and intervening base-field factors.
+    let mut products = [(0u64, Felt::zero()); PRODUCT_SLOTS];
+    let mut cold_terms = 0;
+    for (megas, coefficient) in terms.by_ref() {
         if coefficient.is_zero() {
             continue;
+        }
+        if REUSE {
+            cold_terms += 1;
         }
         // Keep the coefficient, challenges and dynamics in the base field.
         // The first extension factor initializes the product without a multiply.
         let mut scalar = coefficient;
         let mut product: Option<Felt> = None;
-        let mut depth = 0;
+        let mut key = 0u64;
         for encoded in megas {
             let mega = crate::form::proof::Mega::try_from(encoded).map_err(|_| BAIL_FAIL)?;
             let exp = mega.exp as usize;
@@ -97,19 +120,30 @@ fn mpeval_mega_felt_inner<const REUSE: bool>(
                     if exp == 0 {
                         continue;
                     }
-                    if REUSE && depth < valid && prefix[depth].0 == *encoded {
-                        product = Some(prefix[depth].1);
-                        depth += 1;
-                        continue;
-                    }
+                    // Pack up to four complete, nonzero VAR/COM encodings in
+                    // order. A wide word or a fifth factor disables reuse for
+                    // the rest of this term; never truncate to a suffix.
+                    let slot = if REUSE && key <= u64::MAX >> 16 && encoded.0 <= u16::MAX as u64 {
+                        key = (key << 16) | encoded.0;
+                        let slot = &mut products[product_slot(key)];
+                        if slot.0 == key {
+                            // A first power alone saves no field multiply.
+                            if product.is_some() || exp > 1 {
+                                cold_terms = 0;
+                            }
+                            product = Some(slot.1);
+                            continue;
+                        }
+                        Some(slot)
+                    } else {
+                        key = u64::MAX;
+                        None
+                    };
                     let power = felt_power(value, exp as u64);
                     let next = product.map_or(power, |prior| prior * power);
                     product = Some(next);
-                    if REUSE && depth < prefix.len() {
-                        prefix[depth] = (*encoded, next);
-                        depth += 1;
-                        // The old suffix depended on a different prefix.
-                        valid = depth;
+                    if let Some(slot) = slot {
+                        *slot = (key, next);
                     }
                 }
             }
@@ -122,6 +156,11 @@ fn mpeval_mega_felt_inner<const REUSE: bool>(
             None => Felt::lift(scalar * Belt::one()),
         };
         acc = acc + term;
+        // Stop probing after a sustained run without useful reuse. Carry
+        // the running sum into the ordinary loop, not a separate suffix sum.
+        if REUSE && cold_terms == 128 {
+            return eval_mega_terms::<false>(terms, args, chals, dyns, deps, acc);
+        }
     }
     Ok(acc)
 }
@@ -569,6 +608,103 @@ mod tests {
     }
 
     #[test]
+    fn cold_product_run_keeps_the_sum_and_validates_the_suffix() {
+        use ConstraintMegaTyp::*;
+
+        let x = term(VAR, 0, 1);
+        let mut poly = MPMega(
+            (0..1024)
+                .map(|i| (PolyVec(vec![x, term(VAR, i, 1)]), Belt(i + 1)))
+                .collect(),
+        );
+        let args: Vec<_> = (0u64..1024).map(|i| Felt::from([i + 1, 3, 5])).collect();
+        let terms = poly.to_slice();
+        assert_eq!(
+            mpeval_mega_felt(&terms, &args, &[], &[], &[]).expect("adaptive evaluation"),
+            mpeval_mega_felt_inner::<false>(&terms, &args, &[], &[], &[]).expect("uncached sum")
+        );
+        poly.0.insert(
+            PolyVec(vec![x, term(VAR, 1023, 1), term(COM, 0, 0)]),
+            Belt(1),
+        );
+        assert_bail_fail(mpeval_mega_felt(&poly.to_slice(), &args, &[], &[], &[]));
+    }
+
+    #[test]
+    fn consecutive_maps_use_current_dependencies_for_identical_products() {
+        use ConstraintMegaTyp::*;
+
+        let x = term(VAR, 0, 1);
+        let c = term(COM, 0, 1);
+        let poly = MPMega(
+            (0..1024)
+                .map(|i| (PolyVec(vec![x, c, term(CON, i, 0)]), Belt::one()))
+                .collect(),
+        );
+        let args = [Felt::from([2, 3, 5])];
+        for dep in [Felt::zero(), Felt::from([7, 11, 13]), Felt::one()] {
+            let terms = poly.to_slice();
+            let sum = mpeval_mega_felt(&terms, &args, &[], &[], &[dep]).expect("valid dependency");
+            assert_eq!(sum, fscal_(&Belt(1024), &(args[0] * dep)));
+        }
+        assert_bail_fail(mpeval_mega_felt(&poly.to_slice(), &args, &[], &[], &[]));
+    }
+
+    #[test]
+    fn extension_products_require_exact_keys_even_after_a_collision() {
+        use ConstraintMegaTyp::*;
+
+        let x = term(VAR, 0, 1);
+        let mut seen = [None; PRODUCT_SLOTS];
+        let (a, b) = (1..=1023)
+            .find_map(|idx| {
+                let factor = term(VAR, idx, 1);
+                let slot = product_slot((x.0 << 16) | factor.0);
+                if slot == product_slot(x.0) {
+                    return None;
+                }
+                seen[slot].replace(factor).map(|prev| (prev, factor))
+            })
+            .expect("more distinct products than slots");
+        let r = term(RND, 0, 1);
+        let d = term(DYN, 0, 2);
+        let c = term(COM, 0, 1);
+        let poly = MPMega(
+            [
+                (PolyVec(vec![x, a]), Belt(3)),
+                (PolyVec(vec![x, b]), Belt(5)),
+                (PolyVec(vec![x, b, r]), Belt(7)),
+                (PolyVec(vec![d, x, r, b]), Belt(11)),
+                (PolyVec(vec![r, c, b, d]), Belt(13)),
+                // Dropping a high bit or a leading factor would alias a shorter key.
+                (PolyVec(vec![x, Belt(b.0 | (1 << 16)), c]), Belt(17)),
+                (PolyVec(vec![a, x, b, x, b]), Belt(19)),
+                (PolyVec(vec![x, b, x, b]), Belt(23)),
+                (PolyVec(vec![x, b, Belt(7)]), Belt::zero()),
+            ]
+            .into(),
+        );
+        let terms = poly.to_slice();
+        let mut args: Vec<_> = (0u64..1024).map(|i| Felt::from([i + 1, 2, 3])).collect();
+        for first in [
+            Felt::from([5, 7, 11]),
+            Felt::zero(),
+            #[cfg(not(debug_assertions))]
+            Felt::from([u64::MAX, crate::form::belt::PRIME, 1]),
+        ] {
+            args[0] = first;
+            let deps = [Felt::from([17, 19, 23])];
+            let (chals, dyns) = ([Belt(29)], [Belt(31)]);
+            assert_eq!(
+                mpeval_mega_felt_inner::<true>(&terms, &args, &chals, &dyns, &deps)
+                    .expect("cached sum"),
+                mpeval_mega_felt_inner::<false>(&terms, &args, &chals, &dyns, &deps)
+                    .expect("uncached sum")
+            );
+        }
+    }
+
+    #[test]
     fn zero_coefficient_skips_decoding_but_zero_factors_still_validate_indices() {
         use ConstraintMegaTyp::*;
 
@@ -690,4 +826,71 @@ mod tests {
         normalized.extend_from_slice(&shifted_trace);
         assert_eq!(PolyVec(normalized).degree(), MAX_HEIGHT as u32);
     }
+}
+
+/// Also runnable unchanged on the pre-cache control. Exclude cue, construction
+/// and the uncached oracle; include a fresh product table on every evaluation.
+#[test]
+#[ignore = "paired release measurement"]
+fn measure_constraint_products() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::form::poly::PolyVec;
+    use crate::form::preprocess::preprocess_for;
+    use crate::form::proof::{ConstraintMegaTyp, MPMega, ProofVersion};
+
+    let args: Vec<_> = (0u64..1024)
+        .map(|i| Felt::from([2 * i + 1, i + 3, i + 7]))
+        .collect();
+    let chals: Vec<_> = (0..1024).map(|i| Belt(i + 37)).collect();
+    let dyns: Vec<_> = (0..1024).map(|i| Belt(i + 101)).collect();
+    let measure = |name: &str, maps: &[&MPMegaSlice]| {
+        let eval = |map: &MPMegaSlice| {
+            mpeval_mega_felt(map, &args, &chals, &dyns, &args).expect("evaluate constraints")
+        };
+        for &map in maps {
+            let expected = mpeval_mega_felt_inner::<false>(map, &args, &chals, &dyns, &args)
+                .expect("uncached evaluation");
+            assert_eq!(eval(map), expected);
+        }
+        let mut times = [0; 5];
+        for elapsed in &mut times {
+            let start = Instant::now();
+            for &map in black_box(maps) {
+                black_box(eval(map));
+            }
+            *elapsed = start.elapsed().as_nanos();
+        }
+        times.sort_unstable();
+        eprintln!("{name} median_ns={} samples_ns={times:?}", times[2]);
+    };
+
+    // V2 and V3 share the same constraints. Use distinct inputs for every
+    // index, including synthetic COM values, to isolate the whole-map scan.
+    let constraints = preprocess_for(&ProofVersion::V2).constraints.to_slice();
+    let mut maps = Vec::new();
+    for table in constraints.0.values() {
+        for group in [&table.boundary, &table.row, &table.transition, &table.terminal, &table.extra]
+        {
+            for constraint in group {
+                match &constraint.constraint {
+                    MPUltraSlice::Mega(map) => maps.push(map),
+                    MPUltraSlice::Comp(comp) => maps.extend(comp.dep.iter().chain(&comp.com)),
+                }
+            }
+        }
+    }
+    measure("v2/v3", &maps);
+
+    let var = |i: u64| Belt((1 << 13) | (i << 3) | ConstraintMegaTyp::VAR as u64);
+    let unique = MPMega(
+        (0u64..16_384)
+            .map(|i| {
+                let key = PolyVec(vec![var(i % 1024), var(i / 1024), var((i * 7) % 1024)]);
+                (key, Belt(i + 1))
+            })
+            .collect(),
+    );
+    measure("low-reuse", &[&unique.to_slice()]);
 }
