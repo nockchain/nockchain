@@ -268,9 +268,24 @@ impl PmaDirectReader {
 
     pub fn read_cell(&mut self, offset: u64) -> Result<(u64, u64), PmaDirectJamError> {
         let limit = self.alloc_words;
-        if offset + 3 > limit {
+        if limit.saturating_sub(offset) < 3 {
             return Err(PmaDirectJamError::OffsetOutOfBounds { offset, limit });
         }
+
+        // Only the head and tail need to share a page, not the header.
+        // Check the later byte offset so both words are addressable.
+        if let Some(tail_byte) = (offset + 2).checked_mul(8) {
+            let head_byte = tail_byte - 8;
+            let page_size = self.page_size as u64;
+            let start = (head_byte % page_size) as usize;
+            if start + 16 <= self.page_size {
+                let slot = self.ensure_page(head_byte / page_size)?;
+                let page = self.cache[slot].data.as_slice();
+                let (words, _) = page[start..start + 16].as_chunks::<8>();
+                return Ok((u64::from_ne_bytes(words[0]), u64::from_ne_bytes(words[1])));
+            }
+        }
+
         let head = self.read_u64(offset + 1)?;
         let tail = self.read_u64(offset + 2)?;
         Ok((head, tail))
@@ -451,9 +466,46 @@ mod tests {
                     require_direct_io: false,
                 },
             )?;
-            for offset in [0, words - 2, words, 0, 2 * words, words, 2 * words - 2, 0] {
+            for offset in [
+                0,
+                words - 3,
+                words - 2,
+                words - 1,
+                words,
+                0,
+                2 * words,
+                words,
+                2 * words - 2,
+                3 * words - 3,
+                0,
+            ] {
                 assert_eq!(reader.read_cell(offset)?, (offset + 1, offset + 2));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cell_must_fit_in_allocated_words() -> Result<(), PmaDirectJamError> {
+        let mut file = NamedTempFile::new()?;
+        for word in 0..4u64 {
+            file.write_all(&word.to_ne_bytes())?;
+        }
+        let mut reader = PmaDirectReader::from_path(
+            file.path(),
+            4,
+            3,
+            PmaDirectJamConfig {
+                cache_pages: 1,
+                require_direct_io: false,
+            },
+        )?;
+        assert_eq!(reader.read_cell(0)?, (1, 2));
+        for offset in [1, u64::MAX - 2, u64::MAX] {
+            assert!(matches!(
+                reader.read_cell(offset),
+                Err(PmaDirectJamError::OffsetOutOfBounds { offset: bad, limit: 3 }) if bad == offset
+            ));
         }
         Ok(())
     }
