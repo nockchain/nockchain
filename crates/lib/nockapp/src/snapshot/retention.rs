@@ -8,8 +8,8 @@ use std::{fs, io};
 use tracing::{debug, info, warn};
 
 use super::{
-    duration_ms, snapshot_kind_name, verify_snapshot_with_stop, HashBytes, SnapshotBuildError,
-    SnapshotManifest, SnapshotVerifyError, SnapshotVerifyMode,
+    duration_ms, snapshot_kind_name, verify_snapshot_inner, HashBytes, SnapshotBuildError,
+    SnapshotManifest, SnapshotVerifyError, SnapshotVerifyMode, VerifyPasses,
 };
 use crate::event_log::{EventLog, ReadySnapshotRecord};
 
@@ -70,14 +70,14 @@ impl SnapshotImage {
 
     pub(super) fn verify(
         self,
-        stop: Option<&AtomicBool>,
+        passes: VerifyPasses<'_>,
     ) -> Result<VerifiedImage, SnapshotVerifyError> {
         let row = &self.record;
-        let manifest = verify_snapshot_with_stop(
+        let manifest = verify_snapshot_inner(
             Path::new(&row.manifest_path),
             Path::new(&row.pma_path),
             SnapshotVerifyMode::Full,
-            stop,
+            passes,
         )?
         .manifest;
         if row.kind != snapshot_kind_name(manifest.kind)
@@ -193,7 +193,7 @@ impl RotationRetention {
             if let Some(on_start) = on_start {
                 on_start();
             }
-            let verification = older.verify(Some(&stop));
+            let verification = older.verify(VerifyPasses::Serial(Some(&stop)));
             debug!(
                 event_num = created.image.record.event_num,
                 older_event_num,

@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bincode::{config, Decode, Encode};
@@ -302,7 +303,7 @@ pub(crate) fn verify_snapshot(
     pma_path: &Path,
     mode: SnapshotVerifyMode,
 ) -> Result<SnapshotVerification, SnapshotVerifyError> {
-    verify_snapshot_with_stop(manifest_path, pma_path, mode, None)
+    verify_snapshot_inner(manifest_path, pma_path, mode, VerifyPasses::Serial(None))
 }
 
 fn check_stop(stop: Option<&AtomicBool>) -> io::Result<()> {
@@ -312,11 +313,16 @@ fn check_stop(stop: Option<&AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_snapshot_with_stop(
+enum VerifyPasses<'a> {
+    Serial(Option<&'a AtomicBool>),
+    NewImage,
+}
+
+fn verify_snapshot_inner(
     manifest_path: &Path,
     pma_path: &Path,
     mode: SnapshotVerifyMode,
-    stop: Option<&AtomicBool>,
+    passes: VerifyPasses<'_>,
 ) -> Result<SnapshotVerification, SnapshotVerifyError> {
     let verify_start = Instant::now();
     debug!(
@@ -361,10 +367,72 @@ fn verify_snapshot_with_stop(
         "snapshot verify stage done: validate_file_metadata"
     );
 
+    let hash = |stop| verify_used_prefix(pma_path, &manifest, mode, stop);
+    let nouns = |stop: Option<&AtomicBool>| verify_snapshot_nouns(pma_path, &manifest, mode, stop);
+    let serial = |stop| Ok::<_, SnapshotVerifyError>((hash(stop)?, nouns(stop)?));
+    let (digest, structure) = match passes {
+        VerifyPasses::Serial(stop) => serial(stop)?,
+        // New manifests never request a jam. Keep the potentially much larger
+        // backreference table behind the digest check if a different one is read.
+        VerifyPasses::NewImage if manifest.structure_blake3.is_some() => serial(None)?,
+        VerifyPasses::NewImage => {
+            // The durable, immutable pair is version-checked around both passes.
+            // Only the hash reader leaves this thread, never the live PMA or log.
+            let cancel_walk = AtomicBool::new(false);
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            thread::scope(|scope| {
+                let builder = thread::Builder::new().name("snapshot-hash".into());
+                let worker = builder.spawn_scoped(scope, || {
+                    let _guard = tracing::dispatcher::set_default(&dispatch);
+                    hash(None).inspect_err(|_| cancel_walk.store(true, Ordering::Release))
+                });
+                let worker = match worker {
+                    Ok(worker) => worker,
+                    Err(err) => {
+                        debug!(error = %err, "snapshot hash thread unavailable; verifying serially");
+                        return serial(None);
+                    }
+                };
+                // Join even on a malformed graph. As in serial verification, a
+                // short read or digest mismatch takes precedence over a bad edge.
+                let structure = nouns(Some(&cancel_walk));
+                let digest = worker
+                    .join()
+                    .map_err(|_| io::Error::other("snapshot hash worker panicked"))??;
+                Ok((digest, structure?))
+            })?
+        }
+    };
+    let (used_blake3, hash_elapsed) = digest;
+    let (structure_stats, structure_elapsed) = structure;
+    let verification = SnapshotVerification {
+        manifest,
+        file_metadata,
+        used_blake3,
+        structure_stats,
+    };
+    info!(
+        mode = ?mode,
+        event_num = verification.manifest.event_num,
+        alloc_words = verification.manifest.alloc_words,
+        hash_ms = duration_ms(hash_elapsed),
+        structure_ms = duration_ms(structure_elapsed),
+        elapsed_ms = duration_ms(verify_start.elapsed()),
+        "snapshot verify done"
+    );
+    Ok(verification)
+}
+
+fn verify_used_prefix(
+    pma_path: &Path,
+    manifest: &SnapshotManifest,
+    mode: SnapshotVerifyMode,
+    stop: Option<&AtomicBool>,
+) -> Result<(HashBytes, Duration), SnapshotVerifyError> {
     let stage_start = Instant::now();
     let used_blake3 = to_hash_bytes(hash_prefix(
         &mut File::open(pma_path)?,
-        file_metadata.alloc_words.saturating_mul(8),
+        manifest.alloc_words.saturating_mul(8),
         None,
         stop,
     )?);
@@ -381,12 +449,20 @@ fn verify_snapshot_with_stop(
             actual: used_blake3,
         });
     }
+    Ok((used_blake3, hash_elapsed))
+}
 
+fn verify_snapshot_nouns(
+    pma_path: &Path,
+    manifest: &SnapshotManifest,
+    mode: SnapshotVerifyMode,
+    stop: Option<&AtomicBool>,
+) -> Result<(Option<JamStreamStats>, Duration), SnapshotVerifyError> {
     let stage_start = Instant::now();
     let mut reader = PmaDirectReader::from_path(
         pma_path,
-        file_metadata.data_words,
-        file_metadata.alloc_words,
+        manifest.pma_words,
+        manifest.alloc_words,
         PmaDirectJamConfig {
             require_direct_io: false,
             ..PmaDirectJamConfig::default()
@@ -442,23 +518,7 @@ fn verify_snapshot_with_stop(
             Some(stats)
         }
     };
-
-    let verification = SnapshotVerification {
-        manifest,
-        file_metadata,
-        used_blake3,
-        structure_stats,
-    };
-    info!(
-        mode = ?mode,
-        event_num = verification.manifest.event_num,
-        alloc_words = verification.manifest.alloc_words,
-        hash_ms = duration_ms(hash_elapsed),
-        structure_ms = duration_ms(structure_start.elapsed()),
-        elapsed_ms = duration_ms(verify_start.elapsed()),
-        "snapshot verify done"
-    );
-    Ok(verification)
+    Ok((structure_stats, structure_start.elapsed()))
 }
 
 pub(crate) fn maybe_create_epoch_snapshot(
@@ -547,7 +607,8 @@ pub(crate) fn verify_rotation_pair_for_test(
     tip: u64,
 ) -> Result<(), SnapshotBuildError> {
     let rotations = log.ready_rotating_snapshots()?;
-    let newest = SnapshotImage::capture(rotations[0].clone())?.verify(None)?;
+    let newest =
+        SnapshotImage::capture(rotations[0].clone())?.verify(VerifyPasses::Serial(None))?;
     let mut retention = RotationRetention::default();
     retention.start(newest, rotations)?;
     retention.finish(log, tip)
@@ -759,7 +820,7 @@ fn create_ready_snapshot(
     let verify_start = Instant::now();
     let verification = SnapshotImage::capture(record)
         .map_err(SnapshotVerifyError::from)
-        .and_then(|image| image.verify(None))
+        .and_then(|image| image.verify(VerifyPasses::NewImage))
         .and_then(|verified| {
             if verified.checksum == manifest.checksum {
                 Ok(verified)
@@ -946,7 +1007,7 @@ fn validate_cold_offset(
     Ok(())
 }
 
-// The used-range digest already covers every atom byte. Without a jam digest,
+// The independent used-range digest covers every atom byte. Without a jam digest,
 // only cell edges and indirect atom extents need walking. Mark cells only:
 // an indirect reference to the same offset must still validate its own header.
 fn validate_graph(
@@ -974,7 +1035,7 @@ fn validate_graph(
             PmaRawNounKind::Direct(_) => {}
             PmaRawNounKind::Indirect { offset } => {
                 // No bit length is consumed here. The header bounds the entire
-                // extent, and the prefix hash already read the final word.
+                // extent, and the prefix hash covers the final word.
                 reader.indirect_atom_words(offset.words())?;
             }
             PmaRawNounKind::Cell { offset } => {
@@ -1397,7 +1458,13 @@ mod tests {
     use crate::test_support::{TestPmaSandbox, TestPmaStack};
 
     fn build_test_snapshot() -> (TestPmaSandbox, PathBuf, PathBuf, SnapshotManifest, u64) {
-        let mut test_pma = TestPmaStack::default();
+        build_snapshot_fixture(TestPmaStack::default(), |stack| T(stack, &[D(42), D(0)]))
+    }
+
+    fn build_snapshot_fixture(
+        mut test_pma: TestPmaStack,
+        make_root: impl FnOnce(&mut nockvm::mem::NockStack) -> Noun,
+    ) -> (TestPmaSandbox, PathBuf, PathBuf, SnapshotManifest, u64) {
         let pma_path = test_pma.pma_path().to_path_buf();
         let manifest_path = test_pma.sandbox_path().join("snapshot.manifest");
         let pma_words = u64::try_from(test_pma.pma().size_words()).expect("pma size fits in u64");
@@ -1405,7 +1472,7 @@ mod tests {
         let (cold_offset, root_raw, alloc_words) = {
             let (stack, pma) = test_pma.stack_pma_mut();
             let mut cold = Cold::new(stack);
-            let mut root: Noun = T(stack, &[D(42), D(0)]);
+            let mut root = make_root(stack);
             unsafe {
                 cold.copy_to_pma(stack, pma);
                 root.copy_to_pma(stack, pma);
@@ -1458,6 +1525,93 @@ mod tests {
             .expect("seek pma");
         file.write_all(&value.to_ne_bytes()).expect("write word");
         durability::sync_all(&file, "snapshot_test_file_fsync", None).expect("sync file");
+    }
+
+    #[test]
+    fn new_image_checks_disk_bytes_and_preserves_hash_first_errors() {
+        let (_sandbox, pma, path, mut manifest, root) = build_test_snapshot();
+        let PmaRawNounKind::Cell { offset } = classify_pma_noun(root).unwrap() else {
+            panic!("expected cell");
+        };
+        let verify = |passes| verify_snapshot_inner(&path, &pma, SnapshotVerifyMode::Full, passes);
+        // A changed direct atom leaves the graph valid. The second change
+        // makes both passes fail: the child points just beyond the used range.
+        let invalid = root - offset.words() + manifest.alloc_words;
+        for head in [43, invalid] {
+            overwrite_u64(&pma, offset.words() + 1, head);
+            let digest = hash_file_prefix(&pma, manifest.alloc_words * 8).unwrap();
+            for passes in [VerifyPasses::Serial(None), VerifyPasses::NewImage] {
+                assert!(matches!(
+                    verify(passes),
+                    Err(SnapshotVerifyError::UsedHashMismatch { expected, actual })
+                        if expected == manifest.used_blake3 && actual == digest
+                ));
+            }
+        }
+        // A valid digest must not hide the same out-of-bounds child.
+        manifest.used_blake3 = hash_file_prefix(&pma, manifest.alloc_words * 8).unwrap();
+        manifest.checksum = manifest.compute_checksum().unwrap();
+        manifest.write_to_path(&path).unwrap();
+        for passes in [VerifyPasses::Serial(None), VerifyPasses::NewImage] {
+            assert!(matches!(
+                verify(passes),
+                Err(SnapshotVerifyError::Direct(PmaDirectJamError::OffsetOutOfBounds {
+                    offset, limit,
+                })) if offset == limit && limit == manifest.alloc_words
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired full verification of a scaled disk image"]
+    fn snapshot_verify_timing() {
+        use nockvm::ext::AtomExt;
+        use nockvm::noun::Atom;
+
+        // About 14 MiB of used data. Both graph traversal and hashing matter:
+        // every 32 cells include a shared child and a 1 KiB indirect payload.
+        const GROUPS: usize = 1 << 13;
+        let fixture = TestPmaStack::with_words(512 * GROUPS, 256 * GROUPS);
+        let (_sandbox, pma, path, manifest, _) = build_snapshot_fixture(fixture, |stack| {
+            let mut root = D(0);
+            for group in 0..GROUPS {
+                let atom = Atom::from_bytes(stack, &[0x5a; 1024]).as_noun();
+                let shared = T(stack, &[D(group as u64), atom]);
+                root = T(stack, &[shared, root]);
+                for n in 0..29 {
+                    root = T(stack, &[D(n), root]);
+                }
+                root = T(stack, &[shared, root]);
+            }
+            root
+        });
+        let oracle = verify_snapshot(&path, &pma, SnapshotVerifyMode::Full).unwrap();
+        assert_eq!(oracle.manifest, manifest);
+        let measure = |passes| {
+            let start = Instant::now();
+            let got = verify_snapshot_inner(&path, &pma, SnapshotVerifyMode::Full, passes).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(got.manifest, oracle.manifest);
+            assert_eq!(got.file_metadata, oracle.file_metadata);
+            assert_eq!(got.used_blake3, oracle.used_blake3);
+            assert_eq!(got.structure_stats, oracle.structure_stats);
+            duration_ms(elapsed)
+        };
+        let serial = || measure(VerifyPasses::Serial(None));
+        let parallel = || measure(VerifyPasses::NewImage);
+        parallel(); // Warm both paths and check parity before the timed pairs.
+        for pair in 0..6 {
+            let (serial_ms, parallel_ms) = if pair % 2 == 0 {
+                (serial(), parallel())
+            } else {
+                let first = parallel();
+                (serial(), first)
+            };
+            println!(
+                "pair={pair} used_bytes={} serial_ms={serial_ms:.3} new_image_ms={parallel_ms:.3}",
+                manifest.alloc_words * 8
+            );
+        }
     }
 
     #[test]
@@ -1841,6 +1995,24 @@ mod tests {
             verified.recv_timeout(Duration::from_secs(10)).unwrap();
             release
         }
+    }
+
+    #[test]
+    fn new_image_rejects_identical_replacement_after_capture() {
+        let mut fixture = RotationFixture::new();
+        fixture.log.append_event(&rotation_entry(1)).unwrap();
+        assert!(fixture.rotate(1).created());
+        let mut rows = fixture.log.ready_rotating_snapshots().unwrap();
+        let row = rows.pop().unwrap();
+        let path = PathBuf::from(&row.pma_path);
+        let image = SnapshotImage::capture(row).unwrap();
+        let original = fixture.sandbox.path().join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::copy(&original, &path).unwrap();
+        assert!(matches!(
+            image.verify(VerifyPasses::NewImage),
+            Err(SnapshotVerifyError::IdentityChanged)
+        ));
     }
 
     #[test]
