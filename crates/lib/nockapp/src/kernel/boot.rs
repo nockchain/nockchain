@@ -1325,6 +1325,8 @@ INSERT INTO events (
                 "unexpected boot selection error: {err}"
             ),
         }
+        clear_pma_files(&data_dir);
+        assert!(try_setup_test_app(&data_dir, None).await.is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1737,10 +1739,54 @@ INSERT INTO events (
         assert_eq!(rotating[0].3, 6);
         assert_eq!(rotating[1].3, 4);
         assert_eq!(retired_rotating_snapshot_count(&data_dir), 1);
-        for (_, pma_path, manifest_path, _) in rotating {
+        for (_, pma_path, manifest_path, _) in &rotating {
             assert!(Path::new(&pma_path).exists());
             assert!(Path::new(&manifest_path).exists());
         }
+
+        let mut log = crate::event_log::EventLog::open(crate::event_log::EventLogConfig {
+            path: data_dir.join("event-log.sqlite3"),
+            rotating_retention: true,
+        })
+        .unwrap();
+        assert_eq!(log.replay_events_after(0).unwrap().len(), 6);
+        let newest = SnapshotManifest::read_from_path(Path::new(&rotating[0].2)).unwrap();
+        let older = Path::new(&rotating[1].2);
+        let saved = fs::read(older).unwrap();
+        fs::write(older, b"broken").unwrap();
+        assert!(crate::snapshot::retain_replay_suffix(&mut log, &newest).is_err());
+        assert_eq!(log.replay_floor().unwrap(), 0);
+        fs::write(older, saved).unwrap();
+        crate::snapshot::retain_replay_suffix(&mut log, &newest).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 4);
+        assert_eq!(log.replay_events_after(4).unwrap().len(), 2);
+        assert!(crate::snapshot::has_gc_anchor(&mut log).unwrap());
+        let hidden = older.with_extension("hidden");
+        fs::rename(older, &hidden).unwrap();
+        let newer = Path::new(&rotating[0].2);
+        let newer_hidden = newer.with_extension("hidden");
+        fs::rename(newer, &newer_hidden).unwrap();
+        assert!(!crate::snapshot::has_gc_anchor(&mut log).unwrap());
+        assert!(log.has_ready_snapshot().unwrap());
+        fs::rename(&hidden, older).unwrap();
+        assert!(crate::snapshot::has_gc_anchor(&mut log).unwrap());
+        fs::rename(&newer_hidden, newer).unwrap();
+        drop(log);
+
+        clear_pma_files(&data_dir);
+        let blocked = data_dir.join("pma/0.restore.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(try_setup_test_app(&data_dir, None).await.is_err());
+        assert_eq!(ready_rotating_snapshots(&data_dir).len(), 2);
+        fs::remove_dir(blocked).unwrap();
+        fs::write(&rotating[0].1, b"broken newest").unwrap();
+        let mut recovered = setup_test_app(&data_dir).await;
+        assert_counter_state(&mut recovered, 6).await;
+        stop_app(&mut recovered).await;
+        drop(recovered);
+        clear_pma_files(&data_dir);
+        fs::write(&rotating[1].1, b"broken older").unwrap();
+        assert!(try_setup_test_app(&data_dir, None).await.is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2029,6 +2075,7 @@ async fn select_boot_state<J: Jammer>(
     let existing_pma = Some(inspect_existing_pma(pma_path_0, pma_path_1, kernel_bytes));
     let mut recovery_event_log = match crate::event_log::EventLog::open(EventLogConfig {
         path: event_log_path.to_path_buf(),
+        rotating_retention: false,
     }) {
         Ok(mut event_log) => {
             let cleanup_start = std::time::Instant::now();
@@ -2048,6 +2095,11 @@ async fn select_boot_state<J: Jammer>(
             Some(event_log)
         }
         Err(err) => {
+            if event_log_policy.preexisting {
+                return Err(CrownError::Unknown(format!(
+                    "existing event log could not be opened: {err}"
+                )));
+            }
             if !matches!(existing_pma.as_ref(), Some(ExistingPmaStatus::Missing)) {
                 return Err(CrownError::Unknown(format!(
                     "event log could not be opened while PMA artifacts exist: {err}"
@@ -2079,6 +2131,17 @@ async fn select_boot_state<J: Jammer>(
         })
         .transpose()?
         .unwrap_or(0);
+    let floor = recovery_event_log
+        .as_mut()
+        .map(|log| log.replay_floor())
+        .transpose()
+        .map_err(|err| CrownError::Unknown(format!("failed to read event retention floor: {err}")))?
+        .unwrap_or(0);
+    if floor > 0 && event_log_max <= floor {
+        return Err(CrownError::Unknown(format!(
+            "event log tip {event_log_max} does not follow pruned prefix {floor}"
+        )));
+    }
 
     if let Some(ExistingPmaStatus::Valid { path, event_num }) = existing_pma.as_ref() {
         if event_log_max == 0 && *event_num > 0 {
@@ -2174,6 +2237,9 @@ async fn select_boot_state<J: Jammer>(
             ))
         })?;
         for snapshot in order_snapshot_candidates(active_snapshot_id, ready_snapshots) {
+            if snapshot.event_num < floor {
+                continue;
+            }
             if snapshot.event_num > event_log_max {
                 warn!(
                     "Snapshot {} event_num={} is ahead of event log max {}; marking failed",
@@ -2242,6 +2308,12 @@ async fn select_boot_state<J: Jammer>(
                         snapshot_manifest: Some(manifest),
                         replay_jobs: replay_entries,
                     });
+                }
+                Err(crate::snapshot::SnapshotRestoreError::Io(err)) => {
+                    return Err(CrownError::Unknown(format!(
+                        "cannot install verified snapshot {}: {err}",
+                        snapshot.pma_path
+                    )));
                 }
                 Err(err) => {
                     metrics.snapshot_verify_failures.increment();
@@ -2645,6 +2717,12 @@ pub async fn setup_<J: Jammer + Send + 'static>(
         cli.rotating_snapshot_interval_event_time = None;
         cli.disable_fsync = true;
     }
+    let rotating_retention = name == "nockchain"
+        && !cli.disable_fsync
+        && cli
+            .normalized_rotating_snapshot_interval_event_time()
+            .is_some()
+        && std::env::var("NOCKCHAIN_EVENT_LOG_RETENTION").as_deref() == Ok("rotating");
     durability::set_fsync_disabled(cli.disable_fsync);
     let nock_test_jets_env = std::env::var("NOCK_TEST_JETS").unwrap_or_default();
     let test_jets = parse_test_jets(nock_test_jets_env.as_str());
@@ -2831,6 +2909,7 @@ pub async fn setup_<J: Jammer + Send + 'static>(
         } else {
             Some(EventLogConfig {
                 path: event_log_path_for_kernel.clone(),
+                rotating_retention,
             })
         };
         let kernel: Kernel<SaveableCheckpoint> = match stack_size {

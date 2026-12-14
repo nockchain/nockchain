@@ -15,6 +15,7 @@ use thiserror::Error;
 use crate::utils::durability;
 
 const ACTIVE_SNAPSHOT_ID_KEY: &str = "active_snapshot_id";
+const PRUNED_THROUGH: &str = "pruned_through";
 const EVENT_LOG_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -55,6 +56,7 @@ diesel::table! {
 #[derive(Debug, Clone)]
 pub(crate) struct EventLogConfig {
     pub path: PathBuf,
+    pub rotating_retention: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,9 @@ pub(crate) enum EventLogError {
 pub(crate) struct EventLog {
     path: PathBuf,
     conn: SqliteConnection,
+    pub(crate) rotating_retention: bool,
+    prune_target: Option<i64>,
+    _required_fsync: Option<durability::RequireFsync>,
 }
 
 #[derive(Insertable)]
@@ -266,9 +271,18 @@ impl EventLog {
         let mut conn = establish_connection(&config.path)?;
         Self::configure(&mut conn)?;
         Self::migrate(&mut conn)?;
+        let protected =
+            config.rotating_retention || load_meta_i64(&mut conn, PRUNED_THROUGH)?.is_some();
+        let required_fsync = protected.then(durability::RequireFsync::acquire);
+        if protected {
+            conn.batch_execute("PRAGMA synchronous = FULL;")?;
+        }
         Ok(Self {
             path: config.path,
             conn,
+            rotating_retention: config.rotating_retention,
+            prune_target: None,
+            _required_fsync: required_fsync,
         })
     }
 
@@ -278,12 +292,68 @@ impl EventLog {
 
     pub(crate) fn append_event(&mut self, event: &EventLogEntry) -> Result<(), EventLogError> {
         let row = NewEventRow::try_from_entry(event)?;
-        self.conn.immediate_transaction(|conn| {
-            diesel::insert_into(events::table)
-                .values(&row)
-                .execute(conn)?;
-            Ok(())
-        })
+        let target = self.prune_target;
+        self.prune_target = self
+            .conn
+            .immediate_transaction::<_, EventLogError, _>(|conn| {
+                diesel::insert_into(events::table)
+                    .values(&row)
+                    .execute(conn)?;
+                match target {
+                    Some(limit) => prune_batch(conn, limit),
+                    None => Ok(None),
+                }
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn replay_floor(&mut self) -> Result<u64, EventLogError> {
+        event_num_from_sqlite(load_meta_i64(&mut self.conn, PRUNED_THROUGH)?.unwrap_or(0))
+    }
+
+    pub(crate) fn stop_pruning(&mut self) {
+        self.prune_target = None;
+    }
+
+    // Only called by the single writer after both rotating images were verified.
+    // A restart discards the pending target until another successful rotation.
+    pub(crate) fn retain_after_rotation(
+        &mut self,
+        older: u64,
+        newest: u64,
+    ) -> Result<(), EventLogError> {
+        if !self.rotating_retention || older >= newest || older <= self.replay_floor()? {
+            return Ok(());
+        }
+        let limit = sqlite_i64("event_num", older)?;
+        let tip = sqlite_i64("event_num", newest)?;
+        self.prune_target = self
+            .conn
+            .immediate_transaction::<_, EventLogError, _>(|conn| {
+                let head = events::table
+                    .select(max(events::event_num))
+                    .first::<Option<i64>>(conn)?;
+                let suffix = events::table
+                    .filter(events::event_num.gt(limit))
+                    .count()
+                    .get_result::<i64>(conn)?;
+                if head != Some(tip) || suffix != tip - limit {
+                    return Ok(None);
+                }
+                prune_batch(conn, limit)
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn covers_suffix(&mut self, anchor: u64, tip: u64) -> Result<bool, EventLogError> {
+        if anchor > tip {
+            return Ok(false);
+        }
+        let count = events::table
+            .filter(events::event_num.gt(sqlite_i64("event_num", anchor)?))
+            .count()
+            .get_result::<i64>(&mut self.conn)?;
+        Ok(count == sqlite_i64("suffix", tip - anchor)?)
     }
 
     pub(crate) fn has_ready_snapshot(&mut self) -> Result<bool, EventLogError> {
@@ -487,6 +557,23 @@ PRAGMA foreign_keys = 1;
     }
 }
 
+// Bound maintenance per commit. SQLite reuses freed pages without a blocking
+// VACUUM. The marker and the deleted prefix always commit together.
+fn prune_batch(conn: &mut SqliteConnection, limit: i64) -> Result<Option<i64>, EventLogError> {
+    let prefix = events::table
+        .select(events::event_num)
+        .filter(events::event_num.le(limit))
+        .order(events::event_num.asc())
+        .limit(4)
+        .load::<i64>(conn)?;
+    let Some(&end) = prefix.last() else {
+        return Ok(None);
+    };
+    diesel::delete(events::table.filter(events::event_num.le(end))).execute(conn)?;
+    store_meta_i64(conn, PRUNED_THROUGH, end)?;
+    Ok((end < limit).then_some(limit))
+}
+
 fn establish_connection(path: &Path) -> Result<SqliteConnection, EventLogError> {
     let path_str = path
         .to_str()
@@ -585,7 +672,11 @@ mod tests {
     fn initializes_schema_and_appends_events() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("event-log.sqlite3");
-        let mut log = EventLog::open(EventLogConfig { path }).expect("open event log");
+        let mut log = EventLog::open(EventLogConfig {
+            path,
+            rotating_retention: false,
+        })
+        .expect("open event log");
         assert_eq!(log.max_event_num().expect("max event num"), None);
 
         log.append_event(&sample_entry(1)).expect("append event 1");
@@ -603,7 +694,11 @@ mod tests {
     fn inserts_ready_snapshot_rows() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("event-log.sqlite3");
-        let mut log = EventLog::open(EventLogConfig { path }).expect("open event log");
+        let mut log = EventLog::open(EventLogConfig {
+            path,
+            rotating_retention: false,
+        })
+        .expect("open event log");
         assert!(!log.has_ready_snapshot().expect("ready snapshot count"));
 
         log.insert_ready_snapshot(&ReadySnapshotRecord {
@@ -636,10 +731,113 @@ mod tests {
     }
 
     #[test]
+    fn rotating_log_reuses_pages_and_archive_keeps_every_event() {
+        for rotating_retention in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let mut log = EventLog::open(EventLogConfig {
+                path: temp.path().join("cycle.db"),
+                rotating_retention,
+            })
+            .unwrap();
+            let mut pages = Vec::new();
+            for n in 1..=256 {
+                let mut entry = sample_entry(n);
+                entry.job_jam.resize(8192, 1);
+                log.append_event(&entry).unwrap();
+                if n % 16 == 0 && n >= 32 {
+                    log.retain_after_rotation(n - 16, n).unwrap();
+                    let size = sql_query("SELECT page_count AS value FROM pragma_page_count")
+                        .get_result::<I64ValueRow>(&mut log.conn)
+                        .unwrap()
+                        .value;
+                    pages.push(size);
+                }
+            }
+            let floor = log.replay_floor().unwrap();
+            assert_eq!(floor, if rotating_retention { 228 } else { 0 });
+            assert_eq!(
+                log.replay_events_after(floor).unwrap().len() as u64,
+                256 - floor
+            );
+            assert_eq!(log.max_event_num().unwrap(), Some(256));
+            if rotating_retention {
+                assert!(pages[14] <= pages[4] + 4, "{pages:?}");
+            } else {
+                assert!(pages[14] > 2 * pages[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn retention_advances_atomically_and_preserves_exact_replay() {
+        let temp = TempDir::new().expect("tempdir");
+        let config = EventLogConfig {
+            path: temp.path().join("events.db"),
+            rotating_retention: true,
+        };
+        let mut log = EventLog::open(config.clone()).expect("open");
+        assert!(!durability::fsync_disabled());
+        let sync = sql_query("SELECT synchronous AS value FROM pragma_synchronous")
+            .get_result::<I64ValueRow>(&mut log.conn)
+            .unwrap();
+        assert_eq!(sync.value, 2);
+        for n in 1..=12 {
+            log.append_event(&sample_entry(n)).expect("append");
+        }
+        log.retain_after_rotation(9, 13).expect("ahead");
+        log.retain_after_rotation(12, 12).expect("same anchor");
+        assert_eq!(log.replay_floor().unwrap(), 0);
+        log.retain_after_rotation(9, 12).expect("verified pair");
+        assert_eq!(log.replay_floor().unwrap(), 4);
+        assert!(log.append_event(&sample_entry(12)).is_err());
+        assert_eq!(log.replay_floor().unwrap(), 4);
+        log.conn
+            .batch_execute(
+                "CREATE TRIGGER reject_floor BEFORE UPDATE ON meta
+            BEGIN SELECT RAISE(ABORT, 'simulated marker failure'); END;",
+            )
+            .unwrap();
+        assert!(log.append_event(&sample_entry(13)).is_err());
+        assert_eq!(log.max_event_num().unwrap(), Some(12));
+        assert_eq!(log.replay_floor().unwrap(), 4);
+        assert_eq!(log.replay_events_after(4).unwrap().len(), 8);
+        log.conn.batch_execute("DROP TRIGGER reject_floor").unwrap();
+        log.append_event(&sample_entry(13)).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 8);
+        drop(log);
+        let mut log = EventLog::open(config).unwrap();
+        log.append_event(&sample_entry(14)).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 8);
+        log.retain_after_rotation(9, 14).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 9);
+        assert!(log.replay_events_after(8).is_err());
+        let suffix = log.replay_events_after(9).unwrap();
+        assert_eq!(suffix.len(), 5);
+        for (n, entry) in (10..=14).zip(suffix) {
+            assert_eq!(entry.event_num, n);
+            assert_eq!(entry.job_jam, sample_entry(n).job_jam);
+        }
+        assert_eq!(
+            log.event_processing_time_after(9).unwrap(),
+            Duration::from_micros(60)
+        );
+        diesel::delete(events::table.filter(events::event_num.eq(13)))
+            .execute(&mut log.conn)
+            .unwrap();
+        log.retain_after_rotation(12, 14).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 9);
+        assert!(log.replay_events_after(12).is_err());
+    }
+
+    #[test]
     fn replay_events_detects_gaps() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("event-log.sqlite3");
-        let mut log = EventLog::open(EventLogConfig { path }).expect("open event log");
+        let mut log = EventLog::open(EventLogConfig {
+            path,
+            rotating_retention: false,
+        })
+        .expect("open event log");
         log.append_event(&sample_entry(1)).expect("append event 1");
         log.append_event(&sample_entry(3)).expect("append event 3");
 

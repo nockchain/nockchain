@@ -62,8 +62,18 @@ Notes:
 1. `epoch` and `snap-*` files are snapshot artifacts.
 2. `0.pma` / `1.pma` are the operative runtime slabs. GC can switch which slab is active.
 3. `corrupted_pma/` is where orphan snapshot artifacts or crash leftovers are moved for later inspection.
-4. The accepted-event log is append-only in the current durability path; plan disk capacity accordingly until pruning/compaction lands.
+4. The accepted-event log keeps full history by default. Plan capacity for the SQLite database, WAL, operative slabs and verified snapshots separately.
 5. Do not manually edit any of these files while the node is running.
+
+## Retain a rolling event log
+
+For a durable `nockchain` process with fsync and rotating snapshots enabled, `NOCKCHAIN_EVENT_LOG_RETENTION=rotating` opts into irreversible prefix removal. Scope this variable to the intended service. Keep it unset for archival workloads or if you need replay from genesis. Back up and test restoration of the complete state directory before opting in. Unsetting it stops further removal at restart; it cannot recover discarded events.
+
+After publishing a verified snapshot, the writer verifies the older of two ready rotating images and checks for a contiguous suffix through the SQLite tip. Only events through the older image become eligible. The writer removes at most four rows on rotation and four more per accepted append until it reaches that boundary. `meta.pruned_through` advances in the same transaction as each deletion. Restart or a new rotation cancels unfinished work until the next successful verification.
+
+SQLite reuses freed pages. This limits retained history under regular rotation, not absolute disk usage. Large events, failed snapshots, infrequent rotations and long-lived readers can still grow disk usage. Monitor the oldest and newest retained events, both ready images, `PRAGMA page_count`, `PRAGMA freelist_count` and WAL bytes. Historical timings now cover retained rows only.
+
+After pruning, recovery requires a valid state at or above the recorded floor plus the complete suffix. The original epoch alone cannot recover the node. If both rotating images and the operative PMA are lost, restore a compatible backup or resync. Preserve the SQLite file with its WAL using a consistent backup; never rotate these files with a system log utility.
 
 ## Boot Order
 

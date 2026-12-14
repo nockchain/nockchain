@@ -3283,7 +3283,7 @@ impl Serf {
         let Some(event_log) = self.event_log.as_mut() else {
             return false;
         };
-        match event_log.has_ready_snapshot() {
+        match crate::snapshot::has_gc_anchor(event_log) {
             Ok(has_ready_snapshot) => has_ready_snapshot,
             Err(err) => {
                 warn!("pma-gc: failed to check ready snapshot recovery anchor: {err}");

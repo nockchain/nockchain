@@ -460,11 +460,12 @@ pub(crate) fn maybe_create_rotating_snapshot(
     if cumulative_processing_time < interval {
         return Ok(RotatingSnapshotBuildStatus::NotCreated);
     }
+    event_log.stop_pruning();
     let created_at_ms = current_time_ms()?;
     let timestamp_tag = format!("{created_at_ms:020}-{event_num:020}");
     let file_stem = format!("snap-{timestamp_tag}");
     let base_snapshot_id = event_log.active_snapshot_id()?;
-    create_ready_snapshot(
+    let created = create_ready_snapshot(
         event_log,
         pma,
         SnapshotKind::Rotating,
@@ -480,7 +481,71 @@ pub(crate) fn maybe_create_rotating_snapshot(
     {
         return Ok(RotatingSnapshotBuildStatus::CreatedWithCleanupError(err));
     }
+    if event_log.rotating_retention {
+        if let Err(err) = retain_replay_suffix(event_log, &created) {
+            return Ok(RotatingSnapshotBuildStatus::CreatedWithCleanupError(err));
+        }
+    }
     Ok(RotatingSnapshotBuildStatus::Created)
+}
+
+pub(crate) fn retain_replay_suffix(
+    log: &mut EventLog,
+    created: &SnapshotManifest,
+) -> Result<(), SnapshotBuildError> {
+    let rotations = log.ready_rotating_snapshots()?;
+    let [newest, older] = rotations.as_slice() else {
+        return Ok(());
+    };
+    if newest.timestamp_tag != created.timestamp_tag
+        || newest.event_num != created.event_num
+        || newest.used_blake3 != created.used_blake3
+        || older.event_num >= newest.event_num
+    {
+        return Ok(());
+    }
+    let verified = verify_snapshot(
+        Path::new(&older.manifest_path),
+        Path::new(&older.pma_path),
+        SnapshotVerifyMode::Full,
+    )?
+    .manifest;
+    if verified.kind != SnapshotKind::Rotating
+        || verified.event_num != older.event_num
+        || verified.timestamp_tag != older.timestamp_tag
+        || older.used_blake3 != verified.used_blake3
+    {
+        return Ok(());
+    }
+    log.retain_after_rotation(older.event_num, newest.event_num)?;
+    Ok(())
+}
+
+pub(crate) fn has_gc_anchor(log: &mut EventLog) -> Result<bool, EventLogError> {
+    let floor = log.replay_floor()?;
+    if floor == 0 {
+        return log.has_ready_snapshot();
+    }
+    let Some(tip) = log.max_event_num()? else {
+        return Ok(false);
+    };
+    for record in log.list_ready_snapshots()? {
+        if record.event_num < floor || !log.covers_suffix(record.event_num, tip)? {
+            continue;
+        }
+        if let Ok(verified) = verify_snapshot(
+            Path::new(&record.manifest_path),
+            Path::new(&record.pma_path),
+            SnapshotVerifyMode::Full,
+        ) {
+            if verified.manifest.event_num == record.event_num
+                && record.used_blake3 == verified.manifest.used_blake3
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn restore_verified_snapshot(
@@ -1267,6 +1332,7 @@ mod tests {
         let open_log = || {
             EventLog::open(EventLogConfig {
                 path: sandbox.path().join("event-log.sqlite3"),
+                rotating_retention: false,
             })
             .expect("open event log")
         };
@@ -1321,6 +1387,7 @@ mod tests {
 
         let mut event_log = EventLog::open(EventLogConfig {
             path: temp.path().join("event-log.sqlite3"),
+            rotating_retention: false,
         })
         .expect("open event log");
         event_log

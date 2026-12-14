@@ -3,20 +3,38 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::fs::File as TokioFile;
 use tracing::{debug, warn};
 
 static FSYNC_DISABLED: AtomicBool = AtomicBool::new(false);
+static REQUIRED_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+// The disable switch is process-wide. An ephemeral app must not weaken
+// snapshot publication while another app depends on a pruned journal.
+pub(crate) struct RequireFsync(());
+
+impl RequireFsync {
+    pub(crate) fn acquire() -> Self {
+        REQUIRED_WRITERS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for RequireFsync {
+    fn drop(&mut self) {
+        REQUIRED_WRITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub(crate) fn set_fsync_disabled(disabled: bool) {
     FSYNC_DISABLED.store(disabled, Ordering::Relaxed);
 }
 
 pub(crate) fn fsync_disabled() -> bool {
-    FSYNC_DISABLED.load(Ordering::Relaxed)
+    FSYNC_DISABLED.load(Ordering::Relaxed) && REQUIRED_WRITERS.load(Ordering::SeqCst) == 0
 }
 
 pub(crate) fn sync_all(file: &File, context: &str, path: Option<&Path>) -> io::Result<()> {
