@@ -1570,6 +1570,17 @@
       ?.  fee-valid
         ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
         `k
+      ::  Only an unsolicited new spend needs inputs at our tip. A pending
+      ::  page can spend on another branch, and a retained tx can already be
+      ::  mined. Neither may bypass body validation on the strength of its ID.
+      =/  pending=?  ?&(!retained (needed-by-block:con computed-id))
+      ?:  ?&  ?=(@ -.raw)
+              !retained
+              !pending
+              !(inputs-in-heaviest-balance:con raw)
+          ==
+        ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
+        `k
       =/  body-valid=?
         ?^  -.raw
           (validate:raw-tx:t raw)
@@ -1618,7 +1629,7 @@
       ::  inputs or be re-gossipped forever.
       =/  v0-valid=?
         ?^  -.raw
-          (lth +(get-cur-height:con) v1-phase.constants.k)
+          (lth cand-height v1-phase.constants.k)
         %.y
       ?.  v0-valid
         ~>  %slog.[1 'heard-tx: v0 transaction cannot be mined at next height, discarding']
@@ -1626,17 +1637,14 @@
       ::
       ::  check if raw-tx is part of a pending block
       ::
-      ?:  (needed-by-block:con ~(id get:raw-tx:t raw))
+      ?:  pending
         ::  pending blocks are waiting on tx
         ::  Body-local validation precedes all shared-ID state changes.
         =^  work  c.k  (add-raw-tx:con raw)
         ~>  %slog.[0 'heard-tx: Processing ready blocks']
         (process-ready-blocks now eny work raw)
-      ::  no pending blocks waiting on tx
-      ::
-      ::  check if any inputs are absent in heaviest balance
-      ?.  (inputs-in-heaviest-balance:con raw)
-        ::  input(s) in tx not in balance, discard tx
+      ::  V0 keeps its original validation and cutoff before the balance check.
+      ?:  ?&(?=(^ -.raw) !(inputs-in-heaviest-balance:con raw))
         ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
         `k
       ::  all inputs in balance

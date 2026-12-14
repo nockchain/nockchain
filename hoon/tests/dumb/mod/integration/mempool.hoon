@@ -634,6 +634,87 @@
   ?>  (~(check-bnb k-by:h nockchain) id bid)
   (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
 ::::
+::  After the first spend is mined its input is gone from the tip. A second
+::  spend is not a mempool candidate, but can still complete a sibling page.
+++  test-v1-mempool-missing-input-pending-fork
+  =+  [nockchain raw]=(setup-v1-spendable-tx 256)
+  ?>  ?=(@ -.raw)
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  [nam=nname:t sp=spend:v1:t]  (snag 0 ~(tap z-by:zoon spends.raw))
+  ?>  ?=(%1 -.sp)
+  =/  alt=spend-1:v1:t  +.sp
+  =/  sed=seed:v1:t  (snag 0 ~(tap z-in:zoon seeds.alt))
+  =/  pin=source:t  [(hash:seeds:v1:t seeds.alt) %.n]
+  =.  seeds.alt  (~(put z-in:zoon *seeds:v1:t) sed(output-source `pin))
+  =.  alt  (sign:spend-1:v1:t alt s:default-keys-1:h)
+  =/  fork=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 alt]))
+  ?>  !=(id.raw id.fork)
+  =^  received  nockchain  (pok:h [%fact %0 %heard-tx raw] nockchain)
+  =/  main=page:t  (stub-axis-child tip id.raw)
+  =^  mined  nockchain  (pok:h [%fact %0 %heard-block main] nockchain)
+  ?>  =(~(digest get:page:t main) ~(heaviest-block k-by:h nockchain))
+  ?>  !(~(inputs-in-heaviest-balance k-by:h nockchain) fork)
+  =/  before  ~(con k-by:h nockchain)
+  =^  seen  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] nockchain)
+  ?>  =(~[[%seen %tx id.raw]] seen)
+  =^  lied  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx fork(id id.raw)] nockchain)
+  ?>  =(~[[%liar-peer 'peer' %tx-id-invalid]] lied)
+  =^  discarded  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx fork] nockchain)
+  ?>  ?&(=(~ discarded) =(before ~(con k-by:h nockchain)))
+  =/  sibling=page:t  (stub-axis-child tip id.fork)
+  =/  bid=block-id:t  ~(digest get:page:t sibling)
+  =^  requested  nockchain  (pok:h [%fact %0 %heard-block sibling] nockchain)
+  ?>  (~(has-pending-block k-by:h nockchain) bid)
+  ?>  (~(has z-in:zoon (filter-request-tx-effects:h requested)) id.fork)
+  =^  accepted  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx fork] nockchain)
+  =/  con  ~(con k-by:h nockchain)
+  ?>  (~(has h-by:h blocks.con) bid)
+  ?>  !(~(has-pending-block k-by:h nockchain) bid)
+  ?>  =(`fork (~(get-bnb-raw-tx k-by:h nockchain) id.fork))
+  (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+::::
+::  Both bodies have valid signatures. The first repeats a positive gift
+::  across spends; the second signs an incorrect pin. Neither may satisfy
+::  even one dependency of a page waiting for both bodies.
+++  test-v1-pending-reject-invalid-merged-outputs
+  =+  [nockchain raw bad]=(setup-v1-output-source-pair %.n %.n)
+  ?>  ?=(@ -.raw)
+  ?>  ?=(@ -.bad)
+  =/  [nam=nname:t sp=spend:v1:t]  (snag 0 ~(tap z-by:zoon spends.raw))
+  =/  duplicate=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon spends.raw) *nname:t sp))
+  =/  invalid=spend:v1:t  (~(got z-by:zoon spends.bad) nam)
+  ?>  ?=(%1 -.invalid)
+  =/  signed=spend-1:v1:t  (sign:spend-1:v1:t +.invalid s:default-keys-1:h)
+  =/  pinned=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 signed]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  height=page-number:t  +(~(height get:page:t tip))
+  =/  bodies=(list raw-tx:t)  ~[duplicate pinned]
+  ?>  %+  levy  bodies
+      |=  body=raw-tx:t
+      =/  built=tx:t  (new:tx:t body height)
+      ?&  (validate:raw-tx:t body)
+          !(validate:outputs:t ~(outputs get:tx:t built))
+      ==
+  =/  candidate=page:t  (make-page-with-txs:v0:h tip ~[id.duplicate id.pinned])
+  ?>  ?=(@ -.candidate)
+  =.  candidate
+    candidate(coinbase (new:v1:coinbase-split:t (add 768 (emission-calc:coinbase:t height)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`candidate)
+  =^  requested  nockchain  (pok:h [%fact %0 %heard-block proven] nockchain)
+  =/  ids  (filter-request-tx-effects:h requested)
+  ?>  ?&((~(has z-in:zoon ids) id.duplicate) (~(has z-in:zoon ids) id.pinned))
+  =/  before  ~(con k-by:h nockchain)
+  =^  first  nockchain  (pok:h [%fact %0 %heard-tx duplicate] nockchain)
+  =^  second  nockchain  (pok:h [%fact %0 %heard-tx pinned] nockchain)
+  (expect-eq !>([~ ~ %.y]) !>([first second =(before ~(con k-by:h nockchain))]))
+::::
 ::  Mine a real output under an OR lock, then spend a complete FULL leaf.
 ::  The harness target and proof length are reduced; signatures are real.
 ++  test-v1-mempool-full-multibranch-axis-after-bythos
