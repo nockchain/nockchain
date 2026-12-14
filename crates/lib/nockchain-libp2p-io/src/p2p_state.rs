@@ -314,10 +314,7 @@ pub enum BlockSource {
     /// Block arrived via inbound gossip / request-response with a height
     /// above the current frontier. The original deferred-block flow.
     Gossip,
-    /// Block arrived via an explicit catch-up prefetch request. Phase 4
-    /// will mint these; Phase 2 only adds the variant so the buffer can
-    /// distinguish provenance for metrics and invalidation.
-    #[allow(dead_code)]
+    /// Explicit catch-up prefetch. Delivery also requires kernel demand.
     Prefetch,
 }
 
@@ -326,12 +323,16 @@ struct DeferredHeardBlock {
     peer_id: PeerId,
     fact: NockchainFact,
     retained_bytes: u64,
-    /// Provenance of the buffered block. Phase 4 (catch-up prefetch trigger)
-    /// reads this for cache-hit attribution and reorg invalidation; Phase 2
-    /// only sets it. The `dead_code` allow keeps the field visible to
-    /// downstream phases without churning the warning.
-    #[allow(dead_code)]
     source: BlockSource,
+}
+
+impl DeferredHeardBlock {
+    fn eligible_at_frontier(&self, requested: bool) -> bool {
+        match self.source {
+            BlockSource::Gossip => true,
+            BlockSource::Prefetch => requested,
+        }
+    }
 }
 
 pub(crate) struct DeferredFlushEntry {
@@ -714,7 +715,8 @@ pub struct P2PState {
     seen_tx_order: VecDeque<(u64, String)>,
     seen_tx_generation: BTreeMap<String, u64>,
     next_seen_tx_generation: u64,
-    processing_blocks: BTreeMap<String, Instant>,
+    processing_blocks: BTreeMap<String, (Instant, u64)>,
+    block_claim_generation: u64,
     processing_txs: BTreeMap<String, Instant>,
     pub block_cache: BTreeMap<u64, NounSlab>,
     pub tx_cache: BTreeMap<String, NounSlab>,
@@ -731,6 +733,7 @@ pub struct P2PState {
     /// Independent round-robin positions for progress, configured, ordinary and fallback peers.
     block_height_peer_cursors: [AtomicUsize; 4],
     deferred_heard_blocks: BTreeMap<u64, BTreeMap<String, DeferredHeardBlock>>,
+    deferred_ready: Arc<tokio::sync::Notify>,
     /// Leased worker entries still occupy buffer capacity until completed.
     deferred_flush_inflight: BTreeMap<u64, BTreeMap<String, DeferredFlushLease>>,
     deferred_heard_block_count_by_peer: BTreeMap<PeerId, usize>,
@@ -855,6 +858,7 @@ impl P2PState {
             seen_tx_generation: BTreeMap::new(),
             next_seen_tx_generation: 0,
             processing_blocks: BTreeMap::new(),
+            block_claim_generation: 0,
             processing_txs: BTreeMap::new(),
             block_cache: BTreeMap::new(),
             tx_cache: BTreeMap::new(),
@@ -868,6 +872,7 @@ impl P2PState {
             peer_request_health: BTreeMap::new(),
             block_height_peer_cursors: std::array::from_fn(|_| AtomicUsize::new(0)),
             deferred_heard_blocks: BTreeMap::new(),
+            deferred_ready: Arc::new(tokio::sync::Notify::new()),
             deferred_flush_inflight: BTreeMap::new(),
             deferred_heard_block_count_by_peer: BTreeMap::new(),
             deferred_heard_block_total_count: 0,
@@ -2939,7 +2944,7 @@ impl P2PState {
         allow_seen_replay: bool,
         now: Instant,
     ) -> bool {
-        if let Some(claimed_at) = self.processing_blocks.get(block_id) {
+        if let Some((claimed_at, _)) = self.processing_blocks.get(block_id) {
             // A poke completes in milliseconds; a claim this old means some
             // delivery path failed to release it (livenet wedges 2026-06-06
             // and 2026-06-11 were exactly this). Expire it so the leak
@@ -2962,7 +2967,9 @@ impl P2PState {
             self.processing_blocks.remove(block_id);
             return false;
         }
-        self.processing_blocks.insert(block_id.to_owned(), now);
+        self.block_claim_generation = self.block_claim_generation.wrapping_add(1);
+        self.processing_blocks
+            .insert(block_id.to_owned(), (now, self.block_claim_generation));
         true
     }
 
@@ -3074,6 +3081,19 @@ impl P2PState {
                 self.seen_txs.remove(&tx_id);
                 self.seen_tx_generation.remove(&tx_id);
             }
+        }
+    }
+
+    pub(crate) fn processing_block_claim(&self, block_id: &str) -> Option<u64> {
+        self.processing_blocks
+            .get(block_id)
+            .map(|(_, generation)| *generation)
+    }
+
+    // Retirement can race a new claim for the same digest, even in one clock tick.
+    pub(crate) fn cancel_processing_block_claim(&mut self, block_id: &str, claim: u64) {
+        if self.processing_block_claim(block_id) == Some(claim) {
+            self.cancel_processing_block(block_id);
         }
     }
 
@@ -3222,16 +3242,21 @@ impl P2PState {
             .get(&height)
             .is_some_and(|blocks| blocks.contains_key(&block_id));
         self.note_deferred_changed();
+        if retained {
+            debug!(
+                target: "nockchain::deferred_flush",
+                monotonic_us = crate::traffic_cop::observation_time_us(),
+                %block_id, height, frontier = self.first_negative, ?source,
+                "Retained deferred heard-block"
+            );
+            self.wake_deferred_at_height(height);
+        }
         retained
     }
 
     /// Returns true if at least one block at `height` is currently held in
-    /// the deferred buffer. Used by `handle_effect_with_dispatcher` to
-    /// suppress redundant outbound block-by-height requests when the block
-    /// is already locally buffered (Phase 2 of catch-up prefetch). The
-    /// buffered block is delivered to the kernel by the existing
-    /// `FlushDeferredHeardBlocks` path after the next `%seen %block`
-    /// effect advances `first_negative`.
+    /// the deferred buffer. A retained prefetch still needs kernel demand
+    /// and a sufficient seen frontier before the worker can lease it.
     pub fn has_deferred_block_at_height(&self, height: u64) -> bool {
         self.deferred_heard_blocks
             .get(&height)
@@ -3262,10 +3287,7 @@ impl P2PState {
         if height > self.first_negative {
             return false;
         }
-        match block.source {
-            BlockSource::Gossip => true,
-            BlockSource::Prefetch => self.kernel_requested_block_heights.contains(&height),
-        }
+        block.eligible_at_frontier(self.kernel_requested_block_heights.contains(&height))
     }
 
     /// Returns true when `height` is buffered and no longer ahead of the
@@ -3321,6 +3343,38 @@ impl P2PState {
         self.note_deferred_changed();
     }
 
+    pub(crate) fn deferred_ready(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.deferred_ready)
+    }
+
+    // One permit covers any number of insertions. Only the state under the
+    // mutex determines eligibility; the permit never authorizes a route.
+    fn notify_deferred_ready(&self) {
+        debug!(
+            target: "nockchain::deferred_flush",
+            monotonic_us = crate::traffic_cop::observation_time_us(),
+            frontier = self.first_negative,
+            "Deferred work eligible"
+        );
+        self.deferred_ready.notify_one();
+    }
+
+    pub(crate) fn wake_deferred_at_height(&self, height: u64) -> bool {
+        if height > self.first_negative || !self.has_ready_deferred_block_at_height(height) {
+            return false;
+        }
+        self.notify_deferred_ready();
+        true
+    }
+
+    pub(crate) fn wake_deferred_if_ready(&self) -> bool {
+        let ready = self.has_ready_deferred_heard_blocks();
+        if ready {
+            self.notify_deferred_ready();
+        }
+        ready
+    }
+
     pub fn has_ready_deferred_heard_blocks(&self) -> bool {
         self.deferred_heard_blocks
             .iter()
@@ -3333,29 +3387,25 @@ impl P2PState {
     }
 
     pub(crate) fn take_ready_deferred_heard_block_entries(&mut self) -> Vec<DeferredFlushEntry> {
-        let ready_heights = self
-            .deferred_heard_blocks
-            .keys()
-            .copied()
-            .take_while(|height| *height <= self.first_negative)
-            .collect::<Vec<_>>();
         let mut ready = Vec::new();
-        for height in ready_heights {
-            let Some(blocks) = self.deferred_heard_blocks.remove(&height) else {
-                continue;
-            };
-            let requested = self.kernel_requested_block_heights.contains(&height);
-            let mut retained = BTreeMap::new();
-            for (block_id, block) in blocks {
-                let flushable = match block.source {
-                    BlockSource::Gossip => true,
-                    BlockSource::Prefetch => requested,
-                };
-                if flushable {
-                    self.deferred_flush_inflight
-                        .entry(height)
-                        .or_default()
-                        .insert(
+        let requests = &self.kernel_requested_block_heights;
+        let inflight = &mut self.deferred_flush_inflight;
+        // Neither an empty wake nor a busy height should rebuild retained
+        // prefetches. Drain in height and digest order, removing empty buckets.
+        let drained =
+            self.deferred_heard_blocks
+                .extract_if(..=self.first_negative, |height, blocks| {
+                    let requested = requests.contains(height);
+                    for (block_id, block) in
+                        blocks.extract_if(.., |_, block| block.eligible_at_frontier(requested))
+                    {
+                        debug!(
+                            target: "nockchain::deferred_flush",
+                            monotonic_us = crate::traffic_cop::observation_time_us(),
+                            %block_id, height = *height,
+                            "Leased deferred heard-block"
+                        );
+                        inflight.entry(*height).or_default().insert(
                             block_id.clone(),
                             DeferredFlushLease {
                                 peer_id: block.peer_id,
@@ -3363,22 +3413,18 @@ impl P2PState {
                                 valid: true,
                             },
                         );
-                    ready.push(DeferredFlushEntry {
-                        height,
-                        block_id,
-                        peer_id: block.peer_id,
-                        fact: block.fact,
-                        source: block.source,
-                        retained_bytes: block.retained_bytes,
-                    });
-                } else {
-                    retained.insert(block_id, block);
-                }
-            }
-            if !retained.is_empty() {
-                self.deferred_heard_blocks.insert(height, retained);
-            }
-        }
+                        ready.push(DeferredFlushEntry {
+                            height: *height,
+                            block_id,
+                            peer_id: block.peer_id,
+                            fact: block.fact,
+                            source: block.source,
+                            retained_bytes: block.retained_bytes,
+                        });
+                    }
+                    blocks.is_empty()
+                });
+        drained.for_each(drop);
         if !ready.is_empty() {
             self.note_deferred_changed();
         }
@@ -5790,6 +5836,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release timing probe for retained prefetches"]
+    fn deferred_retained_scan_latency() {
+        for count in [1, 32, 128] {
+            let mut state = P2PState::new(isolated_test_metrics(), 100);
+            state.first_negative = count;
+            for height in 1..=count {
+                assert!(state.defer_heard_block_with_source(
+                    PeerId::random(),
+                    height,
+                    height.to_string(),
+                    dummy_heard_block_fact(),
+                    BlockSource::Prefetch,
+                ));
+            }
+            let bytes = state.deferred_heard_block_total_bytes();
+            let start = Instant::now();
+            for _ in 0..1000 {
+                assert!(
+                    std::hint::black_box(state.take_ready_deferred_heard_block_entries())
+                        .is_empty()
+                );
+            }
+            let elapsed_ns = start.elapsed().as_nanos();
+            assert_eq!(state.deferred_heard_block_total() as u64, count);
+            assert_eq!(state.deferred_heard_block_total_bytes(), bytes);
+            println!("parked={count} ns_per_scan={}", elapsed_ns / 1000);
+        }
+    }
+
+    #[test]
+    fn late_deferred_cleanup_cannot_cancel_a_replacement_block_claim() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let now = Instant::now();
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", false, now));
+        let old = state.processing_block_claim("a").unwrap();
+        state.finish_processing_block_seen("a");
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", true, now));
+        let current = state.processing_block_claim("a").unwrap();
+        state.cancel_processing_block_claim("a", old);
+        assert!(!state.try_start_processing_block_with_seen_replay_at("a", true, now));
+        state.cancel_processing_block_claim("a", current);
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", true, now));
+    }
+
+    #[test]
     fn retained_future_gossip_hint_requires_current_frontier_and_pending_gossip() {
         let mut state = P2PState::new(isolated_test_metrics(), 100);
         let peer = PeerId::random();
@@ -5903,6 +5994,47 @@ mod tests {
         }
         assert!(!state.has_deferred_block_at_height(51));
         assert_eq!(state.deferred_heard_block_total(), 0);
+    }
+
+    #[test]
+    fn mixed_deferred_height_keeps_unrequested_prefetch_until_kernel_demand() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let peer = PeerId::random();
+        state.first_negative = 11;
+        for (id, source) in [
+            ("a", BlockSource::Gossip),
+            ("b", BlockSource::Prefetch),
+            ("c", BlockSource::Gossip),
+        ] {
+            assert!(state.defer_heard_block_with_source(
+                peer,
+                11,
+                id.into(),
+                dummy_heard_block_fact(),
+                source,
+            ));
+        }
+        let bytes = state.deferred_heard_block_total_bytes();
+        let ready = state.take_ready_deferred_heard_block_entries();
+        assert_eq!(
+            ready
+                .iter()
+                .map(|entry| entry.block_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert!(state.take_ready_deferred_heard_block_entries().is_empty());
+        assert_eq!(state.deferred_heard_block_total_bytes(), bytes);
+        for entry in &ready {
+            state.complete_deferred_heard_block_entry(entry);
+        }
+        assert_eq!(state.deferred_heard_block_total(), 1);
+        state.note_kernel_block_height_requested(11);
+        let final_batch = state.take_ready_deferred_heard_block_entries();
+        assert_eq!(final_batch.len(), 1);
+        assert_eq!(final_batch[0].block_id, "b");
+        state.complete_deferred_heard_block_entry(&final_batch[0]);
+        assert_eq!(state.deferred_heard_block_total_bytes(), 0);
     }
 
     #[test]

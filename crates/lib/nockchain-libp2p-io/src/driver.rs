@@ -4,7 +4,7 @@ use std::error::Error;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -1016,7 +1016,6 @@ pub fn make_libp2p_driver(
                     traffic_cop.clone(),
                     driver_state.clone(),
                     metrics.clone(),
-                    swarm_tx.clone(),
                     lag_signal.clone(),
                     frontier_reconcile_interval,
                 ),
@@ -1088,14 +1087,20 @@ pub fn make_libp2p_driver(
                 equix_builder.clone(),
                 swarm_action_queue_capacity,
             );
-            let deferred_flush_running = Arc::new(AtomicBool::new(false));
+            // The sole consumer must run even while the swarm is backpressured.
+            // A stopped consumer is a driver failure, not a completed request.
+            let mut deferred_worker = tokio::task::JoinSet::new();
+            deferred_worker.spawn(gen2::run_deferred_worker(
+                traffic_cop.clone(),
+                metrics.clone(),
+                driver_state.clone(),
+            ));
             loop {
                 if let Some(swarm_action) = buffered_swarm_actions.pop_front() {
                     process_swarm_action(
-                        swarm_action, &mut swarm, &swarm_tx, &deferred_flush_running,
-                        &mut join_set, &driver_state, &metrics, &peer_exclusions,
-                        &mut equix_builder, &mut gossip, &mut pending_gen2_batches, req_res_limits,
-                        &traffic_cop,
+                        swarm_action, &mut swarm, &swarm_tx, &mut join_set, &driver_state,
+                        &metrics, &peer_exclusions, &mut equix_builder, &mut gossip,
+                        &mut pending_gen2_batches, req_res_limits,
                     )
                     .await?;
                     continue;
@@ -1105,6 +1110,13 @@ pub fn make_libp2p_driver(
                     nockchain_timer_mutex.clone().lock_owned().await
                 };
                 tokio::select! {
+                    Some(result) = deferred_worker.join_next() => {
+                        error!(?result, "Deferred block worker stopped; shutting down node");
+                        if let Err(err) = effect_handle.exit.exit(1).await {
+                            error!(%err, "Failed to signal node shutdown");
+                        }
+                        return Err(NockAppError::OtherError("Deferred block worker stopped".into()));
+                    }
                     Some(prepared) = gossip.next() => {
                         prepared?.send(&mut swarm, &driver_state, &metrics).await;
                     }
@@ -2158,10 +2170,6 @@ async fn handle_effect_with_dispatcher(
             }
 
             if let Some(height) = requested_block_height {
-                {
-                    let mut state_guard = driver_state.lock().await;
-                    state_guard.note_kernel_block_height_requested(height);
-                }
                 let (
                     ready_cache_hit,
                     deferred_cache_hit,
@@ -2169,9 +2177,19 @@ async fn handle_effect_with_dispatcher(
                     frontier,
                     future_gossip_height,
                 ) = {
-                    let state_guard = driver_state.lock().await;
+                    let mut state_guard = driver_state.lock().await;
+                    let demand_us = tracing::enabled!(target: "nockchain::deferred_flush", tracing::Level::DEBUG)
+                        .then(traffic_cop::observation_time_us);
+                    state_guard.note_kernel_block_height_requested(height);
+                    let ready = state_guard.wake_deferred_at_height(height);
+                    debug!(
+                        target: "nockchain::deferred_flush",
+                        monotonic_us = demand_us,
+                        height, ready, frontier = state_guard.first_negative,
+                        "Kernel requested block height"
+                    );
                     (
-                        state_guard.has_ready_deferred_block_at_height(height),
+                        ready,
                         state_guard.has_deferred_block_at_height(height),
                         state_guard.is_prefetch_inflight_covering_height(height),
                         state_guard.first_negative,
@@ -2180,18 +2198,6 @@ async fn handle_effect_with_dispatcher(
                 };
                 if ready_cache_hit {
                     metrics.prefetch_cache_hits_total.increment();
-                    trace!(
-                        height,
-                        "Queueing deferred flush for buffered block-by-height request at frontier"
-                    );
-                    swarm_actions
-                        .dispatch(SwarmAction::FlushDeferredHeardBlocks)
-                        .await
-                        .map_err(|_| {
-                            NockAppError::OtherError(String::from(
-                                "Failed to queue deferred heard-block flush",
-                            ))
-                        })?;
                 } else {
                     metrics.prefetch_cache_misses_total.increment();
                 }
@@ -2665,11 +2671,7 @@ async fn handle_effect_with_dispatcher(
                     debug!(monotonic_us = traffic_cop::observation_time_us(),
                         block_id = %block_id_str, block_height,
                         "Kernel observed block");
-                    // The `state_guard` MUST be released before the
-                    // `swarm_tx.send(FlushDeferredHeardBlocks)` below. The
-                    // inner `{ ... }` block expression provides that scope.
-                    // Release the state guard before sending queued swarm actions.
-                    let should_flush_deferred = {
+                    {
                         let mut state_guard = driver_state.lock().await;
                         state_guard.finish_processing_block_seen(&block_id_str);
                         #[cfg(test)]
@@ -2689,17 +2691,7 @@ async fn handle_effect_with_dispatcher(
                                 state_guard.advance_seen_frontier(block_height);
                             }
                         }
-                        state_guard.has_ready_deferred_heard_blocks()
-                    };
-                    if should_flush_deferred {
-                        swarm_actions
-                            .dispatch(SwarmAction::FlushDeferredHeardBlocks)
-                            .await
-                            .map_err(|_| {
-                                NockAppError::OtherError(String::from(
-                                    "Failed to queue deferred heard-block flush",
-                                ))
-                            })?;
+                        state_guard.wake_deferred_if_ready();
                     }
                 }
                 SeenEffect::Tx { tx_id_str } => {

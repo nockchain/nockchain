@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use libp2p::peer_store::Store;
@@ -20,7 +19,6 @@ use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{OutboundRequestContext, P2PState};
 use crate::p2p_util::{log_fail2ban_ipv4, log_fail2ban_ipv6};
 use crate::tracked_join_set::TrackedJoinSet;
-use crate::traffic_cop;
 
 #[derive(Debug)]
 pub(crate) enum SwarmAction {
@@ -28,7 +26,6 @@ pub(crate) enum SwarmAction {
         channel: ResponseChannel<crate::behaviour::TransportResponse>,
         response: NockchainResponse,
     },
-    FlushDeferredHeardBlocks,
     QueueKernelRequest {
         peer_id: PeerId,
         request_message: ByteBuf,
@@ -189,7 +186,6 @@ pub(super) async fn process_swarm_action(
     swarm_action: SwarmAction,
     swarm: &mut Swarm<NockchainBehaviour>,
     swarm_tx: &mpsc::Sender<SwarmAction>,
-    deferred_flush_running: &Arc<AtomicBool>,
     join_set: &mut TrackedJoinSet<Result<(), NockAppError>>,
     driver_state: &Arc<Mutex<P2PState>>,
     metrics: &Arc<NockchainP2PMetrics>,
@@ -198,7 +194,6 @@ pub(super) async fn process_swarm_action(
     gossip: &mut GossipProofs,
     pending_gen2_batches: &mut BTreeMap<PeerId, gen2::PendingGen2Batch>,
     req_res_limits: gen2::ReqResRuntimeLimits,
-    traffic_cop: &traffic_cop::TrafficCop,
 ) -> Result<(), NockAppError> {
     match swarm_action {
         SwarmAction::QueueKernelRequest {
@@ -239,45 +234,6 @@ pub(super) async fn process_swarm_action(
         }
         SwarmAction::RetryRequests { requests, delay } => {
             gen2::spawn_retry_requests(join_set, swarm_tx, requests, delay);
-            Ok(())
-        }
-        SwarmAction::FlushDeferredHeardBlocks => {
-            if deferred_flush_running.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
-            let running = Arc::clone(deferred_flush_running);
-            let tx = swarm_tx.clone();
-            let traffic = traffic_cop.clone();
-            let metrics = Arc::clone(metrics);
-            let state = Arc::clone(driver_state);
-            let mut recovery =
-                gen2::DeferredFlushRecovery::new(Arc::clone(&state), tx.clone(), Some(running));
-            join_set.spawn("deferred_flush".to_string(), async move {
-                let result = async {
-                    loop {
-                        let mut actions = SwarmActionDispatcher::Channel(&tx);
-                        if gen2::flush_ready_deferred_heard_blocks_with_dispatcher(
-                            &traffic, &metrics, &state, &mut actions, &mut recovery,
-                        )
-                        .await?
-                            == 0
-                        {
-                            break;
-                        }
-                    }
-                    Ok(())
-                }
-                .await;
-                let ready_remaining = recovery.finish().await?;
-                if let Err(err) = result.as_ref() {
-                    error!(
-                        error = %err,
-                        ready_remaining,
-                        "Deferred heard-block flush worker failed"
-                    );
-                }
-                result
-            });
             Ok(())
         }
         SwarmAction::SendResponse { channel, response } => {

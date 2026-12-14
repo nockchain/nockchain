@@ -1,16 +1,16 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use libp2p::PeerId;
 use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
 use nockvm::noun::{NounAllocator, NounHandle};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::driver::gen2::*;
-use crate::driver::SwarmActionDispatcher;
+use super::routing::{route_ready_response_fact_with_dispatcher, PreparedBlock, RouteRetirement};
 use crate::messages::NockchainFact;
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{DeferredFlushEntry, P2PState};
@@ -19,6 +19,7 @@ use crate::traffic_cop;
 
 const TIP5_ZSET_MAX_ITEMS: usize = 65_536;
 const TIP5_ZSET_MAX_STACK: usize = 65_536;
+const DEFERRED_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub(crate) async fn track_future_heard_block_tx_hints(
     peer: PeerId,
@@ -119,123 +120,86 @@ pub(crate) fn future_heard_block_details(
     let height = heard_block_height_from_fact_poke(fact_poke)?;
     Ok(Some((block_id.clone(), height)))
 }
-/// Owns the drained entries until each route completes. On cancellation,
-/// restoration precedes releasing the single-worker flag and rearming.
-pub(crate) struct DeferredFlushRecovery {
+
+/// One worker owns all deferred routes. Notify retains a permit when a
+/// producer makes more work eligible while a batch is in the kernel.
+pub(crate) async fn run_deferred_worker(
+    traffic: traffic_cop::TrafficCop,
+    metrics: Arc<NockchainP2PMetrics>,
     state: Arc<Mutex<P2PState>>,
-    swarm_tx: mpsc::Sender<SwarmAction>,
-    running: Option<Arc<AtomicBool>>,
+) -> Result<(), NockAppError> {
+    let ready = state.lock().await.deferred_ready();
+    loop {
+        ready.notified().await;
+        if flush_ready_deferred_heard_blocks(&traffic, &metrics, &state)
+            .await
+            .is_err()
+        {
+            // Restoration can already have supplied the next permit. Don't
+            // spin on a full traffic queue, even if more blocks arrive.
+            tokio::time::sleep(DEFERRED_RETRY_DELAY).await;
+        }
+    }
+}
+
+/// The first pending entry owns the current route until its lease is
+/// released. Cancellation can also land between routing and taking the lock.
+struct DeferredFlushRecovery<'a> {
+    state: &'a Arc<Mutex<P2PState>>,
     pending: std::vec::IntoIter<DeferredFlushEntry>,
-    active: Option<DeferredFlushEntry>,
-    retirement: Option<oneshot::Receiver<std::time::Duration>>,
-    disarmed: bool,
+    retirement: Option<RouteRetirement>,
+    completed: bool,
 }
 
-impl DeferredFlushRecovery {
-    pub(crate) fn new(
-        state: Arc<Mutex<P2PState>>,
-        swarm_tx: mpsc::Sender<SwarmAction>,
-        running: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            state,
-            swarm_tx,
-            running,
-            pending: Vec::new().into_iter(),
-            active: None,
-            retirement: None,
-            disarmed: false,
-        }
-    }
-
-    async fn restore_pending(&mut self) {
-        if self.active.is_none() && self.pending.len() == 0 {
-            return;
-        }
-        let mut state = self.state.lock().await;
-        let active = self.active.take();
-        let pending = std::mem::replace(&mut self.pending, Vec::new().into_iter());
-        state.requeue_deferred_heard_block_entries(active.into_iter().chain(pending));
-    }
-
-    pub(crate) async fn finish(&mut self) -> Result<bool, NockAppError> {
-        self.restore_pending().await;
-        if let Some(running) = self.running.take() {
-            running.store(false, Ordering::Release);
-        }
-        // Recover wakeups coalesced between the final empty take and flag
-        // release, including ready entries restored after a route error.
-        let ready_remaining = self.state.lock().await.has_ready_deferred_heard_blocks();
-        if ready_remaining {
-            self.swarm_tx
-                .send(SwarmAction::FlushDeferredHeardBlocks)
-                .await
-                .map_err(|_| {
-                    NockAppError::OtherError(String::from("deferred flush queue closed"))
-                })?;
-        }
-        self.disarmed = true;
-        Ok(ready_remaining)
-    }
-}
-
-impl Drop for DeferredFlushRecovery {
+impl Drop for DeferredFlushRecovery<'_> {
     fn drop(&mut self) {
-        if self.disarmed {
+        if self.pending.len() == 0 {
             return;
         }
-        let state = Arc::clone(&self.state);
-        let swarm_tx = self.swarm_tx.clone();
-        let running = self.running.take();
-        let active = self.active.take();
-        let pending = std::mem::replace(&mut self.pending, Vec::new().into_iter());
-        let retirement = self.retirement.take();
+        let state = Arc::clone(self.state);
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut retirement = self.retirement.take();
+        let completed = self.completed;
         tokio::spawn(async move {
-            // A dispatched consensus poke must retire before its claim is
-            // cleared or its retained entry can be restored and rearmed.
-            if let Some(retirement) = retirement {
-                let _ = retirement.await;
+            if let Some(route) = retirement.as_mut() {
+                let _ = route.wait().await;
             }
-            let ready_remaining = {
-                let mut state = state.lock().await;
-                if let Some(entry) = active.as_ref() {
-                    state.cancel_processing_block(&entry.block_id);
-                }
-                state.requeue_deferred_heard_block_entries(active.into_iter().chain(pending));
-                if let Some(running) = running {
-                    running.store(false, Ordering::Release);
-                }
-                state.has_ready_deferred_heard_blocks()
-            };
-            if ready_remaining {
-                let _ = swarm_tx.send(SwarmAction::FlushDeferredHeardBlocks).await;
+            let mut state = state.lock().await;
+            if let Some(route) = retirement {
+                route.release_claim(&mut state);
             }
+            if completed {
+                state.complete_deferred_heard_block_entry(
+                    &pending.next().expect("completed entry still leased"),
+                );
+            }
+            if pending.len() != 0 {
+                state.requeue_deferred_heard_block_entries(pending);
+            }
+            state.wake_deferred_if_ready();
         });
     }
 }
 
-pub(crate) async fn flush_ready_deferred_heard_blocks_with_dispatcher(
+pub(crate) async fn flush_ready_deferred_heard_blocks(
     traffic: &traffic_cop::TrafficCop,
     metrics: &Arc<NockchainP2PMetrics>,
     driver_state: &Arc<Mutex<P2PState>>,
-    _swarm_actions: &mut SwarmActionDispatcher<'_>,
-    recovery: &mut DeferredFlushRecovery,
 ) -> Result<usize, NockAppError> {
-    let (ready, frontier_start, backlog_start) = {
-        let mut state = driver_state.lock().await;
-        let frontier = state.first_negative;
-        let backlog = state.deferred_heard_block_total();
-        (
-            state.take_ready_deferred_heard_block_entries(),
-            frontier,
-            backlog,
-        )
-    };
+    let mut state = driver_state.lock().await;
+    let frontier_start = state.first_negative;
+    let backlog_start = state.deferred_heard_block_total();
+    let ready = state.take_ready_deferred_heard_block_entries();
     if ready.is_empty() {
         return Ok(0);
     }
     let ready_len = ready.len();
-    recovery.pending = ready.into_iter();
+    let mut recovery = DeferredFlushRecovery {
+        state: driver_state,
+        pending: ready.into_iter(),
+        retirement: None,
+        completed: false,
+    };
     static FLUSH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let flush_id = FLUSH_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let flush_start = Instant::now();
@@ -246,32 +210,27 @@ pub(crate) async fn flush_ready_deferred_heard_blocks_with_dispatcher(
         "Flushing deferred heard-blocks at current frontier"
     );
     let mut completed = 0usize;
-    while let Some(entry) = recovery.pending.next() {
-        recovery.active = Some(entry);
-        let entry = recovery.active.as_mut().expect("active deferred entry");
-        let valid = {
-            let state = driver_state.lock().await;
-            state.has_deferred_heard_block_lease(entry.height, &entry.block_id)
-        };
-        if !valid {
-            let mut state = driver_state.lock().await;
+    while let Some(entry) = recovery.pending.as_mut_slice().first_mut() {
+        if !state.has_deferred_heard_block_lease(entry.height, &entry.block_id) {
             state.complete_deferred_heard_block_entry(entry);
-            recovery.active.take();
+            recovery.pending.next();
             continue;
         }
+        drop(state);
         let route_start = Instant::now();
         // A bad page is terminal; retrying the same decode error forever
         // would prevent every later ready entry from reaching its consumer.
-        let validation = heard_block_height_from_fact_poke(entry.fact.fact_poke());
+        let validation = PreparedBlock::decode(entry.peer_id, entry.fact.fact_poke());
         let permanent_error = validation.is_err();
         let result = match validation {
-            Ok(_) => {
-                super::routing::route_ready_response_fact_with_dispatcher(
+            Ok(block) => {
+                route_ready_response_fact_with_dispatcher(
                     entry.peer_id,
                     &mut entry.fact,
                     traffic,
                     metrics,
                     driver_state,
+                    Some(block),
                     Some(entry.height),
                     &mut recovery.retirement,
                 )
@@ -288,15 +247,19 @@ pub(crate) async fn flush_ready_deferred_heard_blocks_with_dispatcher(
             outcome = if result.is_ok() { "completed" } else { "error" },
             "Completed deferred heard-block route"
         );
-        if result.is_ok() || permanent_error {
-            let mut state = driver_state.lock().await;
+        recovery.completed = result.is_ok() || permanent_error;
+        state = driver_state.lock().await;
+        if recovery.completed {
             state.complete_deferred_heard_block_entry(entry);
-            recovery.active.take();
+            recovery.pending.next();
+            recovery.completed = false;
         }
         if let Err(error) = result {
-            let restored = recovery.pending.len() + usize::from(recovery.active.is_some());
-            recovery.restore_pending().await;
-            let state = driver_state.lock().await;
+            let restored = recovery.pending.len();
+            if restored != 0 {
+                state.requeue_deferred_heard_block_entries(std::mem::take(&mut recovery.pending));
+            }
+            state.wake_deferred_if_ready();
             warn!(
                 target: "nockchain::deferred_flush",
                 monotonic_us = traffic_cop::observation_time_us(),
@@ -312,7 +275,7 @@ pub(crate) async fn flush_ready_deferred_heard_blocks_with_dispatcher(
         }
         completed += 1;
     }
-    let state = driver_state.lock().await;
+    state.wake_deferred_if_ready();
     info!(
         target: "nockchain::deferred_flush",
         monotonic_us = traffic_cop::observation_time_us(),
@@ -324,23 +287,6 @@ pub(crate) async fn flush_ready_deferred_heard_blocks_with_dispatcher(
         "Completed deferred heard-block flush"
     );
     Ok(completed)
-}
-
-#[cfg(test)]
-pub(crate) async fn flush_ready_deferred_heard_blocks(
-    traffic: &traffic_cop::TrafficCop,
-    metrics: &Arc<NockchainP2PMetrics>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    swarm_tx: &mpsc::Sender<SwarmAction>,
-) -> Result<usize, NockAppError> {
-    let mut swarm_actions = SwarmActionDispatcher::Channel(swarm_tx);
-    let mut recovery = DeferredFlushRecovery::new(Arc::clone(driver_state), swarm_tx.clone(), None);
-    let result = flush_ready_deferred_heard_blocks_with_dispatcher(
-        traffic, metrics, driver_state, &mut swarm_actions, &mut recovery,
-    )
-    .await;
-    recovery.finish().await?;
-    result
 }
 
 pub(crate) fn page_tx_ids_noun<'a>(page: NounHandle<'a>) -> Result<NounHandle<'a>, NockAppError> {
@@ -423,6 +369,7 @@ mod tests {
     use nockapp::nockapp::test::setup_nockapp;
     use nockvm::noun::{D, T};
     use nockvm_macros::tas;
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::config::LibP2PConfig;
@@ -499,7 +446,6 @@ mod tests {
             }
         }
         let (traffic, _tasks, mut kernel) = traffic().await;
-        let (swarm_tx, _swarm_rx) = mpsc::channel(1);
         let mut gossip = std::pin::pin!(traffic.poke_high_priority(
             traffic_cop::HighPriorityWire::Peer(Libp2pWire::Gossip(peer)),
             fact("gossip", 1).fact_poke().clone(),
@@ -507,7 +453,7 @@ mod tests {
             None,
         ));
         let mut flush = std::pin::pin!(flush_ready_deferred_heard_blocks(
-            &traffic, &metrics, &state, &swarm_tx,
+            &traffic, &metrics, &state
         ));
         // Poll both producers before yielding to the single-threaded dispatcher.
         assert!(gossip.as_mut().now_or_never().is_none());
@@ -559,9 +505,10 @@ mod tests {
             assert!(state.defer_heard_block(peer, 3, "later".to_owned(), fact("later", 3)));
         }
         let (traffic, _tasks, mut kernel) = traffic().await;
-        let (swarm_tx, mut swarm_rx) = mpsc::channel(8);
+        let ready = state.lock().await.deferred_ready();
+        assert!(ready.notified().now_or_never().is_some());
         assert!(
-            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state, &swarm_tx)
+            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state)
                 .await
                 .is_err()
         );
@@ -573,10 +520,7 @@ mod tests {
             assert!(state.has_kernel_block_height_request(2));
             assert!(state.has_ready_deferred_block_at_height(3));
         }
-        assert!(matches!(
-            swarm_rx.recv().await,
-            Some(SwarmAction::FlushDeferredHeardBlocks)
-        ));
+        assert!(ready.notified().now_or_never().is_some());
         let consumer = tokio::spawn(async move {
             let mut delivered = Vec::new();
             for _ in 0..2 {
@@ -600,7 +544,7 @@ mod tests {
             delivered
         });
         assert_eq!(
-            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state, &swarm_tx)
+            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state)
                 .await
                 .expect("restored tail should drain"),
             2,
@@ -609,7 +553,76 @@ mod tests {
         assert_eq!(state.lock().await.deferred_heard_block_total(), 0);
     }
 
-    async fn cancelled_dispatched_route_waits_for_retirement(kernel_error: bool) {
+    #[tokio::test]
+    async fn deferred_worker_delays_retry_until_backpressure_clears() {
+        let metrics = metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(
+            Arc::clone(&metrics),
+            LibP2PConfig::default().seen_tx_clear_interval,
+        )));
+        let peer = PeerId::random();
+        {
+            let mut state = state.lock().await;
+            state.first_negative = 1;
+            assert!(state.defer_heard_block(peer, 1, "retry".to_owned(), fact("retry", 1)));
+        }
+        let (traffic, _tasks, mut kernel) = traffic().await;
+        tokio::time::pause();
+        // Fill even the reserved deferred slot before yielding to the cop.
+        // Dropping the queued futures lets it drain them without kernel I/O.
+        let full = loop {
+            let mut cause = NounSlab::new();
+            cause.set_root(D(0));
+            let poke = traffic.poke_high_priority(
+                traffic_cop::HighPriorityWire::DeferredBlock(peer),
+                cause,
+                Box::pin(async { false }),
+                None,
+            );
+            if let Some(result) = tokio::task::unconstrained(poke).now_or_never() {
+                break result;
+            }
+        };
+        assert!(matches!(full, Err(NockAppError::MPSCFullError(_))));
+        let mut worker = Box::pin(run_deferred_worker(traffic, metrics, Arc::clone(&state)));
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert!(state.lock().await.has_ready_deferred_block_at_height(1));
+        let worker = tokio::spawn(worker);
+        assert!(
+            tokio::time::timeout(DEFERRED_RETRY_DELAY / 2, kernel.recv())
+                .await
+                .is_err()
+        );
+        let action = tokio::time::timeout(Duration::from_secs(2), kernel.recv())
+            .await
+            .expect("restored work should retry without another producer")
+            .expect("kernel channel should stay open");
+        let IOAction::Poke {
+            poke, ack_channel, ..
+        } = action
+        else {
+            panic!("expected a block poke");
+        };
+        assert_eq!(heard_block_height_from_fact_poke(&poke).expect("height"), 1);
+        ack_channel
+            .send(PokeResult::Ack)
+            .expect("retry should wait");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.lock().await.deferred_heard_block_total() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("acknowledged retry should release its lease");
+        assert!(
+            kernel.try_recv().is_err(),
+            "retry must deliver exactly once"
+        );
+        worker.abort();
+        assert!(worker.await.expect_err("worker should stop").is_cancelled());
+    }
+
+    async fn cancelled_dispatched_route_waits_for_retirement(kernel_error: bool, replay: bool) {
         let metrics = metrics();
         let state = Arc::new(Mutex::new(P2PState::new(
             Arc::clone(&metrics),
@@ -623,21 +636,8 @@ mod tests {
             assert!(state.defer_heard_block(peer, 2, "tail".to_owned(), fact("tail", 2)));
         }
         let (traffic, _tasks, mut kernel) = traffic().await;
-        let (swarm_tx, mut swarm_rx) = mpsc::channel(8);
-        let running = Arc::new(AtomicBool::new(true));
-        let mut recovery = DeferredFlushRecovery::new(
-            Arc::clone(&state),
-            swarm_tx.clone(),
-            Some(Arc::clone(&running)),
-        );
-        let worker_state = Arc::clone(&state);
-        let worker = tokio::spawn(async move {
-            let mut actions = SwarmActionDispatcher::Channel(&swarm_tx);
-            flush_ready_deferred_heard_blocks_with_dispatcher(
-                &traffic, &metrics, &worker_state, &mut actions, &mut recovery,
-            )
-            .await
-        });
+        let ready = state.lock().await.deferred_ready();
+        let worker = tokio::spawn(run_deferred_worker(traffic, metrics, Arc::clone(&state)));
         let ack_channel = match kernel
             .recv()
             .await
@@ -653,15 +653,25 @@ mod tests {
             .await
             .expect_err("worker should be cancelled")
             .is_cancelled());
-        assert!(
-            running.load(Ordering::Acquire),
-            "a dispatched route retains the worker flag"
-        );
         drop(state_guard);
-        assert!(
-            running.load(Ordering::Acquire),
-            "kernel retirement precedes restoration"
-        );
+        tokio::task::yield_now().await;
+        assert!(ready.notified().now_or_never().is_none());
+        let replacement = {
+            let mut state = state.lock().await;
+            assert!(state.is_processing_block("active"));
+            assert!(!state.has_ready_deferred_heard_blocks());
+            if replay {
+                state.finish_processing_block_seen("active");
+                assert!(state.try_start_processing_block_with_seen_replay("active", true));
+                Some(
+                    state
+                        .processing_block_claim("active")
+                        .expect("replay claim"),
+                )
+            } else {
+                None
+            }
+        };
         if kernel_error {
             drop(ack_channel);
         } else {
@@ -669,35 +679,36 @@ mod tests {
                 .send(PokeResult::Nack)
                 .expect("dispatched poke should still await kernel result");
         }
-        assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), swarm_rx.recv())
-                .await
-                .expect("cancelled worker should rearm"),
-            Some(SwarmAction::FlushDeferredHeardBlocks),
-        ));
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .expect("retired worker should restore its leases");
         let state_guard = state.lock().await;
-        assert!(!running.load(Ordering::Acquire));
         assert_eq!(state_guard.deferred_heard_block_total(), 2);
         assert!(state_guard.has_ready_deferred_block_at_height(1));
         assert!(state_guard.has_ready_deferred_block_at_height(2));
-        assert!(!state_guard.is_processing_block("active"));
+        assert_eq!(state_guard.processing_block_claim("active"), replacement);
         drop(state_guard);
     }
 
     #[tokio::test]
     async fn cancelled_route_restores_active_and_tail_after_dispatched_nack() {
-        cancelled_dispatched_route_waits_for_retirement(false).await;
+        cancelled_dispatched_route_waits_for_retirement(false, false).await;
     }
 
     #[tokio::test]
     async fn cancelled_route_restores_active_and_tail_after_dispatched_error() {
-        cancelled_dispatched_route_waits_for_retirement(true).await;
+        cancelled_dispatched_route_waits_for_retirement(true, false).await;
     }
 
-    async fn cancelled_queued_route_keeps_active_and_tail_deliverable(blocking_error: bool) {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
+    #[tokio::test]
+    async fn cancelled_route_does_not_release_a_newer_claim_after_kernel_error() {
+        cancelled_dispatched_route_waits_for_retirement(true, true).await;
+    }
 
+    async fn cancelled_queued_route_keeps_active_and_tail_deliverable(
+        blocking_error: bool,
+        other_claim: bool,
+    ) {
         use nockapp::wire::{SystemWire, Wire};
 
         let metrics = metrics();
@@ -734,41 +745,36 @@ mod tests {
             IOAction::Poke { ack_channel, .. } => ack_channel,
             IOAction::Peek { .. } => panic!("blocking operation should poke"),
         };
-        let (swarm_tx, mut swarm_rx) = mpsc::channel(8);
-        let running = Arc::new(AtomicBool::new(true));
-        let mut recovery = DeferredFlushRecovery::new(
-            Arc::clone(&state),
-            swarm_tx.clone(),
-            Some(Arc::clone(&running)),
-        );
-        let worker_state = Arc::clone(&state);
-        let worker_traffic = traffic.clone();
-        let worker_metrics = Arc::clone(&metrics);
-        let worker_tx = swarm_tx.clone();
-        let mut worker = Box::pin(async move {
-            let mut actions = SwarmActionDispatcher::Channel(&worker_tx);
-            flush_ready_deferred_heard_blocks_with_dispatcher(
-                &worker_traffic, &worker_metrics, &worker_state, &mut actions, &mut recovery,
+        let ready = state.lock().await.deferred_ready();
+        let existing_claim = if other_claim {
+            let mut state = state.lock().await;
+            assert!(state.try_start_processing_block("active"));
+            Some(
+                state
+                    .processing_block_claim("active")
+                    .expect("existing claim"),
             )
-            .await
-        });
+        } else {
+            None
+        };
+        let mut worker = Box::pin(run_deferred_worker(
+            traffic.clone(),
+            Arc::clone(&metrics),
+            Arc::clone(&state),
+        ));
         // All state locks are free. Polling until Pending queues the actual
         // deferred route behind the kernel operation held by this consumer.
-        poll_fn(|cx| {
-            assert!(worker.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
+        assert!(worker.as_mut().now_or_never().is_none());
         {
             let state = state.lock().await;
             assert!(!state.has_ready_deferred_heard_blocks());
             assert!(state.has_deferred_heard_block_lease(1, "active"));
-            assert!(!state.is_processing_block("active"));
+            assert_eq!(state.processing_block_claim("active"), existing_claim);
         }
         drop(worker);
-        assert!(running.load(Ordering::Acquire));
+        tokio::task::yield_now().await;
         assert!(
-            swarm_rx.try_recv().is_err(),
+            ready.notified().now_or_never().is_none(),
             "cancelled queued work has not retired yet"
         );
         if blocking_error {
@@ -786,20 +792,16 @@ mod tests {
                 Ok(PokeResult::Nack)
             ));
         }
-        assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), swarm_rx.recv())
-                .await
-                .expect("retired queued route should rearm"),
-            Some(SwarmAction::FlushDeferredHeardBlocks),
-        ));
-        assert!(
-            swarm_rx.try_recv().is_err(),
-            "cancellation should rearm one worker"
-        );
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .expect("retired queued route should restore its leases");
+        assert!(ready.notified().now_or_never().is_none());
         {
-            let state = state.lock().await;
-            assert!(!running.load(Ordering::Acquire));
-            assert!(!state.is_processing_block("active"));
+            let mut state = state.lock().await;
+            assert_eq!(state.processing_block_claim("active"), existing_claim);
+            if let Some(claim) = existing_claim {
+                state.cancel_processing_block_claim("active", claim);
+            }
             assert!(state.has_ready_deferred_block_at_height(1));
             assert!(state.has_ready_deferred_block_at_height(2));
         }
@@ -826,7 +828,7 @@ mod tests {
             delivered
         });
         assert_eq!(
-            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state, &swarm_tx)
+            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state)
                 .await
                 .expect("restored routes should complete"),
             2,
@@ -840,12 +842,17 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_queued_route_is_deliverable_after_blocking_nack_without_seen() {
-        cancelled_queued_route_keeps_active_and_tail_deliverable(false).await;
+        cancelled_queued_route_keeps_active_and_tail_deliverable(false, false).await;
     }
 
     #[tokio::test]
     async fn cancelled_queued_route_is_deliverable_after_blocking_error_without_seen() {
-        cancelled_queued_route_keeps_active_and_tail_deliverable(true).await;
+        cancelled_queued_route_keeps_active_and_tail_deliverable(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_route_preserves_an_unrelated_processing_claim() {
+        cancelled_queued_route_keeps_active_and_tail_deliverable(true, true).await;
     }
 
     async fn invalidated_leased_material_is_not_replayed(peer_disconnect: bool) {
@@ -878,24 +885,12 @@ mod tests {
             assert!(state.defer_heard_block(peer, 2, "discarded".to_owned(), fact("discarded", 2)));
         }
         let (traffic, _tasks, mut kernel) = traffic().await;
-        let (swarm_tx, mut swarm_rx) = mpsc::channel(8);
-        let running = Arc::new(AtomicBool::new(true));
-        let mut recovery = DeferredFlushRecovery::new(
+        let ready = state.lock().await.deferred_ready();
+        let worker = tokio::spawn(run_deferred_worker(
+            traffic.clone(),
+            Arc::clone(&metrics),
             Arc::clone(&state),
-            swarm_tx.clone(),
-            Some(Arc::clone(&running)),
-        );
-        let worker_state = Arc::clone(&state);
-        let worker_traffic = traffic.clone();
-        let worker_metrics = Arc::clone(&metrics);
-        let worker_tx = swarm_tx.clone();
-        let worker = tokio::spawn(async move {
-            let mut actions = SwarmActionDispatcher::Channel(&worker_tx);
-            flush_ready_deferred_heard_blocks_with_dispatcher(
-                &worker_traffic, &worker_metrics, &worker_state, &mut actions, &mut recovery,
-            )
-            .await
-        });
+        ));
         let ack_channel = match kernel
             .recv()
             .await
@@ -934,12 +929,12 @@ mod tests {
             .await
             .expect_err("worker should be cancelled")
             .is_cancelled());
-        assert!(running.load(Ordering::Acquire));
-        assert!(swarm_rx.try_recv().is_err());
+        assert!(state.lock().await.is_processing_block("active"));
+        assert!(ready.notified().now_or_never().is_none());
         // Exercise an actual failed kernel reply without any seen effect.
         drop(ack_channel);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while running.load(Ordering::Acquire) {
+            while state.lock().await.is_processing_block("active") {
                 tokio::task::yield_now().await;
             }
         })
@@ -953,7 +948,7 @@ mod tests {
                 assert_eq!(state.deferred_heard_block_total(), 0);
                 assert!(!state.has_ready_deferred_heard_blocks());
                 assert!(
-                    swarm_rx.try_recv().is_err(),
+                    ready.notified().now_or_never().is_none(),
                     "discarded session must not rearm"
                 );
                 assert!(state.defer_heard_block(peer, 1, "fresh".to_owned(), fact("fresh", 1)));
@@ -963,11 +958,8 @@ mod tests {
             }
         }
         if !peer_disconnect {
-            assert!(matches!(
-                swarm_rx.recv().await,
-                Some(SwarmAction::FlushDeferredHeardBlocks)
-            ));
-            assert!(swarm_rx.try_recv().is_err());
+            assert!(ready.notified().now_or_never().is_some());
+            assert!(ready.notified().now_or_never().is_none());
         }
         let consumer = tokio::spawn(async move {
             match kernel
@@ -992,7 +984,7 @@ mod tests {
             }
         });
         assert_eq!(
-            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state, &swarm_tx)
+            flush_ready_deferred_heard_blocks(&traffic, &metrics, &state)
                 .await
                 .expect("remaining valid material should drain"),
             1,

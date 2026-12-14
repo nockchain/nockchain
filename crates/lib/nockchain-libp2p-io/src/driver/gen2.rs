@@ -15,9 +15,8 @@ pub(crate) use batch::*;
 #[cfg(test)]
 pub(crate) use frontier::flush_ready_deferred_heard_blocks;
 pub(crate) use frontier::{
-    collect_tip5_zset_strings, flush_ready_deferred_heard_blocks_with_dispatcher,
-    future_heard_block_details, heard_block_height_from_fact_poke,
-    heard_block_tx_ids_from_fact_poke, track_future_heard_block_tx_hints, DeferredFlushRecovery,
+    collect_tip5_zset_strings, future_heard_block_details, heard_block_height_from_fact_poke,
+    heard_block_tx_ids_from_fact_poke, run_deferred_worker, track_future_heard_block_tx_hints,
 };
 use inbound::handle_inbound_request;
 use outbound::handle_outbound_response;
