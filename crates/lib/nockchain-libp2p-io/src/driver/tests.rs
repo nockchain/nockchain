@@ -7252,6 +7252,77 @@ async fn route_response_fact_deferred_future_heard_block_records_tx_hints_withou
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn elders_by_id_real_kernel_returns_genesis_and_nothing_for_unknown() {
+    use nockapp::utils::scry::ScryResult;
+
+    let live = build_live_traffic_cop(start_nockchain_app().await);
+    seed_fakenet_pre_genesis(&live.effect_handle).await;
+    send_born(&live.effect_handle).await;
+    let peer = PeerId::random();
+    let NockchainFact::HeardBlock(genesis_id, poke) = fake_genesis_block_message_fact() else {
+        panic!("expected a fakenet genesis block");
+    };
+    let result = live
+        .effect_handle
+        .poke(Libp2pWire::Response(peer).to_wire(), poke)
+        .await
+        .expect("genesis poke should complete");
+    assert!(matches!(result, PokeResult::Ack));
+    let tip = live
+        .traffic
+        .peek(None, kernel_io::heaviest_chain_scry_slab())
+        .await
+        .expect("tip peek should complete")
+        .expect("kernel should return the tip scry");
+    assert_eq!(
+        kernel_io::heaviest_chain_height_from_scry(&tip).expect("valid tip scry"),
+        Some(0),
+        "genesis must be accepted before looking up elders"
+    );
+
+    let peek_elders = async |id: &str| {
+        let mut slab = NounSlab::new();
+        let block_id = base58_tip5_hash_noun(&mut slab, id);
+        slab.set_root(block_id);
+        let path =
+            request_to_scry_slab(NockchainDataRequest::EldersById(id.to_owned(), peer, slab))
+                .expect("elders scry path should build");
+        live.traffic
+            .peek(Some(peer), path)
+            .await
+            .unwrap_or_else(|err| panic!("elders peek failed for {id}: {err:?}"))
+            .unwrap_or_else(|| panic!("kernel returned no elders scry for {id}"))
+    };
+
+    let known = peek_elders(&genesis_id).await;
+    let space = known.noun_space();
+    // SAFETY: the payload and its children are read while `known` is alive.
+    let ScryResult::Some(payload) = ScryResult::from_noun(unsafe { known.root() }, &space) else {
+        panic!("accepted genesis should have an elders payload");
+    };
+    let elders = payload.as_cell().expect("[oldest ids]");
+    let oldest = elders.head().as_atom().expect("oldest height");
+    assert_eq!(oldest.as_u64().expect("numeric height"), 0);
+    let ids = elders.tail().as_cell().expect("nonempty elders list");
+    assert_eq!(
+        tip5_hash_to_base58(ids.head().noun(), &space).expect("valid elder ID"),
+        genesis_id
+    );
+    let end = ids.tail().as_atom().expect("genesis has no earlier elders");
+    assert_eq!(end.as_u64().expect("list terminator"), 0);
+
+    let unknown_id = base58_for_tip5_seed(0x0123_4567_89ab_cdef);
+    assert_ne!(unknown_id, genesis_id);
+    let unknown = peek_elders(&unknown_id).await;
+    // Check before response conversion, which maps both BadPath and Nothing to a miss.
+    // SAFETY: the raw result is inspected while `unknown` is alive.
+    assert!(matches!(
+        ScryResult::from_noun(unsafe { unknown.root() }, &unknown.noun_space()),
+        ScryResult::Nothing
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heard_elders_re_emits_same_recovery_window_until_progress() {
     let mut checkpoint_app = start_nockchain_app().await;
     seed_fakenet_pre_genesis_direct(&mut checkpoint_app.app).await;
