@@ -1810,14 +1810,13 @@ INSERT INTO events (
         })
         .unwrap();
         assert_eq!(log.replay_events_after(0).unwrap().len(), 6);
-        let newest = SnapshotManifest::read_from_path(Path::new(&rotating[0].2)).unwrap();
         let older = Path::new(&rotating[1].2);
         let saved = fs::read(older).unwrap();
         fs::write(older, b"broken").unwrap();
-        assert!(crate::snapshot::retain_replay_suffix(&mut log, &newest).is_err());
+        assert!(crate::snapshot::verify_rotation_pair_for_test(&mut log, 6).is_err());
         assert_eq!(log.replay_floor().unwrap(), 0);
         fs::write(older, saved).unwrap();
-        crate::snapshot::retain_replay_suffix(&mut log, &newest).unwrap();
+        crate::snapshot::verify_rotation_pair_for_test(&mut log, 6).unwrap();
         assert_eq!(log.replay_floor().unwrap(), 4);
         assert_eq!(log.replay_events_after(4).unwrap().len(), 2);
         assert!(crate::snapshot::has_gc_anchor(&mut log).unwrap());

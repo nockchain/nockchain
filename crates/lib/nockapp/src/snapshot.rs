@@ -1,10 +1,13 @@
 #![allow(dead_code)]
 
+mod retention;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bincode::{config, Decode, Encode};
@@ -16,6 +19,8 @@ use nockvm::pma::{
     PmaFileMetadata, PmaRawNounKind,
 };
 use nockvm::serialization::met0_u64_to_usize;
+pub(crate) use retention::RotationRetention;
+use retention::{SnapshotImage, VerifiedImage};
 use thiserror::Error;
 use tracing::{debug, info};
 
@@ -109,6 +114,8 @@ pub(crate) enum SnapshotManifestError {
 
 #[derive(Debug, Error)]
 pub(crate) enum SnapshotVerifyError {
+    #[error("snapshot identity changed during verification")]
+    IdentityChanged,
     #[error(transparent)]
     Manifest(#[from] SnapshotManifestError),
     #[error("snapshot PMA metadata error: {0}")]
@@ -295,6 +302,22 @@ pub(crate) fn verify_snapshot(
     pma_path: &Path,
     mode: SnapshotVerifyMode,
 ) -> Result<SnapshotVerification, SnapshotVerifyError> {
+    verify_snapshot_with_stop(manifest_path, pma_path, mode, None)
+}
+
+fn check_stop(stop: Option<&AtomicBool>) -> io::Result<()> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn verify_snapshot_with_stop(
+    manifest_path: &Path,
+    pma_path: &Path,
+    mode: SnapshotVerifyMode,
+    stop: Option<&AtomicBool>,
+) -> Result<SnapshotVerification, SnapshotVerifyError> {
     let verify_start = Instant::now();
     debug!(
         mode = ?mode,
@@ -339,7 +362,12 @@ pub(crate) fn verify_snapshot(
     );
 
     let stage_start = Instant::now();
-    let used_blake3 = hash_file_prefix(pma_path, file_metadata.alloc_words.saturating_mul(8))?;
+    let used_blake3 = to_hash_bytes(hash_prefix(
+        &mut File::open(pma_path)?,
+        file_metadata.alloc_words.saturating_mul(8),
+        None,
+        stop,
+    )?);
     let hash_elapsed = stage_start.elapsed();
     debug!(
         mode = ?mode,
@@ -392,7 +420,7 @@ pub(crate) fn verify_snapshot(
         (SnapshotVerifyMode::Fast, _) => None,
         (SnapshotVerifyMode::Full, None) => {
             let stage_start = Instant::now();
-            validate_graph(&mut reader, manifest.kernel_root_raw)?;
+            validate_graph(&mut reader, manifest.kernel_root_raw, stop)?;
             debug!(
                 event_num = manifest.event_num,
                 elapsed_ms = duration_ms(stage_start.elapsed()),
@@ -402,7 +430,7 @@ pub(crate) fn verify_snapshot(
         }
         (SnapshotVerifyMode::Full, Some(expected)) => {
             let stage_start = Instant::now();
-            let stats = verify_structure(&mut reader, manifest.kernel_root_raw, expected)?;
+            let stats = verify_structure(&mut reader, manifest.kernel_root_raw, expected, stop)?;
             debug!(
                 mode = ?mode,
                 event_num = manifest.event_num,
@@ -461,6 +489,7 @@ pub(crate) fn maybe_create_epoch_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_create_rotating_snapshot(
+    retention: &mut RotationRetention,
     event_log: &mut EventLog,
     pma: &Pma,
     ker_hash: Hash,
@@ -473,10 +502,13 @@ pub(crate) fn maybe_create_rotating_snapshot(
     let Some(interval) = rotating_snapshot_interval_time else {
         return Ok(RotatingSnapshotBuildStatus::NotCreated);
     };
-    if cumulative_processing_time < interval {
+    if cumulative_processing_time < interval
+        || retention.pending()
+        || retention.stopping()
+        || event_log.pruning_pending()
+    {
         return Ok(RotatingSnapshotBuildStatus::NotCreated);
     }
-    event_log.stop_pruning();
     let created_at_ms = current_time_ms()?;
     let timestamp_tag = format!("{created_at_ms:020}-{event_num:020}");
     let file_stem = format!("snap-{timestamp_tag}");
@@ -493,63 +525,32 @@ pub(crate) fn maybe_create_rotating_snapshot(
         cold_offset,
         base_snapshot_id,
     )?;
-    if let Err(err) = retire_old_rotating_snapshots(event_log).map_err(snapshot_cleanup_into_build)
-    {
-        return Ok(RotatingSnapshotBuildStatus::CreatedWithCleanupError(err));
-    }
-    if event_log.rotating_retention {
-        if let Err(err) = retain_replay_suffix(event_log, &created) {
+    let rotations = match retire_old_rotating_snapshots(event_log) {
+        Ok(rotations) => rotations,
+        Err(err) => {
+            return Ok(RotatingSnapshotBuildStatus::CreatedWithCleanupError(
+                snapshot_cleanup_into_build(err),
+            ));
+        }
+    };
+    if event_log.rotating_retention && !retention.stopping() {
+        if let Err(err) = retention.start(created, rotations) {
             return Ok(RotatingSnapshotBuildStatus::CreatedWithCleanupError(err));
         }
     }
     Ok(RotatingSnapshotBuildStatus::Created)
 }
 
-pub(crate) fn retain_replay_suffix(
+#[cfg(test)]
+pub(crate) fn verify_rotation_pair_for_test(
     log: &mut EventLog,
-    created: &SnapshotManifest,
+    tip: u64,
 ) -> Result<(), SnapshotBuildError> {
     let rotations = log.ready_rotating_snapshots()?;
-    let [newest, older] = rotations.as_slice() else {
-        return Ok(());
-    };
-    if newest.timestamp_tag != created.timestamp_tag
-        || newest.event_num != created.event_num
-        || newest.used_blake3 != created.used_blake3
-        || older.event_num >= newest.event_num
-    {
-        return Ok(());
-    }
-    let verify_start = Instant::now();
-    let verification = verify_snapshot(
-        Path::new(&older.manifest_path),
-        Path::new(&older.pma_path),
-        SnapshotVerifyMode::Full,
-    );
-    debug!(
-        event_num = newest.event_num,
-        older_event_num = older.event_num,
-        verified = verification.is_ok(),
-        elapsed_ms = duration_ms(verify_start.elapsed()),
-        "snapshot verify older stage done"
-    );
-    let verified = verification?.manifest;
-    if verified.kind != SnapshotKind::Rotating
-        || verified.event_num != older.event_num
-        || verified.timestamp_tag != older.timestamp_tag
-        || older.used_blake3 != verified.used_blake3
-    {
-        return Ok(());
-    }
-    let retain_start = Instant::now();
-    log.retain_after_rotation(older.event_num, newest.event_num)?;
-    debug!(
-        event_num = newest.event_num,
-        older_event_num = older.event_num,
-        elapsed_ms = duration_ms(retain_start.elapsed()),
-        "snapshot retain replay suffix done"
-    );
-    Ok(())
+    let newest = SnapshotImage::capture(rotations[0].clone())?.verify(None)?;
+    let mut retention = RotationRetention::default();
+    retention.start(newest, rotations)?;
+    retention.finish(log, tip)
 }
 
 pub(crate) fn has_gc_anchor(log: &mut EventLog) -> Result<bool, EventLogError> {
@@ -651,7 +652,7 @@ fn create_ready_snapshot(
     kernel_root_raw: u64,
     cold_offset: PmaOffsetWords,
     base_snapshot_id: Option<i64>,
-) -> Result<SnapshotManifest, SnapshotBuildError> {
+) -> Result<VerifiedImage, SnapshotBuildError> {
     let pma_dir = pma.path().parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -739,26 +740,7 @@ fn create_ready_snapshot(
         "snapshot manifest write done"
     );
 
-    let verify_start = Instant::now();
-    if let Err(err) = verify_snapshot(
-        &snapshot_manifest_path,
-        &snapshot_pma_path,
-        SnapshotVerifyMode::Full,
-    ) {
-        let _ = fs::remove_file(&snapshot_manifest_path);
-        let _ = fs::remove_file(&snapshot_pma_path);
-        return Err(err.into());
-    }
-    debug!(
-        event_num,
-        manifest_path = ?snapshot_manifest_path,
-        pma_path = ?snapshot_pma_path,
-        elapsed_ms = duration_ms(verify_start.elapsed()),
-        "snapshot verify build stage done"
-    );
-
-    let ready_start = Instant::now();
-    event_log.insert_ready_snapshot(&ReadySnapshotRecord {
+    let record = ReadySnapshotRecord {
         snapshot_id: 0,
         kind: snapshot_kind_name(kind).to_string(),
         event_num,
@@ -773,7 +755,32 @@ fn create_ready_snapshot(
         activated_at_ms: Some(created_at_ms),
         base_snapshot_id,
         timestamp_tag,
+    };
+    let verify_start = Instant::now();
+    let verification = SnapshotImage::capture(record)
+        .map_err(SnapshotVerifyError::from)
+        .and_then(|image| image.verify(None))
+        .and_then(|verified| {
+            if verified.checksum == manifest.checksum {
+                Ok(verified)
+            } else {
+                Err(SnapshotVerifyError::IdentityChanged)
+            }
+        });
+    let mut verified = verification.inspect_err(|_| {
+        let _ = fs::remove_file(&snapshot_manifest_path);
+        let _ = fs::remove_file(&snapshot_pma_path);
     })?;
+    debug!(
+        event_num,
+        manifest_path = ?snapshot_manifest_path,
+        pma_path = ?snapshot_pma_path,
+        elapsed_ms = duration_ms(verify_start.elapsed()),
+        "snapshot verify build stage done"
+    );
+
+    let ready_start = Instant::now();
+    verified.publish(event_log)?;
     info!(
         event_num,
         source_sync_ms = duration_ms(copy_start.duration_since(sync_start)),
@@ -784,14 +791,16 @@ fn create_ready_snapshot(
         elapsed_ms = duration_ms(ready_start.elapsed()),
         "snapshot ready record insert done"
     );
-    Ok(manifest)
+    Ok(verified)
 }
 
-fn retire_old_rotating_snapshots(event_log: &mut EventLog) -> Result<(), SnapshotCleanupError> {
+fn retire_old_rotating_snapshots(
+    event_log: &mut EventLog,
+) -> Result<Vec<ReadySnapshotRecord>, SnapshotCleanupError> {
     let retire_start = Instant::now();
-    let rotating = event_log.ready_rotating_snapshots()?;
+    let mut rotating = event_log.ready_rotating_snapshots()?;
     let mut retired_count = 0usize;
-    for snapshot in rotating.into_iter().skip(2) {
+    for snapshot in rotating.iter().skip(2) {
         let pma_path = Path::new(&snapshot.pma_path);
         if pma_path.exists() {
             fs::remove_file(pma_path)?;
@@ -808,7 +817,8 @@ fn retire_old_rotating_snapshots(event_log: &mut EventLog) -> Result<(), Snapsho
         elapsed_ms = duration_ms(retire_start.elapsed()),
         "retire old rotating snapshots done"
     );
-    Ok(())
+    rotating.truncate(2);
+    Ok(rotating)
 }
 
 fn snapshot_cleanup_into_build(err: SnapshotCleanupError) -> SnapshotBuildError {
@@ -939,7 +949,11 @@ fn validate_cold_offset(
 // The used-range digest already covers every atom byte. Without a jam digest,
 // only cell edges and indirect atom extents need walking. Mark cells only:
 // an indirect reference to the same offset must still validate its own header.
-fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), SnapshotVerifyError> {
+fn validate_graph(
+    reader: &mut PmaDirectReader,
+    root: u64,
+    stop: Option<&AtomicBool>,
+) -> Result<(), SnapshotVerifyError> {
     // Allocate one bitmap page per touched 256 KiB, not per declared file size.
     // Most consecutive cells share a bitmap page. Cache its stable index,
     // not a reference into the hash table that could move on insertion.
@@ -950,7 +964,12 @@ fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), Snapsho
     // deferred tail; a long left spine of cells ending in atoms needs none.
     let mut stack = Vec::new();
     let mut next = Some(root);
+    let mut batch = 0u8;
     while let Some(raw) = next.take().or_else(|| stack.pop()) {
+        if batch == 0 {
+            check_stop(stop)?;
+        }
+        batch = batch.wrapping_add(1);
         match classify_pma_noun(raw)? {
             PmaRawNounKind::Direct(_) => {}
             PmaRawNounKind::Indirect { offset } => {
@@ -994,12 +1013,14 @@ fn verify_structure(
     reader: &mut PmaDirectReader,
     root: u64,
     expected: HashBytes,
+    stop: Option<&AtomicBool>,
 ) -> Result<JamStreamStats, SnapshotVerifyError> {
     let mut writer = StructureBitWriter::new();
     let mut backrefs: HashMap<u64, usize> = HashMap::new();
     let mut stack = vec![root];
 
     while let Some(noun_raw) = stack.pop() {
+        check_stop(stop)?;
         let kind = classify_pma_noun(noun_raw)?;
         if let Some(backref) = backrefs.get(&noun_raw).copied() {
             match kind {
@@ -1016,7 +1037,7 @@ fn verify_structure(
                     if met0_u64_to_usize(backref as u64) < atom_bits {
                         mat_backref(&mut writer, backref)?;
                     } else {
-                        mat_indirect_atom(reader, &mut writer, offset.words(), atom_bits)?;
+                        mat_indirect_atom(reader, &mut writer, offset.words(), atom_bits, stop)?;
                     }
                 }
                 PmaRawNounKind::Cell { .. } => {
@@ -1033,7 +1054,7 @@ fn verify_structure(
             }
             PmaRawNounKind::Indirect { offset } => {
                 let atom_bits = reader.indirect_atom_bits(offset.words())?;
-                mat_indirect_atom(reader, &mut writer, offset.words(), atom_bits)?;
+                mat_indirect_atom(reader, &mut writer, offset.words(), atom_bits, stop)?;
             }
             PmaRawNounKind::Cell { offset } => {
                 let (head, tail) = reader.read_cell(offset.words())?;
@@ -1063,16 +1084,22 @@ fn to_hash_bytes(hash: Hash) -> HashBytes {
 }
 
 fn hash_file_prefix(path: &Path, len_bytes: u64) -> Result<HashBytes, io::Error> {
-    hash_prefix(&mut File::open(path)?, len_bytes, None).map(to_hash_bytes)
+    hash_prefix(&mut File::open(path)?, len_bytes, None, None).map(to_hash_bytes)
 }
 
 // Hash exactly the allocated bytes. For a sparse build, hash the bytes sent to
 // the writer; Full verification still rereads the published file independently.
-fn hash_prefix(input: &mut File, len_bytes: u64, mut copy: Option<&mut File>) -> io::Result<Hash> {
+fn hash_prefix(
+    input: &mut File,
+    len_bytes: u64,
+    mut copy: Option<&mut File>,
+    stop: Option<&AtomicBool>,
+) -> io::Result<Hash> {
     let mut hasher = Hasher::new();
     let mut remaining = len_bytes;
     let mut buf = vec![0u8; len_bytes.min(128 * 1024) as usize];
     while remaining > 0 {
+        check_stop(stop)?;
         let read_len = remaining.min(buf.len() as u64) as usize;
         let chunk = &mut buf[..read_len];
         input.read_exact(chunk)?;
@@ -1145,7 +1172,12 @@ fn copy_sparse_pma(
     let mut output = options.write(true).create(true).truncate(true).open(dst)?;
     output.set_permissions(metadata.permissions())?;
     let copied_hash = match purpose {
-        SnapshotCopy::Build => Some(hash_prefix(&mut input, used_bytes, Some(&mut output))?),
+        SnapshotCopy::Build => Some(hash_prefix(
+            &mut input,
+            used_bytes,
+            Some(&mut output),
+            None,
+        )?),
         SnapshotCopy::Restore => {
             // The source has already been verified. Keep the kernel copy path.
             if io::copy(&mut (&mut input).take(used_bytes), &mut output)? != used_bytes {
@@ -1313,7 +1345,8 @@ fn mat_indirect_atom(
     writer: &mut StructureBitWriter,
     offset: u64,
     atom_bits: usize,
-) -> Result<(), PmaDirectJamError> {
+    stop: Option<&AtomicBool>,
+) -> Result<(), SnapshotVerifyError> {
     if atom_bits == 0 {
         writer.write_bits_from_value(0b10, 2);
         return Ok(());
@@ -1322,6 +1355,9 @@ fn mat_indirect_atom(
     mat_atom_header(writer, atom_bits)?;
     let last_bits = atom_bits.saturating_sub((size_words - 1).saturating_mul(64));
     for i in 0..size_words {
+        if i.is_multiple_of(256) {
+            check_stop(stop)?;
+        }
         let word = reader.read_u64(offset + 2 + i as u64)?;
         let bits = if i + 1 == size_words { last_bits } else { 64 };
         writer.write_bits_from_value(word, bits);
@@ -1519,6 +1555,7 @@ mod tests {
         let mut log = open_log();
         let interval = Duration::from_secs(1);
         let status = maybe_create_rotating_snapshot(
+            &mut RotationRetention::default(),
             &mut log,
             &pma,
             Hash::from_bytes(original.ker_hash),
@@ -1570,6 +1607,7 @@ mod tests {
         let rotate = |log: &mut EventLog, event_num| {
             let pma = Pma::open(path.clone()).expect("open PMA");
             maybe_create_rotating_snapshot(
+                &mut RotationRetention::default(),
                 log,
                 &pma,
                 Hash::from_bytes(original.ker_hash),
@@ -1611,7 +1649,28 @@ mod tests {
         assert_eq!(recovered.kernel_root_raw, root);
     }
 
-    fn exercise_rotation_pair(cells: usize, corrupt_older: bool) {
+    fn rotation_entry(event_num: u64) -> crate::event_log::EventLogEntry {
+        crate::event_log::EventLogEntry {
+            event_num,
+            job_jam: vec![event_num as u8],
+            wire_source: "sys".into(),
+            wire_version: 1,
+            wire_tags_json: "[]".into(),
+            cause_hash: vec![3; OUT_LEN],
+            job_hash: vec![4; OUT_LEN],
+            event_processing_duration: Duration::from_secs(1),
+            created_at_ms: event_num as i64,
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RotationProbe {
+        Serial,
+        Background,
+        CorruptOlder,
+    }
+
+    fn exercise_rotation_pair(cells: usize, probe: RotationProbe) {
         let mut fixture = TestPmaStack::with_words(4 * cells, 4 * cells);
         let mut log = EventLog::open(EventLogConfig {
             path: fixture.sandbox_path().join("events.db"),
@@ -1624,6 +1683,7 @@ mod tests {
             root = T(stack, &[D(i as u64), root]);
         }
         let interval = Duration::from_secs(1);
+        let mut retention = RotationRetention::default();
         for event_num in 1..=2 {
             root = T(stack, &[D(event_num), root]);
             // SAFETY: all nodes belong to this fixture's stack and installed PMA.
@@ -1631,20 +1691,11 @@ mod tests {
                 root.copy_to_pma(stack, pma);
                 root.as_raw()
             };
-            log.append_event(&crate::event_log::EventLogEntry {
-                event_num,
-                job_jam: vec![event_num as u8],
-                wire_source: "sys".into(),
-                wire_version: 1,
-                wire_tags_json: "[]".into(),
-                cause_hash: vec![3; OUT_LEN],
-                job_hash: vec![4; OUT_LEN],
-                event_processing_duration: interval,
-                created_at_ms: event_num as i64,
-            })
-            .expect("append event");
+            log.append_event(&rotation_entry(event_num))
+                .expect("append event");
             let start = Instant::now();
             let status = maybe_create_rotating_snapshot(
+                &mut retention,
                 &mut log,
                 pma,
                 blake3::hash(b"kernel"),
@@ -1655,24 +1706,9 @@ mod tests {
                 Some(interval),
             )
             .expect("build snapshot");
-            let elapsed = start.elapsed();
-            if !corrupt_older {
-                println!(
-                    "rotation={event_num} elapsed_ms={:.3}",
-                    duration_ms(elapsed)
-                );
-            }
-            if event_num == 2 && corrupt_older {
-                assert!(matches!(
-                    status,
-                    RotatingSnapshotBuildStatus::CreatedWithCleanupError(
-                        SnapshotBuildError::Verify(SnapshotVerifyError::UsedHashMismatch { .. })
-                    )
-                ));
-            } else {
-                assert!(matches!(status, RotatingSnapshotBuildStatus::Created));
-            }
-            if event_num == 1 && corrupt_older {
+            let published = start.elapsed();
+            assert!(matches!(status, RotatingSnapshotBuildStatus::Created));
+            if event_num == 1 && probe == RotationProbe::CorruptOlder {
                 let older = log.ready_rotating_snapshots().expect("older image");
                 // Change the final direct atom to another valid atom. A graph
                 // walk alone, or reusing the first rotation's digest, misses it.
@@ -1682,15 +1718,50 @@ mod tests {
                     1,
                 );
             }
+            if event_num == 1 {
+                assert!(!retention.pending());
+                println!("rotation=1 elapsed_ms={:.3}", duration_ms(published));
+                continue;
+            }
+            assert!(retention.pending());
+            // Same files, verifier, and durability operations. The control
+            // waits for verification and commits before servicing event 3.
+            if probe == RotationProbe::Serial {
+                retention.finish(&mut log, 2).expect("serial retention");
+            }
+            let released = start.elapsed();
+            log.append_event(&rotation_entry(3)).expect("next event");
+            let progress = start.elapsed();
+            if probe != RotationProbe::Serial {
+                let result = retention.finish(&mut log, 3);
+                if probe == RotationProbe::CorruptOlder {
+                    assert!(matches!(
+                        result,
+                        Err(SnapshotBuildError::Verify(
+                            SnapshotVerifyError::UsedHashMismatch { .. }
+                        ))
+                    ));
+                } else {
+                    result.expect("background retention");
+                }
+            }
+            let complete = start.elapsed();
+            println!(
+                "rotation={event_num} elapsed_ms={:.3} mode={probe:?} next_append_ms={:.3} complete_ms={:.3} published_ms={:.3}",
+                duration_ms(released),
+                duration_ms(progress),
+                duration_ms(complete),
+                duration_ms(published)
+            );
         }
         let floor = log.replay_floor().expect("replay floor");
-        assert_eq!(floor, if corrupt_older { 0 } else { 1 });
-        assert!(log.covers_suffix(floor, 2).expect("replay suffix"));
+        assert_eq!(floor, u64::from(probe != RotationProbe::CorruptOlder));
+        assert!(log.covers_suffix(floor, 3).expect("replay suffix"));
     }
 
     #[test]
     fn corrupt_older_pma_preserves_replay_suffix() {
-        exercise_rotation_pair(1 << 14, true);
+        exercise_rotation_pair(1 << 14, RotationProbe::CorruptOlder);
     }
 
     #[test]
@@ -1702,7 +1773,352 @@ mod tests {
             .with_test_writer()
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        exercise_rotation_pair(1 << 19, false);
+        for probe in [RotationProbe::Serial, RotationProbe::Background] {
+            exercise_rotation_pair(1 << 19, probe);
+        }
+    }
+
+    struct RotationFixture {
+        retention: RotationRetention,
+        log: EventLog,
+        pma: Pma,
+        original: SnapshotManifest,
+        sandbox: TestPmaSandbox,
+    }
+
+    impl RotationFixture {
+        fn new() -> Self {
+            let (sandbox, path, _, original, _) = build_test_snapshot();
+            let pma = Pma::open(path).expect("open PMA");
+            let log = EventLog::open(EventLogConfig {
+                path: sandbox.path().join("events.db"),
+                rotating_retention: true,
+            })
+            .expect("open event log");
+            Self {
+                retention: RotationRetention::default(),
+                log,
+                pma,
+                original,
+                sandbox,
+            }
+        }
+
+        fn rotate(&mut self, event_num: u64) -> RotatingSnapshotBuildStatus {
+            let interval = Duration::from_secs(1);
+            maybe_create_rotating_snapshot(
+                &mut self.retention,
+                &mut self.log,
+                &self.pma,
+                Hash::from_bytes(self.original.ker_hash),
+                event_num,
+                self.original.kernel_root_raw,
+                self.original.cold_offset,
+                interval,
+                Some(interval),
+            )
+            .expect("rotate")
+        }
+
+        // Hold a real, successful Full result in the worker. This forces the
+        // interleaving without relying on a large file, slow disk, or sleeps.
+        fn hold_pair(&mut self) -> std::sync::mpsc::Sender<()> {
+            use std::sync::mpsc::channel;
+
+            let (ready, verified) = channel();
+            let (release, wait) = channel();
+            self.retention.on_verified = Some(Box::new(move || {
+                ready.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            for n in 1..=2 {
+                self.log.append_event(&rotation_entry(n)).unwrap();
+                assert!(matches!(
+                    self.rotate(n),
+                    RotatingSnapshotBuildStatus::Created
+                ));
+            }
+            verified.recv_timeout(Duration::from_secs(10)).unwrap();
+            release
+        }
+    }
+
+    #[test]
+    fn rotation_worker_panic_discards_result_and_allows_next_pair() {
+        let mut fixture = RotationFixture::new();
+        fixture.retention.on_verified = Some(Box::new(|| {
+            std::panic::resume_unwind(Box::new("verification worker failed"));
+        }));
+        for n in 1..=2 {
+            fixture.log.append_event(&rotation_entry(n)).unwrap();
+            assert!(fixture.rotate(n).created());
+        }
+        assert!(matches!(
+            fixture.retention.finish(&mut fixture.log, 2),
+            Err(SnapshotBuildError::Io(_))
+        ));
+        fixture.log.append_event(&rotation_entry(3)).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+        assert!(fixture.rotate(3).created());
+        fixture.retention.finish(&mut fixture.log, 3).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 2);
+    }
+
+    #[test]
+    fn pending_rotation_allows_progress_and_defers_rollover_until_verified() {
+        let mut fixture = RotationFixture::new();
+        let release = fixture.hold_pair();
+        let pair = fixture.log.ready_rotating_snapshots().unwrap();
+        fixture.log.append_event(&rotation_entry(3)).unwrap();
+        fixture.retention.poll(&mut fixture.log, 3).unwrap();
+        assert!(matches!(
+            fixture.rotate(3),
+            RotatingSnapshotBuildStatus::NotCreated
+        ));
+        assert_eq!(fixture.log.ready_rotating_snapshots().unwrap(), pair);
+        assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+        assert_eq!(fixture.log.replay_events_after(0).unwrap().len(), 3);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture.retention.pending() {
+            fixture.retention.poll(&mut fixture.log, 3).unwrap();
+            assert!(Instant::now() < deadline, "verification did not complete");
+            std::thread::yield_now();
+        }
+        assert_eq!(fixture.log.replay_floor().unwrap(), 1);
+        assert!(fixture.rotate(3).created());
+        fixture.retention.finish(&mut fixture.log, 3).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 2);
+        let next = fixture.log.ready_rotating_snapshots().unwrap();
+        assert_eq!(next[0].event_num, 3);
+        assert_eq!(next[1], pair[0]);
+        assert!(!Path::new(&pair[1].pma_path).exists());
+        assert_eq!(
+            fixture.log.replay_events_after(2).unwrap()[0].job_jam,
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn rollover_drains_authorized_batches_before_retiring_the_pair() {
+        let mut fixture = RotationFixture::new();
+        for n in 1..=20 {
+            fixture.log.append_event(&rotation_entry(n)).unwrap();
+            if n == 10 || n == 20 {
+                assert!(fixture.rotate(n).created());
+            }
+        }
+        let pair = fixture.log.ready_rotating_snapshots().unwrap();
+        // The verifier returns after ten more accepted events; rollover
+        // is already due, but the first four deletes cannot cover a cycle.
+        for n in 21..=30 {
+            fixture.log.append_event(&rotation_entry(n)).unwrap();
+        }
+        fixture.retention.finish(&mut fixture.log, 30).unwrap();
+        for (n, floor) in [(30, 4), (31, 8)] {
+            assert_eq!(fixture.log.replay_floor().unwrap(), floor);
+            assert!(!fixture.rotate(n).created());
+            assert_eq!(fixture.log.ready_rotating_snapshots().unwrap(), pair);
+            fixture.log.append_event(&rotation_entry(n + 1)).unwrap();
+        }
+        assert_eq!(fixture.log.replay_floor().unwrap(), 10);
+        assert!(fixture.rotate(32).created());
+        assert!(!Path::new(&pair[1].pma_path).exists());
+        fixture.log.append_event(&rotation_entry(33)).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 10);
+        assert_eq!(fixture.log.replay_events_after(10).unwrap().len(), 23);
+    }
+
+    #[test]
+    fn shutdown_cancels_and_joins_an_active_verifier() {
+        use std::sync::mpsc::channel;
+
+        let mut fixture = RotationFixture::new();
+        let stop = fixture.retention.stop_signal();
+        let (started, running) = channel();
+        let (finished, verified) = channel();
+        fixture.retention.on_start = Some(Box::new(move || {
+            started.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }));
+        fixture.retention.on_verified = Some(Box::new(move || finished.send(()).unwrap()));
+        for n in 1..=2 {
+            fixture.log.append_event(&rotation_entry(n)).unwrap();
+            assert!(fixture.rotate(n).created());
+        }
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(fixture.retention);
+        assert_eq!(
+            verified.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+        assert_eq!(fixture.log.replay_events_after(0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shutdown_interrupts_hash_and_graph_checks() {
+        let (_sandbox, path, _, manifest, root) = build_test_snapshot();
+        let stop = AtomicBool::new(true);
+        let mut input = File::open(&path).unwrap();
+        let err = hash_prefix(&mut input, manifest.alloc_words * 8, None, Some(&stop))
+            .expect_err("cancelled digest");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(input.stream_position().unwrap(), 0);
+        let mut reader = PmaDirectReader::from_path(
+            &path,
+            manifest.pma_words,
+            manifest.alloc_words,
+            PmaDirectJamConfig {
+                require_direct_io: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_graph(&mut reader, root, Some(&stop)),
+            Err(SnapshotVerifyError::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+        ));
+        assert!(matches!(
+            verify_structure(&mut reader, root, [0; OUT_LEN], Some(&stop)),
+            Err(SnapshotVerifyError::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+        ));
+    }
+
+    #[test]
+    fn stop_request_prevents_post_ack_prune_and_rollover() {
+        let mut fixture = RotationFixture::new();
+        let release = fixture.hold_pair();
+        fixture
+            .retention
+            .stop_signal()
+            .store(true, Ordering::Release);
+        release.send(()).unwrap();
+        fixture.retention.finish(&mut fixture.log, 2).unwrap();
+        fixture.log.append_event(&rotation_entry(3)).unwrap();
+        assert!(!fixture.rotate(3).created());
+        assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+        assert_eq!(
+            fixture.log.latest_ready_snapshot_event_num().unwrap(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn rotation_rejects_replaced_files_even_with_identical_contents() {
+        for index in 0..2 {
+            for manifest in [false, true] {
+                let mut fixture = RotationFixture::new();
+                let release = fixture.hold_pair();
+                let pair = fixture.log.ready_rotating_snapshots().unwrap();
+                let row = &pair[index];
+                let path = if manifest {
+                    &row.manifest_path
+                } else {
+                    &row.pma_path
+                };
+                let moved = fixture.sandbox.path().join("original");
+                fs::rename(path, &moved).unwrap();
+                fs::copy(&moved, path).unwrap();
+                release.send(()).unwrap();
+                fixture.retention.finish(&mut fixture.log, 2).unwrap();
+                fixture.log.append_event(&rotation_entry(3)).unwrap();
+                assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+                assert_eq!(fixture.log.replay_events_after(0).unwrap().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_rechecks_ready_rows_active_id_and_entire_suffix_at_commit() {
+        for change in [
+            "UPDATE snapshots SET activated_at_ms = NULL WHERE event_num = 1",
+            "UPDATE snapshots SET state = 'failed' WHERE event_num = 2",
+            "UPDATE meta SET value = 1 WHERE key = 'active_snapshot_id'",
+            "DELETE FROM events WHERE event_num = 3", "DELETE FROM events WHERE event_num = 4",
+        ] {
+            let mut fixture = RotationFixture::new();
+            let release = fixture.hold_pair();
+            for n in 3..=4 {
+                fixture.log.append_event(&rotation_entry(n)).unwrap();
+            }
+            let conn = rusqlite::Connection::open(fixture.log.path()).unwrap();
+            assert_eq!(conn.execute(change, []).unwrap(), 1);
+            release.send(()).unwrap();
+            fixture.retention.finish(&mut fixture.log, 4).unwrap();
+            fixture.log.append_event(&rotation_entry(5)).unwrap();
+            assert_eq!(fixture.log.replay_floor().unwrap(), 0, "{change}");
+            let prefix: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE event_num <= 2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(prefix, 2, "{change}");
+        }
+    }
+
+    #[test]
+    fn rotation_io_and_commit_failures_never_arm_later_pruning() {
+        for missing_file in [true, false] {
+            let mut fixture = RotationFixture::new();
+            let release = fixture.hold_pair();
+            if missing_file {
+                let pair = fixture.log.ready_rotating_snapshots().unwrap();
+                fs::remove_file(&pair[0].pma_path).unwrap();
+            } else {
+                rusqlite::Connection::open(fixture.log.path())
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_prune BEFORE INSERT ON meta
+                         WHEN NEW.key = 'pruned_through'
+                         BEGIN SELECT RAISE(ABORT, 'reject prune'); END;",
+                    )
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            assert!(fixture.retention.finish(&mut fixture.log, 2).is_err());
+            assert!(!fixture.retention.pending());
+            fixture.log.append_event(&rotation_entry(3)).unwrap();
+            assert_eq!(fixture.log.replay_floor().unwrap(), 0);
+            assert_eq!(fixture.log.replay_events_after(0).unwrap().len(), 3);
+            assert!(
+                fixture.rotate(3).created(),
+                "failed pruning must not block rollover"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_discards_pending_rotation_and_reopens_with_full_replay() {
+        let mut fixture = RotationFixture::new();
+        let release = fixture.hold_pair();
+        let pair = fixture.log.ready_rotating_snapshots().unwrap();
+        let config = EventLogConfig {
+            path: fixture.log.path().to_owned(),
+            rotating_retention: true,
+        };
+        let path = fixture.pma.path().clone();
+        release.send(()).unwrap();
+        drop(fixture.retention);
+        drop(fixture.log);
+        drop(fixture.pma);
+        fs::remove_file(&path).unwrap();
+        fs::write(&pair[0].pma_path, b"lost newest").unwrap();
+        let mut log = EventLog::open(config).unwrap();
+        log.append_event(&rotation_entry(3)).unwrap();
+        assert_eq!(log.replay_floor().unwrap(), 0);
+        assert_eq!(log.replay_events_after(0).unwrap().len(), 3);
+        assert!(restore_verified_snapshot(&pair[0], &path).is_err());
+        let restored = restore_verified_snapshot(&pair[1], &path).unwrap();
+        assert_eq!(restored.event_num, 1);
+        let suffix = log.replay_events_after(restored.event_num).unwrap();
+        assert_eq!(suffix[0].job_jam, vec![2]);
+        assert_eq!(suffix[1].job_jam, vec![3]);
     }
 
     #[test]
@@ -1847,7 +2263,7 @@ mod tests {
                 },
             )
             .expect("reader");
-            validate_graph(&mut reader, cell)
+            validate_graph(&mut reader, cell, None)
         };
         walk(&words).expect("valid sharing");
         // Revisit the original bitmap after seeing the same bit on another
