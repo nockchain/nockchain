@@ -1611,9 +1611,37 @@ impl GossipContext {
     }
 }
 
-fn extract_gossip_effect_payload(
-    noun_slab: &NounSlab,
-) -> Result<(GossipContext, NounSlab), NockAppError> {
+// A local head is not necessarily news on the network. Give delayed blocks
+// a full day for propagation and reorgs. Never use a peer's advertised tip
+// or unvalidated future backlog to silence subsequent announcements.
+const BLOCK_RELAY_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+fn historical_page(page: nockvm::noun::NounHandle<'_>, now: u64) -> bool {
+    fn timestamp(page: nockvm::noun::NounHandle<'_>) -> Option<u64> {
+        let cell = page.as_cell().ok()?;
+        let mut fields = match cell.head().as_atom() {
+            Ok(version) if version.as_u64().ok()? == 1 => cell.tail(),
+            Ok(_) => return None,
+            Err(_) => page,
+        };
+        // Both page versions: digest, proof, parent, tx IDs, coinbase, timestamp.
+        for _ in 0..5 {
+            fields = fields.as_cell().ok()?.tail();
+        }
+        fields.as_cell().ok()?.head().as_atom().ok()?.as_u64().ok()
+    }
+
+    // Page time is the whole-seconds half of @da, not Unix seconds.
+    let epoch = (nockapp::utils::unix_ms_to_da(0).0 >> 64) as u64;
+    timestamp(page).is_some_and(|t| t >= epoch && now.saturating_sub(t) > BLOCK_RELAY_WINDOW_SECS)
+}
+
+enum GossipPayload {
+    HistoricalBlock,
+    Relay(GossipContext, NounSlab),
+}
+
+fn extract_gossip_effect_payload(noun_slab: &NounSlab) -> Result<GossipPayload, NockAppError> {
     let space = noun_slab.noun_space();
     let effect = unsafe { *noun_slab.root() }.in_space(&space).as_cell()?;
     let envelope = effect.tail().as_cell()?;
@@ -1687,9 +1715,26 @@ fn extract_gossip_effect_payload(
             "Unsupported gossip fact version {version}"
         )));
     }
+    let payload = fact.tail().as_cell()?;
+    if payload.head().eq_bytes(b"heard-block")
+        && matches!(
+            (origin, phase),
+            (GossipOrigin::Chain, GossipPhase::NewHead)
+                | (
+                    GossipOrigin::Peer | GossipOrigin::Kernel,
+                    GossipPhase::PendingHead
+                )
+        )
+        && historical_page(
+            payload.tail(),
+            (nockapp::utils::current_da().0 >> 64) as u64,
+        )
+    {
+        return Ok(GossipPayload::HistoricalBlock);
+    }
     let mut payload_slab = NounSlab::new();
     payload_slab.copy_into(fact.tail().noun(), &space);
-    Ok((
+    Ok(GossipPayload::Relay(
         GossipContext {
             origin,
             phase,
@@ -1868,7 +1913,15 @@ async fn handle_effect_with_dispatcher(
 ) -> Result<(), NockAppError> {
     match EffectType::from_noun_slab(&noun_slab) {
         EffectType::Gossip => {
-            let (context, tail_slab) = extract_gossip_effect_payload(&noun_slab)?;
+            let gossip = extract_gossip_effect_payload(&noun_slab)?;
+            let GossipPayload::Relay(context, tail_slab) = gossip else {
+                // Even without a broadcast, a head change invalidates cached replies.
+                let mut state = driver_state.lock().await;
+                state.clear_block_and_elders_responses();
+                state.clear_elders_negative_cache();
+                debug!("Skipping historical block gossip");
+                return Ok(());
+            };
             let (is_heard_block_gossip, is_heard_tx_gossip) = {
                 let space = tail_slab.noun_space();
                 let payload = unsafe { *tail_slab.root() }.in_space(&space).as_cell()?;

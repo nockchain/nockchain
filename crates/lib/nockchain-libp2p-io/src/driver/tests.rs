@@ -12016,6 +12016,113 @@ async fn test_block_request_effects_recycle_attempted_peers_when_exhausted() {
     );
 }
 
+fn dated_block_message(version: u64, seconds: u64) -> ByteBuf {
+    let mut slab: NounSlab = NounSlab::new();
+    let digest = tip5_tuple(&mut slab, 91_001);
+    let parent = tip5_tuple(&mut slab, 91_002);
+    let timestamp = Atom::new(&mut slab, seconds).as_noun();
+    let fields = [
+        D(version),
+        digest,
+        D(0),
+        parent,
+        D(0),
+        D(0),
+        timestamp,
+        D(0),
+        D(0),
+        D(0),
+        D(42),
+        D(0),
+    ];
+    let page = T(&mut slab, &fields[usize::from(version == 0)..]);
+    let tag = Atom::from_value(&mut slab, "heard-block")
+        .expect("tag")
+        .as_noun();
+    let payload = T(&mut slab, &[tag, page]);
+    slab.set_root(payload);
+    ByteBuf::from(slab.jam().as_ref())
+}
+
+#[test]
+fn historical_gossip_uses_page_seconds_and_preserves_boundary_and_unknown_pages() {
+    let now = (nockapp::utils::unix_ms_to_da(1_800_000_000_000).0 >> 64) as u64;
+    for version in [0, 1, 2] {
+        for (timestamp, old) in
+            [(now - 86_401, true), (now - 86_400, false), (now + 1, false), (0, false)]
+        {
+            let message = dated_block_message(version, timestamp);
+            let slab = request_slab_from_message(&message).expect("payload");
+            let space = slab.noun_space();
+            let page = unsafe { *slab.root() }
+                .in_space(&space)
+                .as_cell()
+                .expect("fact")
+                .tail();
+            assert_eq!(historical_page(page, now), old && version != 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn historical_gossip_invalidates_caches_without_fanout_then_relays_live_heads() {
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    let recipient = PeerId::random();
+    let (tx, mut rx) = mpsc::channel(8);
+    for (origin, phase, source) in [
+        ("chain", "new-head", None),
+        ("peer", "pending-head", Some(PeerId::random())),
+        ("kernel", "pending-head", None),
+    ] {
+        for version in [0, 1] {
+            {
+                let mut guard = state.lock().await;
+                guard.cache_block_response(42, NounSlab::new());
+                guard.cache_elders_response("elders".into(), NounSlab::new());
+                guard.elders_negative_cache.insert("missing".into());
+            }
+            let now = (nockapp::utils::current_da().0 >> 64) as u64;
+            let old = dated_block_message(version, now - 2 * 86_400);
+            handle_effect(
+                gossip_effect_from_message(&old, origin, phase, source),
+                tx.clone(),
+                vec![recipient],
+                false,
+                state.clone(),
+                metrics.clone(),
+            )
+            .await
+            .expect("historical head");
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            {
+                let guard = state.lock().await;
+                assert!(guard.block_cache.is_empty());
+                assert!(guard.elders_cache.is_empty());
+                assert!(guard.elders_negative_cache.is_empty());
+            }
+            let live = dated_block_message(version, now);
+            handle_effect(
+                gossip_effect_from_message(&live, origin, phase, source),
+                tx.clone(),
+                vec![recipient],
+                false,
+                state.clone(),
+                metrics.clone(),
+            )
+            .await
+            .expect("live head");
+            assert!(
+                matches!(rx.try_recv(), Ok(SwarmAction::SendGossip { peer_id, message, .. })
+                if peer_id == recipient && message.as_ref() == live.as_slice())
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // ibig has a memory leak so miri fails this test
 async fn heard_block_gossip_skips_all_recorded_source_peers() {
