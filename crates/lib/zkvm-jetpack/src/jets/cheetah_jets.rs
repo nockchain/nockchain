@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use ibig::UBig;
 use nockvm::interpreter::Context;
 use nockvm::jets::util::{slot, BAIL_FAIL};
@@ -129,6 +131,30 @@ fn levy_verify_affine(args: &[ValidateArgs], stack: &mut NockStack) -> Result<No
     Ok(true.to_noun(stack))
 }
 
+// Only public signature responses use this table. The generator has odd
+// prime order, so none of its powers of two can double to the identity.
+// Keep the same low-to-high additions as ch_scal_big, including the first.
+fn response_point(sig: &UBig) -> Result<CheetahPoint, JetErr> {
+    static POWERS: LazyLock<Vec<CheetahPoint>> = LazyLock::new(|| {
+        let bits = G_ORDER.bit_len();
+        let mut powers = Vec::with_capacity(bits);
+        powers.push(A_GEN);
+        for i in 1..bits {
+            powers.push(ch_double(powers[i - 1]).expect("generator doubling is defined"));
+        }
+        powers
+    });
+
+    debug_assert!(sig < &*G_ORDER);
+    let mut point = A_ID;
+    for (i, power) in POWERS[..sig.bit_len()].iter().enumerate() {
+        if sig.bit(i) {
+            point = ch_add(&point, power)?;
+        }
+    }
+    Ok(point)
+}
+
 #[inline(always)]
 pub fn verify_affine(
     pubkey: &CheetahPoint,
@@ -144,7 +170,7 @@ pub fn verify_affine(
     if chal == &zero || sig == &zero || chal >= &*G_ORDER || sig >= &*G_ORDER {
         return Ok(false);
     }
-    let left = ch_scal_big(sig, &A_GEN)?;
+    let left = response_point(sig)?;
     let right = ch_neg(&ch_scal_big(chal, pubkey)?);
     let sum = ch_add(&left, &right)?;
     //  NB: the Hoon `+verify:affine:schnorr` has `?< =(scalar f6-zero)`, which
@@ -538,6 +564,20 @@ mod tests {
 
         assert_jet(&mut context, ch_scal_jet, sample, exp_noun);
     }
+    #[test]
+    fn response_point_matches_scalar_multiplication() -> Result<(), JetErr> {
+        let one = UBig::from(1u32);
+        for bit in 0..G_ORDER.bit_len() {
+            let scalar = &one << bit;
+            assert_eq!(response_point(&scalar)?, ch_scal_big(&scalar, &A_GEN)?);
+        }
+        let upper = &*G_ORDER - &one;
+        for scalar in [upper, (&one << (G_ORDER.bit_len() - 1)) - &one] {
+            assert_eq!(response_point(&scalar)?, ch_scal_big(&scalar, &A_GEN)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_verify_affine_sparse_seckey() -> Result<(), Box<dyn std::error::Error>> {
         // chal and sig are values taken from an example signature
