@@ -929,7 +929,11 @@ fn validate_cold_offset(
 // an indirect reference to the same offset must still validate its own header.
 fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), SnapshotVerifyError> {
     // Allocate one bitmap page per touched 256 KiB, not per declared file size.
-    let mut seen = HashMap::<u64, Box<[u64; 512]>>::new();
+    // Most consecutive cells share a bitmap page. Cache its stable index,
+    // not a reference into the hash table that could move on insertion.
+    let mut slots = HashMap::new();
+    let mut pages = Vec::new();
+    let mut current = (u64::MAX, 0);
     let mut stack = vec![root];
     while let Some(raw) = stack.pop() {
         match classify_pma_noun(raw)? {
@@ -939,7 +943,15 @@ fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), Snapsho
             }
             PmaRawNounKind::Cell { offset } => {
                 let word = offset.words();
-                let page = seen.entry(word >> 15).or_insert_with(|| Box::new([0; 512]));
+                let index = word >> 15;
+                if index != current.0 {
+                    let slot = slots.entry(index).or_insert_with(|| {
+                        pages.push(Box::new([0u64; 512]));
+                        pages.len() - 1
+                    });
+                    current = (index, *slot);
+                }
+                let page = &mut pages[current.1];
                 let slot = &mut page[((word >> 6) & 511) as usize];
                 let mask = 1 << (word % 64);
                 if *slot & mask != 0 {
@@ -1758,6 +1770,13 @@ mod tests {
             validate_graph(&mut reader, cell)
         };
         walk(&words).expect("valid sharing");
+        // Revisit the original bitmap after seeing the same bit on another
+        // page. An unseen cell there must still have its children checked.
+        words[end + 1] = cell + 3;
+        words[4] = u64::MAX;
+        assert!(matches!(walk(&words), Err(SnapshotVerifyError::Direct(_))));
+        words[4] = 0;
+        words[end + 1] = 0;
         words[end + 2] = u64::MAX;
         assert!(matches!(walk(&words), Err(SnapshotVerifyError::Direct(_))));
         words[end + 2] = cell + words.len() as u64;
