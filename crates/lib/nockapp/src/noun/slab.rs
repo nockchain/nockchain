@@ -1338,6 +1338,8 @@ impl NockJammer {
         jammed: Bytes,
         max_nodes: usize,
     ) -> Result<Noun, CueError> {
+        use bitvec::field::BitField;
+
         fn take_bits<'a>(
             cursor: &mut usize,
             len: usize,
@@ -1370,11 +1372,7 @@ impl NockJammer {
                     if sz > usize::BITS as usize {
                         return Err(CueError::BackrefTooBig);
                     }
-                    let encoded = take_bits(cursor, sz, buffer)?;
-                    let mut backref = 0usize;
-                    let backref_slice = BitSlice::<_, Lsb0>::from_element_mut(&mut backref);
-                    backref_slice[0..sz].clone_from_bitslice(encoded);
-                    Ok(backref)
+                    Ok(take_bits(cursor, sz, buffer)?.load_le::<usize>())
                 }
             } else {
                 Err(CueError::TruncatedBuffer)
@@ -1402,24 +1400,20 @@ impl NockJammer {
                     sz_slice.set(idx - 1, true);
                     let atom_bits = take_bits(cursor, sz, buffer)?;
                     if sz < 64 {
-                        // Direct atom: less than 64 bits
-                        let mut data = 0u64;
-                        let atom_slice = BitSlice::<_, Lsb0>::from_element_mut(&mut data);
-                        atom_slice[0..sz].clone_from_bitslice(atom_bits);
+                        let data = atom_bits.load_le::<u64>();
                         Ok(unsafe { DirectAtom::new_unchecked(data).as_atom() })
                     } else {
                         // Indirect atom
                         let indirect_words = sz.div_ceil(64);
                         let (indirect, data_ptr) =
                             unsafe { IndirectAtom::new_raw_mut_zeroed(slab, indirect_words) };
-                        let slice = unsafe {
-                            BitSlice::<u64, Lsb0>::from_slice_mut(std::slice::from_raw_parts_mut(
-                                data_ptr, indirect_words,
-                            ))
-                        };
-                        slice[0..sz].clone_from_bitslice(atom_bits);
                         let words =
                             unsafe { std::slice::from_raw_parts_mut(data_ptr, indirect_words) };
+                        // Jam is LSB-first. Load each unaligned word directly, including
+                        // a zero-extended final fragment, rather than copying bit by bit.
+                        for (word, bits) in words.iter_mut().zip(atom_bits.chunks(64)) {
+                            *word = bits.load_le::<u64>();
+                        }
                         let mut used_words = words.len();
                         while used_words > 1 && words[used_words - 1] == 0 {
                             used_words -= 1;
@@ -1955,6 +1949,31 @@ mod tests {
             ),
             "Complex nouns should be equal after jam/cue roundtrip"
         );
+    }
+
+    #[test]
+    fn cue_unaligned_atom_words_and_backrefs() {
+        for width in [1usize, 7, 8, 9, 62, 63, 64, 65, 127, 128, 129, 257, 4097] {
+            let mut payload = vec![0xa5; width.div_ceil(8)];
+            let high = 1_u8 << ((width - 1) % 8);
+            *payload.last_mut().unwrap() = high | (0x55 & (high - 1));
+            let payload = Bytes::from(payload);
+            for prefix in 8..16 {
+                let mut source: NounSlab = NounSlab::new();
+                let atom = Atom::from_bytes(&mut source, &payload).as_noun();
+                let root = T(&mut source, &[D(1 << prefix), atom, atom]);
+                source.set_root(root);
+                let mut decoded: NounSlab = NounSlab::new();
+                let result = decoded.cue_into(source.jam()).unwrap();
+                let mut ranges = source.ptr_ranges();
+                ranges.extend(decoded.ptr_ranges());
+                let space = NounSpace::empty().with_extra_ptr_ranges(ranges);
+                assert!(
+                    noun_equality(root.in_space(&space), result.in_space(&space)),
+                    "width={width}, prefix={prefix}"
+                );
+            }
+        }
     }
 
     #[test]

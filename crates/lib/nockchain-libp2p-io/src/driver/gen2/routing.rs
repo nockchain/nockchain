@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
 use nockapp::driver::PokeResult;
-use nockapp::wire::Wire;
 use nockapp::NockAppError;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, trace, warn};
@@ -331,14 +330,18 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
         should_process
     });
 
-    let wire = Libp2pWire::Response(peer);
+    let wire = if deferred_lease_height.is_some() {
+        traffic_cop::HighPriorityWire::DeferredBlock(peer)
+    } else {
+        traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(peer))
+    };
     let poke_slab = response.fact_poke().clone();
 
     let (timing, timing_rx) = tokio::sync::oneshot::channel();
     *retirement = Some(timing_rx);
     let route_started = Instant::now();
     let poke_result = traffic
-        .poke_high_priority(Some(peer), wire.to_wire(), poke_slab, enable, Some(timing))
+        .poke_high_priority(wire, poke_slab, enable, Some(timing))
         .await;
     // Timing channel drop is not a task-level error: the traffic cop may
     // have gated the poke before dispatch, in which case `poke_result` is

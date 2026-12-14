@@ -147,11 +147,11 @@ impl<'a> HoonMap<'a> {
         }
     }
 }
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct HoonMapIter<'a> {
-    pub(super) stack: Vec<Option<NounHandle<'a>>>,
-    pub(super) space: &'a NounSpace,
+    next: Option<Noun>,
+    deferred: Vec<Noun>,
+    space: &'a NounSpace,
 }
 
 impl<'a> Iterator for HoonMapIter<'a> {
@@ -159,20 +159,17 @@ impl<'a> Iterator for HoonMapIter<'a> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(maybe_cell) = self.stack.pop() {
-            if let Some(noun) = maybe_cell {
-                if let Ok(cell_trie) = HoonMap::try_from(noun) {
-                    self.stack
-                        .push(cell_trie.right.map(|n| n.in_space(self.space)));
-                    self.stack
-                        .push(cell_trie.left.map(|n| n.in_space(self.space)));
-                    return Some(cell_trie.node.in_space(self.space));
-                } else {
-                    return self.next();
-                }
-            } else {
-                return self.next();
+        // Preserve preorder even when a malformed subtree is skipped. Only
+        // forks need storage: a single child can be visited directly.
+        while let Some(noun) = self.next.take().or_else(|| self.deferred.pop()) {
+            let Ok(map) = HoonMap::try_from(noun.in_space(self.space)) else {
+                continue;
+            };
+            if let (Some(_), Some(right)) = (map.left, map.right) {
+                self.deferred.push(right);
             }
+            self.next = map.left.or(map.right);
+            return Some(map.node.in_space(self.space));
         }
         None
     }
@@ -183,16 +180,10 @@ fn not_cell<T>() -> core::result::Result<T, nockvm::noun::Error> {
 
 impl<'a> HoonMapIter<'a> {
     pub fn new(n: &'a NounHandle) -> Self {
-        if n.is_cell() {
-            Self {
-                stack: vec![Some(*n)],
-                space: n.space(),
-            }
-        } else {
-            Self {
-                stack: vec![None],
-                space: n.space(),
-            }
+        Self {
+            next: n.is_cell().then(|| n.noun()),
+            deferred: Vec::new(),
+            space: n.space(),
         }
     }
 }
@@ -257,6 +248,27 @@ mod tests {
 
     fn test_pma(label: &str) -> Pma {
         Pma::new(100000, test_pma_path(label)).expect("failed to create test PMA")
+    }
+
+    #[test]
+    fn preorder_resumes_each_deferred_branch_after_a_skipped_subtree() {
+        let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+        let bad = T(&mut stack, &[D(7), D(1)]);
+        let leaf = T(&mut stack, &[D(3), D(0), D(0)]);
+        let left = T(&mut stack, &[D(2), bad, leaf]);
+        let right = T(&mut stack, &[D(4), leaf, D(0)]);
+        let root = T(&mut stack, &[D(1), left, right]);
+        let space = stack.noun_space();
+        let values: Vec<_> = HoonMapIter::new(&root.in_space(&space))
+            .map(|entry| {
+                entry
+                    .as_atom()
+                    .expect("entry")
+                    .as_u64()
+                    .expect("small atom")
+            })
+            .collect();
+        assert_eq!(values, [1, 2, 3, 4, 3]);
     }
 
     // Strict z-map collection must reject malformed treap nodes

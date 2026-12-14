@@ -418,6 +418,7 @@ pub(crate) fn collect_tip5_zset_strings(
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use nockapp::driver::{IOAction, NockAppHandle, PokeResult};
     use nockapp::nockapp::test::setup_nockapp;
     use nockvm::noun::{D, T};
@@ -471,6 +472,68 @@ mod tests {
         let traffic =
             traffic_cop::TrafficCop::new(handle, &mut tasks, std::time::Duration::from_secs(2));
         (traffic, tasks, io_receiver)
+    }
+
+    #[tokio::test]
+    async fn peer_lanes_dispatch_ready_prefetch_before_same_peer_gossip() {
+        use crate::driver::Libp2pWire;
+
+        let metrics = metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(
+            Arc::clone(&metrics),
+            LibP2PConfig::default().seen_tx_clear_interval,
+        )));
+        let peer = PeerId::from_bytes(&[0, 1, 1]).expect("one-byte identity multihash");
+        {
+            let mut state = state.lock().await;
+            state.first_negative = 2;
+            for (id, height) in [("ready", 2), ("future", 3)] {
+                state.note_kernel_block_height_requested(height);
+                assert!(state.defer_heard_block_with_source(
+                    peer,
+                    height,
+                    id.to_owned(),
+                    fact(id, height),
+                    BlockSource::Prefetch,
+                ));
+            }
+        }
+        let (traffic, _tasks, mut kernel) = traffic().await;
+        let (swarm_tx, _swarm_rx) = mpsc::channel(1);
+        let mut gossip = std::pin::pin!(traffic.poke_high_priority(
+            traffic_cop::HighPriorityWire::Peer(Libp2pWire::Gossip(peer)),
+            fact("gossip", 1).fact_poke().clone(),
+            Box::pin(async { true }),
+            None,
+        ));
+        let mut flush = std::pin::pin!(flush_ready_deferred_heard_blocks(
+            &traffic, &metrics, &state, &swarm_tx,
+        ));
+        // Poll both producers before yielding to the single-threaded dispatcher.
+        assert!(gossip.as_mut().now_or_never().is_none());
+        assert!(flush.as_mut().now_or_never().is_none());
+        for height in [2, 1] {
+            let action = tokio::time::timeout(std::time::Duration::from_secs(2), kernel.recv())
+                .await
+                .expect("both lanes should have service")
+                .expect("kernel channel should stay open");
+            let IOAction::Poke {
+                poke, ack_channel, ..
+            } = action
+            else {
+                panic!("expected a block poke");
+            };
+            assert_eq!(
+                heard_block_height_from_fact_poke(&poke).expect("height"),
+                height
+            );
+            ack_channel.send(PokeResult::Ack).expect("waiting for ack");
+        }
+        assert!(matches!(gossip.await, Ok(PokeResult::Ack)));
+        assert_eq!(flush.await.expect("ready route should retire"), 1);
+        let state = state.lock().await;
+        assert!(!state.has_deferred_block_at_height(2));
+        assert!(state.has_deferred_block_at_height(3));
     }
 
     #[tokio::test]
@@ -656,8 +719,7 @@ mod tests {
             cause.set_root(D(0));
             blocking_traffic
                 .poke_high_priority(
-                    None,
-                    SystemWire.to_wire(),
+                    traffic_cop::HighPriorityWire::System(SystemWire.to_wire()),
                     cause,
                     Box::pin(async { true }),
                     None,

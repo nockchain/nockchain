@@ -4610,7 +4610,6 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup_peek_or_timer() {
     use nockapp::drivers::timer::TimerWire;
-    use nockapp::wire::{SystemWire, Wire};
 
     let transcript = DriverTranscript::default();
     transcript.record(
@@ -4634,8 +4633,7 @@ async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup
             poke.set_root(D(tas!(b"inc")));
             let result = traffic
                 .poke_high_priority(
-                    Some(peer),
-                    SystemWire.to_wire(),
+                    traffic_cop::HighPriorityWire::Peer(Libp2pWire::Gossip(peer)),
                     poke,
                     Box::pin(async { true }),
                     Some(timing),
@@ -4658,8 +4656,7 @@ async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup
             let (timing, timing_rx) = tokio::sync::oneshot::channel();
             let timer_result = followup_timer_traffic
                 .poke_high_priority(
-                    None,
-                    TimerWire::Tick.to_wire(),
+                    traffic_cop::HighPriorityWire::System(TimerWire::Tick.to_wire()),
                     timer_poke_slab(),
                     Box::pin(async { true }),
                     Some(timing),
@@ -4765,8 +4762,7 @@ async fn req_res_driver_route_response_fact_high_priority_backlog_does_not_starv
             let (timing, timing_rx) = tokio::sync::oneshot::channel();
             let timer_result = followup_timer_traffic
                 .poke_high_priority(
-                    None,
-                    TimerWire::Tick.to_wire(),
+                    traffic_cop::HighPriorityWire::System(TimerWire::Tick.to_wire()),
                     timer_poke_slab(),
                     Box::pin(async { true }),
                     Some(timing),
@@ -9421,19 +9417,45 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
-    let mut requester_equix = equix::EquiXBuilder::new();
+    let mut proofs = GossipProofs::new(requester_peer_id, equix::EquiXBuilder::new(), 1);
     let gossip_message = ByteBuf::from(jam_heard_tx_response(61_001, 32));
 
-    process_send_gossip_action(
-        responder_peer_id,
-        gossip_message.clone(),
+    // A recipient can disconnect before the proof completes. At capacity one,
+    // dispatch must retire that proof without sending or losing the next job.
+    let message = bytes::Bytes::copy_from_slice(&gossip_message);
+    proofs.push(PeerId::random(), message.clone(), tracing::Span::none());
+    assert!(!proofs.has_room(&message));
+    let (traffic, _kernel, _tasks) = controlled_frontier_traffic().await;
+    let (tx, _rx) = mpsc::channel(1);
+    process_swarm_action(
+        SwarmAction::SendGossip {
+            peer_id: responder_peer_id,
+            message,
+            span: tracing::Span::none(),
+        },
         &mut requester,
+        &tx,
+        &Arc::new(AtomicBool::new(false)),
+        &mut TrackedJoinSet::new(),
         &driver_state,
         &metrics,
-        &mut requester_equix,
+        &PeerExclusions::default(),
+        &mut equix::EquiXBuilder::new(),
+        &mut proofs,
+        &mut BTreeMap::new(),
+        runtime_limits_from_config(&LIBP2P_CONFIG),
+        &traffic,
     )
     .await
-    .expect("authenticated outbound gossip should send");
+    .expect("drain stale destination and enqueue live recipient");
+    assert_eq!(metrics.authenticated_gossip_sent.fetch_add(0), 0);
+    proofs
+        .next()
+        .await
+        .expect("pending proof")
+        .expect("valid proof")
+        .send(&mut requester, &driver_state, &metrics)
+        .await;
 
     assert_eq!(metrics.authenticated_gossip_sent.fetch_add(0), 1);
 
@@ -10801,7 +10823,8 @@ async fn first_peer_tx_effect_excludes_source_but_later_announcements_reach_it()
                 }) => {
                     assert_eq!(peer_id, expected_peer);
                     assert_eq!(
-                        &message, payload,
+                        message.as_ref(),
+                        payload.as_slice(),
                         "producer metadata must not alter fact bytes"
                     );
                 }
@@ -11993,6 +12016,113 @@ async fn test_block_request_effects_recycle_attempted_peers_when_exhausted() {
     );
 }
 
+fn dated_block_message(version: u64, seconds: u64) -> ByteBuf {
+    let mut slab: NounSlab = NounSlab::new();
+    let digest = tip5_tuple(&mut slab, 91_001);
+    let parent = tip5_tuple(&mut slab, 91_002);
+    let timestamp = Atom::new(&mut slab, seconds).as_noun();
+    let fields = [
+        D(version),
+        digest,
+        D(0),
+        parent,
+        D(0),
+        D(0),
+        timestamp,
+        D(0),
+        D(0),
+        D(0),
+        D(42),
+        D(0),
+    ];
+    let page = T(&mut slab, &fields[usize::from(version == 0)..]);
+    let tag = Atom::from_value(&mut slab, "heard-block")
+        .expect("tag")
+        .as_noun();
+    let payload = T(&mut slab, &[tag, page]);
+    slab.set_root(payload);
+    ByteBuf::from(slab.jam().as_ref())
+}
+
+#[test]
+fn historical_gossip_uses_page_seconds_and_preserves_boundary_and_unknown_pages() {
+    let now = (nockapp::utils::unix_ms_to_da(1_800_000_000_000).0 >> 64) as u64;
+    for version in [0, 1, 2] {
+        for (timestamp, old) in
+            [(now - 86_401, true), (now - 86_400, false), (now + 1, false), (0, false)]
+        {
+            let message = dated_block_message(version, timestamp);
+            let slab = request_slab_from_message(&message).expect("payload");
+            let space = slab.noun_space();
+            let page = unsafe { *slab.root() }
+                .in_space(&space)
+                .as_cell()
+                .expect("fact")
+                .tail();
+            assert_eq!(historical_page(page, now), old && version != 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn historical_gossip_invalidates_caches_without_fanout_then_relays_live_heads() {
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    let recipient = PeerId::random();
+    let (tx, mut rx) = mpsc::channel(8);
+    for (origin, phase, source) in [
+        ("chain", "new-head", None),
+        ("peer", "pending-head", Some(PeerId::random())),
+        ("kernel", "pending-head", None),
+    ] {
+        for version in [0, 1] {
+            {
+                let mut guard = state.lock().await;
+                guard.cache_block_response(42, NounSlab::new());
+                guard.cache_elders_response("elders".into(), NounSlab::new());
+                guard.elders_negative_cache.insert("missing".into());
+            }
+            let now = (nockapp::utils::current_da().0 >> 64) as u64;
+            let old = dated_block_message(version, now - 2 * 86_400);
+            handle_effect(
+                gossip_effect_from_message(&old, origin, phase, source),
+                tx.clone(),
+                vec![recipient],
+                false,
+                state.clone(),
+                metrics.clone(),
+            )
+            .await
+            .expect("historical head");
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            {
+                let guard = state.lock().await;
+                assert!(guard.block_cache.is_empty());
+                assert!(guard.elders_cache.is_empty());
+                assert!(guard.elders_negative_cache.is_empty());
+            }
+            let live = dated_block_message(version, now);
+            handle_effect(
+                gossip_effect_from_message(&live, origin, phase, source),
+                tx.clone(),
+                vec![recipient],
+                false,
+                state.clone(),
+                metrics.clone(),
+            )
+            .await
+            .expect("live head");
+            assert!(
+                matches!(rx.try_recv(), Ok(SwarmAction::SendGossip { peer_id, message, .. })
+                if peer_id == recipient && message.as_ref() == live.as_slice())
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // ibig has a memory leak so miri fails this test
 async fn heard_block_gossip_skips_all_recorded_source_peers() {
@@ -12047,7 +12177,7 @@ async fn heard_block_gossip_skips_all_recorded_source_peers() {
             ..
         }) => {
             assert_eq!(peer_id, other);
-            assert_eq!(sent, message);
+            assert_eq!(sent.as_ref(), message.as_slice());
         }
         other => panic!("expected gossip to the other peer, got {other:?}"),
     }
@@ -12106,7 +12236,7 @@ async fn test_gossip_effect_current_version_forwards_payload_and_clears_caches()
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
             }
             other => panic!("expected gossip SendGossip action, got {:?}", other),
         }
@@ -12208,7 +12338,7 @@ async fn unvalidated_future_block_does_not_suppress_outbound_gossip() {
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
             }
             other => panic!("expected gossip SendGossip action, got {other:?}"),
         }
@@ -12252,13 +12382,16 @@ async fn test_buffered_gossip_effect_returns_without_waiting_on_swarm_queue() {
     .expect("buffered effect dispatch should not block")
     .expect("gossip effect should succeed");
 
+    let mut shared = None;
     for expected_peer in peers {
         match buffered_swarm_actions.pop_front() {
             Some(SwarmAction::SendGossip {
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
+                let first = shared.get_or_insert_with(|| message.clone());
+                assert_eq!(first.as_ptr(), message.as_ptr());
             }
             other => panic!(
                 "expected buffered gossip SendGossip action, got {:?}",
@@ -20504,6 +20637,7 @@ async fn dispatch_deferred_flush(
 ) {
     let mut equix_builder = equix::EquiXBuilder::new();
     let mut pending_gen2_batches = BTreeMap::new();
+    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
     process_swarm_action(
         SwarmAction::FlushDeferredHeardBlocks,
         swarm,
@@ -20514,6 +20648,7 @@ async fn dispatch_deferred_flush(
         metrics,
         &PeerExclusions::default(),
         &mut equix_builder,
+        &mut proofs,
         &mut pending_gen2_batches,
         runtime_limits_from_config(&LIBP2P_CONFIG),
         traffic,
@@ -22167,6 +22302,7 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
     let mut workers = TrackedJoinSet::new();
     let mut equix_builder = equix::EquiXBuilder::new();
     let mut pending = BTreeMap::new();
+    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
     process_swarm_action(
         action,
         &mut swarm,
@@ -22177,6 +22313,7 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
         &metrics,
         &PeerExclusions::default(),
         &mut equix_builder,
+        &mut proofs,
         &mut pending,
         runtime_limits_from_config(&LIBP2P_CONFIG),
         &live.traffic,

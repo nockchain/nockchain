@@ -240,9 +240,9 @@ pub struct BlockExplorerCache {
 }
 
 impl BlockExplorerCache {
-    // Keep each kernel peek small enough for block sync traffic to interleave
-    // between cache slices without waiting on ~27s 1024-block decodes.
+    // Bound a single serialized kernel read, including the transaction maps.
     const RANGE_CHUNK: u64 = 128;
+    const MAX_BACKFILL_PAUSE: Duration = Duration::from_millis(250);
     const INITIAL_SEED_RETRY_DELAY: Duration = Duration::from_secs(2);
     const INITIAL_SEED_MAX_WAIT: Duration = Duration::from_secs(120);
     const MIN_TX_PREFIX_LEN: usize = 8;
@@ -1424,7 +1424,10 @@ impl BlockExplorerCache {
                 return Ok(());
             }
             let start = Self::range_chunk_start(upper);
+            let started = tokio::time::Instant::now();
             let result = self.peek_blocks_range(&handle, start, upper).await;
+            let fetched = tokio::time::Instant::now();
+            let read_time = fetched.duration_since(started);
             if self.chain_generation.load(Ordering::Acquire) != generation
                 || !self.seed_ready.load(Ordering::Acquire)
             {
@@ -1479,13 +1482,22 @@ impl BlockExplorerCache {
                 range_start = start,
                 range_end = upper,
                 inserted_blocks = inserted,
+                range_read_ms = read_time.as_secs_f64() * 1_000.0,
                 "Backfilled block explorer cache range"
             );
             if start == 0 {
                 break;
             }
             upper = start.saturating_sub(1);
-            tokio::task::yield_now().await;
+            // Give sync a turn proportional to the read, counting time spent
+            // indexing off-kernel. Cap the pause: queueing behind sync should
+            // not defer the next history slice indefinitely.
+            let resume_at = fetched + read_time.min(Self::MAX_BACKFILL_PAUSE);
+            if resume_at > tokio::time::Instant::now() {
+                tokio::time::sleep_until(resume_at).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
         }
 
         let _chain = self.blocks_by_height.write().await;
@@ -1690,7 +1702,10 @@ impl BlockExplorerCache {
             .await
             .expect("chunk semaphore closed");
         let mut path_slab = NounSlab::new();
-        let tag = nockapp::utils::make_tas(&mut path_slab, "heaviest-chain-blocks-range").as_noun();
+        // The index needs headers and tx IDs, not the proof. The full range
+        // scry cues and type-checks every stored proof on the kernel thread.
+        let tag = nockapp::utils::make_tas(&mut path_slab, "heaviest-chain-blocks-range-no-pow")
+            .as_noun();
         let start_noun = direct_height_noun(start)?;
         let end_noun = direct_height_noun(end)?;
         let path_noun = nockvm::noun::T(&mut path_slab, &[tag, start_noun, end_noun, SIG]);
@@ -3811,7 +3826,7 @@ pub(super) mod tests {
 
             match tag.as_str() {
                 "heaviest-chain" => Ok(Some(self.encode_heaviest_chain())),
-                "heaviest-chain-blocks-range" => {
+                "heaviest-chain-blocks-range-no-pow" | "heaviest-chain-blocks-range" => {
                     assert_eq!(items.len(), 3, "range path should include start and end");
                     let start = atom_u64(items[1], &space);
                     let end = atom_u64(items[2], &space);
@@ -4031,6 +4046,7 @@ pub(super) mod tests {
         fork_height: u64,
         retain_raw: bool,
         ranges: Vec<(u64, u64)>,
+        proof_reads: usize,
         switch_before_range: Option<(usize, u64)>,
         pause_range: Option<(u64, u64)>,
         fail_range: Option<(u64, u64)>,
@@ -4055,6 +4071,7 @@ pub(super) mod tests {
                     fork_height: 0,
                     retain_raw: false,
                     ranges: Vec::new(),
+                    proof_reads: 0,
                     switch_before_range: None,
                     pause_range: None,
                     fail_range: None,
@@ -4145,7 +4162,13 @@ pub(super) mod tests {
             test_hash(90_002)
         }
 
-        fn encode_range(start: u64, end: u64, branch: u64, fork_height: u64) -> NounSlab {
+        fn encode_range(
+            start: u64,
+            end: u64,
+            branch: u64,
+            fork_height: u64,
+            include_pow: bool,
+        ) -> NounSlab {
             let mut slab = NounSlab::new();
             let mut list = SIG;
             for height in (start..=end).rev() {
@@ -4156,6 +4179,9 @@ pub(super) mod tests {
                     branch
                 };
                 let mut entry = test_block_range_entry(height);
+                if include_pow {
+                    entry.tail.tail.page.pow = Some(vec![1, 2, 3]);
+                }
                 entry.tail.tail.page.digest = Self::block_id(block_branch, height);
                 entry.tail.tail.page.parent =
                     Self::block_id(parent_branch, height.saturating_sub(1));
@@ -4204,8 +4230,11 @@ pub(super) mod tests {
                 let space = path.noun_space();
                 let items = path_items(unsafe { *path.root() }, &space);
                 let tag = String::from_noun(&items[0], &space).unwrap();
-                let range = (tag == "heaviest-chain-blocks-range")
-                    .then(|| (atom_u64(items[1], &space), atom_u64(items[2], &space)));
+                let range = matches!(
+                    tag.as_str(),
+                    "heaviest-chain-blocks-range-no-pow" | "heaviest-chain-blocks-range"
+                )
+                .then(|| (atom_u64(items[1], &space), atom_u64(items[2], &space)));
                 let ids = if tag == "raw-transaction" || tag == "block-transaction" {
                     items[1..]
                         .iter()
@@ -4277,6 +4306,10 @@ pub(super) mod tests {
                         }
                     }
                     state.ranges.push((start, end));
+                    let include_pow = tag == "heaviest-chain-blocks-range";
+                    if include_pow {
+                        state.proof_reads += 1;
+                    }
                     let fail = state.fail_range == Some((start, end));
                     if fail {
                         state.fail_range = None;
@@ -4286,7 +4319,9 @@ pub(super) mod tests {
                         state.pause_range = None;
                     }
                     (
-                        Self::encode_range(start, end, state.branch, state.fork_height),
+                        Self::encode_range(
+                            start, end, state.branch, state.fork_height, include_pow,
+                        ),
                         pause,
                         fail,
                     )
@@ -5378,6 +5413,146 @@ pub(super) mod tests {
         assert_eq!(cache.get_max_height(), 0);
         assert!(cache.blocks_by_height.read().await.is_empty());
         assert!(cache.pending_backfill().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_skips_proofs_but_reconciles_transactions_and_serves_full_details() {
+        use crate::pb::public::v2::get_block_details_request::Selector;
+        use crate::pb::public::v2::{
+            get_block_details_response, get_blocks_response, GetBlockDetailsRequest,
+            GetBlocksRequest,
+        };
+
+        let cache = new_cache();
+        let handle = Arc::new(ReorgHandle::new(256));
+        let balance: Arc<dyn BalanceHandle> = handle.clone();
+        cache.clone().initialize(balance.clone()).await.unwrap();
+        let (generation, upper) = cache.pending_backfill().await.unwrap();
+        cache
+            .clone()
+            .backfill_older(balance.clone(), generation, upper)
+            .await
+            .unwrap();
+        assert_eq!(handle.ranges(), [(129, 256), (1, 128), (0, 0)]);
+        assert!(cache.pending_backfill().await.is_none());
+
+        handle.set_tip(257, 0);
+        cache.refresh(&balance).await.unwrap();
+        assert!(cache
+            .get_block_for_tx(&ReorgHandle::suffix_tx())
+            .await
+            .is_some());
+        handle.fork_at(240);
+        cache.refresh(&balance).await.unwrap();
+        assert!(cache
+            .get_block_for_tx(&ReorgHandle::suffix_tx())
+            .await
+            .is_none());
+        let historical = cache
+            .get_block_for_tx(&ReorgHandle::orphan_tx())
+            .await
+            .unwrap();
+        assert_eq!(historical.height, 100);
+        assert_eq!(handle.state.lock().proof_reads, 0);
+
+        let server = NockchainBlockServer::new(balance, cache.clone(), cache.metrics.clone());
+        let response = server
+            .get_blocks(tonic::Request::new(GetBlocksRequest {
+                page: Some(pb_common::PageRequest {
+                    page_token: format!("{:x}", historical.height),
+                    client_page_items_limit: 1,
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(get_blocks_response::Result::Blocks(page)) = response.result else {
+            panic!("expected a cached block summary");
+        };
+        let summary = &page.blocks[0];
+        assert_eq!(summary.height, 100);
+        assert_eq!(
+            summary.block_id,
+            Some(hash_to_proto(&ReorgHandle::block_id(0, 100)))
+        );
+        assert_eq!(
+            summary.parent,
+            Some(hash_to_proto(&ReorgHandle::block_id(0, 99)))
+        );
+        assert_eq!(summary.timestamp, 1_000);
+        assert_eq!(summary.tx_ids[0].hash, ReorgHandle::orphan_tx().to_base58());
+        assert_eq!(handle.state.lock().proof_reads, 0);
+
+        let mut full = test_block_range_entry(100).tail.tail.page;
+        full.pow = Some(vec![1, 2, 3]);
+        full.tx_ids = vec![ReorgHandle::orphan_tx()];
+        let mut slab: NounSlab = NounSlab::new();
+        let noun = full.to_noun(&mut slab);
+        slab.set_root(noun);
+        let expected_bytes = slab.jam().len() as u64;
+        for selector in [
+            Selector::Height(100),
+            Selector::BlockId(Base58Hash {
+                hash: historical.block_id.to_base58(),
+            }),
+        ] {
+            let response = server
+                .get_block_details(tonic::Request::new(GetBlockDetailsRequest {
+                    selector: Some(selector),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let Some(get_block_details_response::Result::Details(details)) = response.result else {
+                panic!("expected full block details");
+            };
+            assert!(details.has_pow && details.pow.unwrap().present);
+            assert_eq!(details.raw_page_bytes, Some(expected_bytes));
+            assert_eq!(details.block_id, summary.block_id);
+            assert_eq!(details.height, summary.height);
+            assert_eq!(details.parent, summary.parent);
+            assert_eq!(details.timestamp, summary.timestamp);
+            assert_eq!(details.tx_ids, summary.tx_ids);
+        }
+        assert_eq!(handle.state.lock().proof_reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_backfill_leaves_room_for_tip_refresh_then_finishes_history() {
+        let cache = new_cache();
+        let handle = Arc::new(ReorgHandle::new(383));
+        let balance: Arc<dyn BalanceHandle> = handle.clone();
+        cache.clone().initialize(balance.clone()).await.unwrap();
+        let (generation, upper) = cache.pending_backfill().await.unwrap();
+        handle.pause_range(128, 255);
+        let mut worker = tokio::spawn(cache.clone().backfill_older(
+            balance.clone(),
+            generation,
+            upper,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), handle.wait_for_range())
+            .await
+            .expect("first history range should start");
+        tokio::time::advance(Duration::from_secs(4)).await;
+        handle.release_range();
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut worker)
+            .await
+            .is_err());
+        assert_eq!(cache.pending_backfill().await, Some((generation, 127)));
+        handle.set_tip(385, 0);
+        cache.refresh(&balance).await.unwrap();
+        assert_eq!(cache.get_max_height(), 385);
+        assert_eq!(cache.pending_backfill().await, Some((generation, 127)));
+
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("a slow read must not stall history behind an advancing tip")
+            .unwrap()
+            .unwrap();
+        assert!(cache.pending_backfill().await.is_none());
+        assert_eq!(cache.metrics_snapshot().await.cache_lowest_height, 0);
+        assert_connected(&cache, 0).await;
     }
 
     #[tokio::test(start_paused = true)]

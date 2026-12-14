@@ -35,6 +35,25 @@
           !(~(has-raw-tx k-by:h nockchain) tx-id)
           !(~(has z-in:zoon (filter-heard-tx-effects:h effs)) raw)
       ==
+::  An underpriced body must leave no reservation or seen effect. A later
+::  correctly priced spend of the same coin remains admissible.
+++  test-v1-mempool-reprice-after-peer-rejection
+  =+  [nockchain cheap]=(setup-v1-spendable-tx 0)
+  =+  [other priced]=(setup-v1-spendable-tx 256)
+  ?>  =(~(input-names get:raw-tx:t cheap) ~(input-names get:raw-tx:t priced))
+  =/  before  internal.outer.nockchain
+  =^  first  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx cheap] nockchain)
+  =^  again  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx cheap] nockchain)
+  ?>  ?&(=(~ first) =(~ again) =(before internal.outer.nockchain))
+  =^  accepted  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx priced] nockchain)
+  %+  expect-eq
+    !>([%.y %.y])
+  !>  :*  (~(has-raw-tx k-by:h nockchain) ~(id get:raw-tx:t priced))
+          (~(has z-in:zoon (filter-heard-tx-effects:h accepted)) priced)
+      ==
 
 :::
 :::  +test-v0-mempool-reject-tx-at-cutoff: when the next candidate is at the
@@ -833,7 +852,7 @@
     !>([[%local %local-resend ~] [%0 %heard-tx raw] %.y])
   !>  [context.local p.local (~(has-raw-tx k-by:h nockchain) tx-id)]
 
-::::  Chain progress, not every timer tick, re-announces retained mempool txs.
+::::  Only recent chain progress re-announces retained mempool transactions.
 ++  test-v1-mempool-new-heaviest-regossips-retained-tx
   =+  [nockchain raw]=(setup-v1-spendable-tx 256)
   =/  tx-id=tx-id:t  ~(id get:raw-tx:t raw)
@@ -844,8 +863,21 @@
     (pok:h [%command %timer ~] nockchain)
   =/  tip=page:t  ~(tip-page k-by:h nockchain)
   =/  next=page:t  (prove-page:h (make-empty-page:h tip))
-  =^  block-effs=(list effect:h)  nockchain
-    (pok:h [%fact %0 %heard-block next] nockchain)
+  ::  Replay the same proved child after the relay window. A historical
+  ::  acceptance must retain the spend and still advance the selected tip.
+  =/  ov=ovum:h  (build-ovum:h [%fact %0 %heard-block next])
+  =/  accept-after
+    |=  age=@
+    =/  at=@da  (lsh [0 64] (add ~(timestamp get:page:t next) age))
+    =^  effects=(list *)  nockchain
+      =<  [- +(desk-hash.outer [~ *@uvI])]
+      (poke:nockchain *@ ov(now.input at))
+    [;;((list effect:h) effects) nockchain]
+  =+  [historical old-node]=(accept-after 86.401)
+  ?>  !(~(has z-in:zoon (filter-heard-tx-effects:h historical)) raw)
+  ?>  (~(has-raw-tx k-by:h old-node) tx-id)
+  ?>  =(~(digest get:page:t next) ~(digest get:page:t ~(tip-page k-by:h old-node)))
+  =+  [block-effs live-node]=(accept-after 86.400)
   =/  tx-gossips=(list effect:h)
     %+  skim  block-effs
     |=  e=effect:h
@@ -860,7 +892,7 @@
   !>  :*  (~(has z-in:zoon (filter-heard-tx-effects:h effs-1)) raw)
           (~(has z-in:zoon (filter-heard-tx-effects:h timer-effs)) raw)
           (~(has z-in:zoon (filter-heard-tx-effects:h block-effs)) raw)
-          (~(has-raw-tx k-by:h nockchain) tx-id)
+          (~(has-raw-tx k-by:h live-node) tx-id)
       ==
 ::
 ::  +stripped: .sed with its output-source cleared, for hashing a seed set

@@ -129,107 +129,15 @@ pub fn evaluate_deep_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     let deep_challenge = deep_challenge.as_felt(&space)?;
     let new_comp_eval = new_comp_eval.as_felt(&space)?;
 
-    //  TODO use g defined wherever it is
-    let g = Felt::lift(Belt(7));
-    let omega_pow = fmul_(&fpow_(omega, index), &g);
-
-    let mut acc = Felt::zero();
-    let mut num = 0usize;
-    let mut total_full_width = 0usize;
-
-    for (&height, &declared_width) in heights.iter().zip(&full_widths) {
-        let full_width = usize::try_from(declared_width).map_err(|_| BAIL_FAIL)?;
-        let omicron = Felt::lift(Belt(height).ordered_root()?);
-
-        let end = total_full_width
-            .checked_add(full_width)
-            .filter(|end| *end <= trace_elems.len())
-            .ok_or(BAIL_FAIL)?;
-        let current_trace_elems = &trace_elems[total_full_width..end];
-
-        // Process first row trace columns
-        let denom = fsub_(&omega_pow, deep_challenge);
-        (acc, num) = process_belt(
-            current_trace_elems, trace_evaluations.0, weights.0, full_width, num, &denom, &acc,
-        )?;
-
-        // Process second row trace columns (shifted by omicron)
-        let denom = fsub_(&omega_pow, &fmul_(deep_challenge, &omicron));
-        (acc, num) = process_belt(
-            current_trace_elems, trace_evaluations.0, weights.0, full_width, num, &denom, &acc,
-        )?;
-
-        total_full_width = end;
-    }
-
-    total_full_width = 0;
-    for (&height, &declared_width) in heights.iter().zip(&full_widths) {
-        let full_width = usize::try_from(declared_width).map_err(|_| BAIL_FAIL)?;
-        let omicron = Felt::lift(Belt(height).ordered_root()?);
-
-        let end = total_full_width
-            .checked_add(full_width)
-            .filter(|end| *end <= trace_elems.len())
-            .ok_or(BAIL_FAIL)?;
-        let current_trace_elems = &trace_elems[total_full_width..end];
-
-        // Process first row trace columns with new_comp_eval
-        let denom = fsub_(&omega_pow, new_comp_eval);
-        (acc, num) = process_belt(
-            current_trace_elems, trace_evaluations.0, weights.0, full_width, num, &denom, &acc,
-        )?;
-
-        // Process second row trace columns with new_comp_eval (shifted by omicron)
-        let denom = fsub_(&omega_pow, &fmul_(new_comp_eval, &omicron));
-        (acc, num) = process_belt(
-            current_trace_elems, trace_evaluations.0, weights.0, full_width, num, &denom, &acc,
-        )?;
-
-        total_full_width = end;
-    }
-
-    // Process composition elements
-    let denom = fsub_(&omega_pow, &fpow_(deep_challenge, num_comp_pieces));
-
-    let comp_width = usize::try_from(num_comp_pieces).map_err(|_| BAIL_FAIL)?;
-    let comp_weights = weights.0.get(num..).ok_or(BAIL_FAIL)?;
-    (acc, _) = process_belt(
-        &comp_elems, comp_evaluations.0, comp_weights, comp_width, 0, &denom, &acc,
+    let acc = crate::form::verifier_math::evaluate_deep(
+        &trace_evaluations, &comp_evaluations, &trace_elems, &comp_elems, num_comp_pieces,
+        &weights, &heights, &full_widths, omega, index, deep_challenge, new_comp_eval,
     )?;
     // Return the result as a Noun
     let (res_atom, res_felt): (IndirectAtom, &mut Felt) = new_handle_mut_felt(&mut context.stack);
     *res_felt = acc;
 
     Ok(res_atom.as_noun())
-}
-
-// Helper function for processing belts
-fn process_belt(
-    elems: &[Belt],
-    evals: &[Felt],
-    weights: &[Felt],
-    width: usize,
-    start_num: usize,
-    denom: &Felt,
-    acc_start: &Felt,
-) -> Result<(Felt, usize), JetErr> {
-    let mut acc = *acc_start;
-    let mut num = start_num;
-
-    for elem in elems.iter().take(width) {
-        let elem_val = Felt::lift(*elem);
-        let eval_val = *evals.get(num).ok_or(BAIL_FAIL)?;
-        let weight_val = *weights.get(num).ok_or(BAIL_FAIL)?;
-
-        // (elem_val - eval_val) / denom * weight_val + acc
-        let diff = fsub_(&elem_val, &eval_val);
-        let term = fmul_(&fdiv_(&diff, denom), &weight_val);
-        acc = fadd_(&acc, &term);
-
-        num += 1;
-    }
-
-    Ok((acc, num))
 }
 
 // =/  add-op   ?:(=(field %base) badd fadd)
