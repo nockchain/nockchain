@@ -2397,11 +2397,27 @@
       ^-  outputs
       =/  spends-list=(list [nname spend])
         ~(tap z-by spends.raw-tx)
-      =|  children=(z-map hash output)
+      =|  children=(z-map hash [=seeds assets=coins =note-data])
       |-  ^-  outputs
       ?~  spends-list
         %-  ~(gas z-in *(z-set output))
-        ~(val z-by children)
+        %+  turn  ~(tap z-by children)
+        |=  [root=hash child=[=seeds assets=coins =note-data]]
+        ^-  output
+        ::  Normalize the final seed set for the name, retaining the signed seeds.
+        =/  normalized=seeds
+          %-  ~(gas z-in *seeds)
+          %+  turn  ~(tap z-in seeds.child)
+          |=(s=seed s(output-source ~))
+        =/  src=source  [(hash:seeds normalized) %.n]
+        :_  seeds.child
+        %*  .  *nnote-1
+          version      %1
+          origin-page  page-number
+          name         (new-v1:nname [root src])
+          note-data    note-data.child
+          assets       assets.child
+        ==
       =/  sp=spend  +.i.spends-list
       =/  sed-list=(list seed)
         ?-  -.sp
@@ -2412,46 +2428,14 @@
         %+  roll  sed-list
         |=  [sed=seed acc=_children]
         =/  key=hash  lock-root.sed
-        =/  mchild=(unit output)  (~(get z-by acc) key)
-        ?^  mchild
-          =*  child  u.mchild
-          =/  new-seeds=seeds  (~(put z-in seeds.child) sed)
-          =/  new-assets=coins  (add assets.note.child gift.sed)
-          ::  normalize: strip output-source before hashing to ensure consistent
-          ::  tree structure
-          =/  normalized-seeds=seeds
-            %-  ~(gas z-in *seeds)
-            %+  turn  ~(tap z-in new-seeds)
-            |=(s=seed s(output-source ~))
-          =/  src-hash=hash  (hash:seeds normalized-seeds)
-          =/  src=source  [src-hash %.n]
-          ~|  "build-outputs: v0 note detected"
-          ?>  ?=(@ -.note.child)
-          =/  updated-child=output
-            :_  new-seeds
-            %=  note.child
-              assets  new-assets
-              name    (new-v1:nname [lock-root.sed src])
-              note-data  (~(uni z-by note-data.note.child) note-data.sed)
-            ==
-          (~(put z-by acc) key updated-child)
-        =/  single=seeds  (~(put z-in *seeds) sed)
-        ::  normalize: strip output-source before hashing to ensure consistent
-        ::  tree structure
-        =/  normalized-single=seeds
-          (~(put z-in *seeds) sed(output-source ~))
-        =/  sh=hash  (hash:seeds normalized-single)
-        =/  src=source  [sh %.n]
-        =/  note1=nnote-1
-          %*  .  *nnote-1
-            version      %1
-            origin-page  page-number
-            name         (new-v1:nname [lock-root.sed src])
-            note-data    note-data.sed
-            assets       gift.sed
-          ==
-        =/  out=output  [note1 single]
-        (~(put z-by acc) key out)
+        =/  mchild  (~(get z-by acc) key)
+        ?~  mchild
+          (~(put z-by acc) key [(~(put z-in *seeds) sed) gift.sed note-data.sed])
+        =*  child  u.mchild
+        %+  ~(put z-by acc)  key
+        :+  (~(put z-in seeds.child) sed)
+          (add assets.child gift.sed)
+        (~(uni z-by note-data.child) note-data.sed)
       $(spends-list t.spends-list)
     --
   ::
