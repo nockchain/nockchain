@@ -19878,6 +19878,96 @@ async fn req_res_driver_terminal_elders_batch_item_releases_elders_slot() {
 }
 
 #[tokio::test]
+async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_the_only_peer() {
+    let metrics = isolated_test_metrics();
+    let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+    let mut peers = [PeerId::random(), PeerId::random()];
+    peers.sort_unstable();
+    let [source, other] = peers;
+    seed_connected_peer(&mut state, source, 400);
+    seed_connected_peer(&mut state, other, 401);
+    let state = Arc::new(Mutex::new(state));
+    let exclusions = PeerExclusions::default();
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut builder = equix::EquiXBuilder::new();
+    let local = PeerId::random();
+    for (message, error, cooled) in [
+        (
+            ByteBuf::from(jam_raw_tx_request(44)),
+            BatchErrorClass::Internal,
+            false,
+        ),
+        (
+            ByteBuf::from(jam_block_by_height_request(11)),
+            BatchErrorClass::Backpressure,
+            false,
+        ),
+        (
+            crate::messages::block_with_txs_by_height_request_message(12).unwrap(),
+            BatchErrorClass::Internal,
+            true,
+        ),
+    ] {
+        let request_id = fresh_outbound_request_id();
+        let request = NockchainRequest::BatchRequest {
+            pow: [0; 16],
+            nonce: 1,
+            items: vec![BatchRequestItem {
+                item_id: 1,
+                message,
+            }],
+        };
+        state.lock().await.record_outbound_request(
+            request_id,
+            OutboundRequestContext::with_attempt(source, request, GEN2_RETRY_MAX_ATTEMPTS),
+        );
+        let response = NockchainResponse::BatchResult {
+            results: vec![BatchResultItem {
+                item_id: 1,
+                status: BatchResultStatus::Error,
+                error: Some(error),
+                envelope: None,
+            }],
+        };
+        handle_request_response(
+            source,
+            ConnectionId::new_unchecked(400),
+            request_response::Message::Response {
+                request_id,
+                response: measured_test_response(response),
+            },
+            tx.clone(),
+            &mut builder,
+            local,
+            traffic.traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exclusions.is_peer_request_cooled_down(&source), cooled);
+        assert!(
+            rx.try_recv().is_err(),
+            "exhaustion must not create more work"
+        );
+    }
+    let state = state.lock().await;
+    for _ in 0..2 {
+        assert_eq!(
+            state.select_block_height_request_peer(peers.to_vec(), &exclusions),
+            Some(other)
+        );
+    }
+    assert_eq!(
+        state.select_block_height_request_peer(vec![source], &exclusions),
+        Some(source)
+    );
+}
+
+#[tokio::test]
 async fn exhausted_eof_height_retry_dispatches_alternate_or_stops_without_one() {
     for has_alternate in [true, false] {
         let metrics = isolated_test_metrics();

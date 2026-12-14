@@ -75,6 +75,7 @@ pub(super) async fn handle_outbound_response(
     }
 
     let mut useful_response = false;
+    let mut exhausted_height_error = false;
     let response_result: Result<u64, NockAppError> = async {
                 let mut semantic_failure_count = 0u64;
                 if let Err(err) = response.validate() {
@@ -523,6 +524,18 @@ pub(super) async fn handle_outbound_response(
                                     }
                                 }
                                 BatchResultStatus::Error => {
+                                    // A valid error envelope is not proof the peer can
+                                    // serve heights. Only cool down exhausted requests;
+                                    // transient errors retain the normal retry budget.
+                                    if result.error == Some(BatchErrorClass::Internal)
+                                        && request_context.as_ref().is_some_and(|ctx| {
+                                            ctx.retry_count >= GEN2_RETRY_MAX_ATTEMPTS
+                                        })
+                                        && block_height_batch_item(request_context.as_ref(), result.item_id)
+                                            .is_some()
+                                    {
+                                        exhausted_height_error = true;
+                                    }
                                     if retryable_batch_error_class(result.error) {
                                         retry_item_ids.insert(result.item_id);
                                     }
@@ -626,11 +639,15 @@ pub(super) async fn handle_outbound_response(
     if response_result.is_ok() {
         if useful_response {
             peer_exclusions.record_peer_request_success(&peer);
+        } else if exhausted_height_error && peer_exclusions.record_peer_request_failure(peer) {
+            metrics.request_peer_cooldowns_created.increment();
         }
         if let Some(request_context) = request_context.as_ref() {
             let mut state_guard = driver_state.lock().await;
             if useful_response {
                 state_guard.record_request_success(peer);
+            } else if exhausted_height_error {
+                state_guard.record_request_failure(peer);
             }
             state_guard.record_outbound_response(
                 request_context,
