@@ -53,6 +53,26 @@ pub(crate) enum SwarmAction {
     },
 }
 
+// Only kernel effects produce gossip. A blocked recipient stays at the
+// front of that one effect; the swarm can still drain a network event's
+// responses, retries or exclusions before polling the next event.
+#[derive(Default)]
+pub(super) struct ActionBuffers {
+    pub(super) effect: VecDeque<SwarmAction>,
+    pub(super) network: VecDeque<SwarmAction>,
+}
+
+impl ActionBuffers {
+    pub(super) fn pop_ready(&mut self, gossip: &GossipProofs) -> Option<SwarmAction> {
+        match self.effect.front() {
+            Some(SwarmAction::SendGossip { message, .. }) if !gossip.has_room(message) => {
+                self.network.pop_front()
+            }
+            _ => self.effect.pop_front().or_else(|| self.network.pop_front()),
+        }
+    }
+}
+
 pub(super) enum SwarmActionDispatcher<'a> {
     Buffered(&'a mut VecDeque<SwarmAction>),
     Channel(&'a mpsc::Sender<SwarmAction>),
@@ -79,6 +99,14 @@ struct GossipJob {
     span: tracing::Span,
 }
 
+impl GossipJob {
+    // Only clones of the very same jam share a charge. Equal contents from
+    // distinct allocations still consume separate space.
+    fn shares_message(&self, message: &bytes::Bytes) -> bool {
+        std::ptr::eq(self.message.as_ref(), message.as_ref())
+    }
+}
+
 pub(super) struct PreparedGossip {
     context: OutboundRequestContext,
     span: tracing::Span,
@@ -100,23 +128,46 @@ impl PreparedGossip {
     }
 }
 
-// One CPU job per swarm. A queued fanout shares a single jam; a different
-// payload or a full queue applies backpressure directly, never via swarm_tx.
+// One CPU job per swarm. Waiting for the previous fanout on every payload
+// change stalls the swarm (including missing-tx requests) for a proof per
+// recipient. Queue contiguous fanouts in order, charging every destination
+// and one shared jam per run. The active proof owns its own wire buffer.
 pub(super) struct GossipProofs {
     local: PeerId,
     builder: equix::EquiXBuilder,
-    capacity: usize,
+    max_fanouts: usize,
+    max_payload_bytes: usize,
+    pending_fanouts: usize,
+    payload_bytes: usize,
     pending: VecDeque<GossipJob>,
     active: JoinSet<Result<PreparedGossip, NockAppError>>,
 }
 
 impl GossipProofs {
-    pub(super) fn new(local: PeerId, builder: equix::EquiXBuilder, capacity: usize) -> Self {
+    pub(super) fn new(
+        local: PeerId,
+        builder: equix::EquiXBuilder,
+        max_fanouts: usize,
+        max_pending_bytes: usize,
+    ) -> Self {
+        // Reserve at most one eighth for recipient slots, leaving the rest
+        // for jams. VecDeque retains its allocation after pops; never grow
+        // it or refund those bytes when a destination retires.
+        let slots = if max_fanouts > 1 {
+            max_pending_bytes / 8 / std::mem::size_of::<GossipJob>()
+        } else {
+            0
+        };
+        let pending = VecDeque::with_capacity(slots);
+        let slot_bytes = pending.capacity() * std::mem::size_of::<GossipJob>();
         Self {
             local,
             builder,
-            capacity: capacity.max(1),
-            pending: VecDeque::new(),
+            max_fanouts: max_fanouts.max(1),
+            max_payload_bytes: max_pending_bytes - slot_bytes,
+            pending_fanouts: 0,
+            payload_bytes: 0,
+            pending,
             active: JoinSet::new(),
         }
     }
@@ -153,17 +204,37 @@ impl GossipProofs {
             Err(error) => return Some(Err(error.into())),
         };
         if let Some(job) = self.pending.pop_front() {
+            if self
+                .pending
+                .front()
+                .is_none_or(|next| !next.shares_message(&job.message))
+            {
+                self.payload_bytes -= job.message.len();
+                self.pending_fanouts -= 1;
+            }
             self.start(job);
         }
         Some(Ok(prepared))
     }
 
     pub(super) fn has_room(&self, message: &bytes::Bytes) -> bool {
-        self.active.len() + self.pending.len() < self.capacity
-            && self
-                .pending
-                .front()
-                .is_none_or(|first| std::ptr::eq(first.message.as_ref(), message.as_ref()))
+        // Even a payload too large to queue can run alone, never wedging
+        // admission behind a nonexistent active proof.
+        if self.active.is_empty() {
+            return true;
+        }
+        if self.pending.len() == self.pending.capacity() {
+            return false;
+        }
+        self.extends_last_fanout(message)
+            || (self.pending_fanouts + self.active.len() < self.max_fanouts
+                && message.len() <= self.max_payload_bytes - self.payload_bytes)
+    }
+
+    fn extends_last_fanout(&self, message: &bytes::Bytes) -> bool {
+        self.pending
+            .back()
+            .is_some_and(|last| last.shares_message(message))
     }
 
     pub(super) fn push(&mut self, peer: PeerId, message: bytes::Bytes, span: tracing::Span) {
@@ -176,6 +247,10 @@ impl GossipProofs {
         if self.active.is_empty() {
             self.start(job);
         } else {
+            if !self.extends_last_fanout(&job.message) {
+                self.payload_bytes += job.message.len();
+                self.pending_fanouts += 1;
+            }
             self.pending.push_back(job);
         }
     }
@@ -221,14 +296,6 @@ pub(super) async fn process_swarm_action(
             message,
             span,
         } => {
-            while !gossip.has_room(&message) {
-                gossip
-                    .next()
-                    .await
-                    .expect("full gossip queue has an active proof")?
-                    .send(swarm, driver_state, metrics)
-                    .await;
-            }
             gossip.push(peer_id, message, span);
             Ok(())
         }
@@ -304,8 +371,13 @@ mod tests {
             let blocker = tokio::task::spawn_blocking(move || wait.recv());
             let local = PeerId::random();
             let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
-            let mut proofs = GossipProofs::new(local, equix::EquiXBuilder::new(), peers.len());
             let message = bytes::Bytes::from_static(b"shared");
+            let mut proofs = GossipProofs::new(
+                local,
+                equix::EquiXBuilder::new(),
+                2,
+                2 * 8 * std::mem::size_of::<GossipJob>(),
+            );
             for peer in peers {
                 assert!(proofs.has_room(&message));
                 proofs.push(peer, message.clone(), tracing::Span::none());
@@ -325,5 +397,72 @@ mod tests {
             }
             assert!(proofs.next().await.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn distinct_gossip_fanouts_keep_fifo_proofs_and_release_both_budgets() {
+        let local = PeerId::random();
+        let a = PeerId::random();
+        let b = PeerId::random();
+        let first = bytes::Bytes::from_static(b"first");
+        let second = bytes::Bytes::from_static(b"second");
+        let third = bytes::Bytes::from_static(b"third");
+        let bytes = 3 * 8 * std::mem::size_of::<GossipJob>();
+        let mut proofs = GossipProofs::new(local, equix::EquiXBuilder::new(), 3, bytes);
+        for (peer, message) in [(a, &first), (b, &first), (b, &second), (a, &second)] {
+            assert!(proofs.has_room(message));
+            proofs.push(peer, message.clone(), tracing::Span::none());
+        }
+        assert!(!proofs.has_room(&second), "no space for another recipient");
+        assert!(!proofs.has_room(&third));
+        for (index, (peer, expected)) in
+            [(a, &first), (b, &first), (b, &second), (a, &second), (b, &third)]
+                .into_iter()
+                .enumerate()
+        {
+            let prepared = proofs.next().await.expect("pending job").expect("proof");
+            assert_eq!(prepared.context.peer_id, peer);
+            let request = prepared.context.request;
+            request
+                .verify_pow(&mut equix::EquiXBuilder::new(), &peer, &local)
+                .expect("proof bound to recipient");
+            assert!(
+                matches!(request, NockchainRequest::AuthenticatedGossip { message, .. }
+                if message.as_slice() == expected.as_ref())
+            );
+            if index == 0 {
+                assert!(proofs.has_room(&third), "oldest queued jam was released");
+                proofs.push(b, third.clone(), tracing::Span::none());
+            }
+        }
+        assert!(proofs.next().await.is_none());
+        assert_eq!(proofs.payload_bytes, 0);
+        assert_eq!(proofs.pending_fanouts, 0);
+    }
+
+    #[tokio::test]
+    async fn gossip_queue_counts_distinct_allocations_and_runs_oversize_alone() {
+        let local = PeerId::random();
+        let peer = PeerId::random();
+        let message = bytes::Bytes::from_static(b"same");
+        let other = bytes::Bytes::copy_from_slice(&message);
+        let budget = 2 * 8 * std::mem::size_of::<GossipJob>();
+        let mut proofs = GossipProofs::new(local, equix::EquiXBuilder::new(), 2, budget);
+        proofs.push(peer, message.clone(), tracing::Span::none());
+        proofs.push(peer, message.clone(), tracing::Span::none());
+        assert!(proofs.has_room(&message));
+        assert!(!proofs.has_room(&other), "fanout slots exhausted");
+        proofs.next().await.expect("active").expect("proof");
+        assert!(proofs.has_room(&other));
+        // Popping the last queued job releases its jam, not the backing array.
+        let remaining = budget - proofs.pending.capacity() * std::mem::size_of::<GossipJob>();
+        assert!(proofs.has_room(&bytes::Bytes::from(vec![5; remaining])));
+        let large = bytes::Bytes::from(vec![5; remaining + 1]);
+        assert!(!proofs.has_room(&large));
+        proofs.next().await.expect("last queued").expect("proof");
+        assert!(proofs.has_room(&large));
+        proofs.push(peer, large, tracing::Span::none());
+        let prepared = proofs.next().await.expect("direct").expect("proof");
+        assert_eq!(prepared.context.peer_id, peer);
     }
 }

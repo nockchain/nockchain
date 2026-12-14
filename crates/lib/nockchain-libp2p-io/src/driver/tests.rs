@@ -9385,6 +9385,141 @@ fn runtime_limits_from_config(config: &LibP2PConfig) -> ReqResRuntimeLimits {
     }
 }
 
+#[test]
+#[cfg_attr(miri, ignore)]
+fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
+    use futures::FutureExt;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("test runtime");
+    rt.block_on(async {
+        let mut swarm = observed_address_test_swarm();
+        let mut builder = equix::EquiXBuilder::new();
+        let limits = runtime_limits_from_config(&LIBP2P_CONFIG);
+        let mut proofs = GossipProofs::new(
+            *swarm.local_peer_id(),
+            builder.clone(),
+            LIBP2P_CONFIG
+                .gen2_swarm_action_queue_capacity()
+                .min(limits.gen2_max_inflight_per_peer),
+            limits.gen2_batch_max_bytes,
+        );
+        let metrics = isolated_test_metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(
+            metrics.clone(),
+            LIBP2P_CONFIG.seen_tx_clear_interval,
+        )));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut tasks = TrackedJoinSet::new();
+        let mut batches = BTreeMap::new();
+        let exclusions = PeerExclusions::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || wait.recv());
+
+        // A catch-up burst followed by demand for a missing body. Hold the
+        // only proof worker throughout: no recipient can finish a proof.
+        let peers: [PeerId; 31] = std::array::from_fn(|_| PeerId::random());
+        let burst = (0..108u8).flat_map(|seed| {
+            let message = bytes::Bytes::from(vec![seed; 64 * 1024]);
+            peers
+                .into_iter()
+                .map(move |peer_id| SwarmAction::SendGossip {
+                    peer_id,
+                    message: message.clone(),
+                    span: tracing::Span::none(),
+                })
+        });
+        let request = jam_raw_tx_request(77);
+        let demand = SwarmAction::QueueKernelRequest {
+            peer_id: peers[0],
+            request_message: ByteBuf::from(request.as_slice()),
+        };
+        let mut actions = ActionBuffers::default();
+        let started = Instant::now();
+        for action in burst.chain([demand]) {
+            actions.effect.push_back(action);
+            let action = actions
+                .pop_ready(&proofs)
+                .expect("burst fits before the raw-tx request");
+            process_swarm_action(
+                action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
+                &mut proofs, &mut batches, limits,
+            )
+            .now_or_never()
+            .expect("kernel demand must not depend on previous proofs")
+            .expect("dispatch");
+        }
+        let elapsed = started.elapsed();
+        let batch = batches.get(&peers[0]).expect("raw-tx batch");
+        assert_eq!(batch.items[0].message.as_slice(), request.as_slice());
+
+        // A larger jam cannot fit behind this burst. Leave the front
+        // recipient in place while servicing a network request and the
+        // two coalescing ticks required by the outstanding raw-tx batch.
+        let large = bytes::Bytes::from(vec![7; 4 * 1024 * 1024]);
+        for peer_id in &peers[..2] {
+            actions.effect.push_back(SwarmAction::SendGossip {
+                peer_id: *peer_id,
+                message: large.clone(),
+                span: tracing::Span::none(),
+            });
+        }
+        assert!(actions.pop_ready(&proofs).is_none());
+        tx.try_send(SwarmAction::QueueKernelRequest {
+            peer_id: peers[1],
+            request_message: block_by_height_message(500),
+        })
+        .expect("network action");
+        tokio::select! {
+            biased;
+            _ = proofs.next() => panic!("proof worker must still be blocked"),
+            Some(action) = rx.recv() => actions.network.push_back(action),
+        }
+        let action = actions.pop_ready(&proofs).expect("network action ready");
+        process_swarm_action(
+            action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
+            &mut proofs, &mut batches, limits,
+        )
+        .now_or_never()
+        .expect("network progress must not depend on proofs")
+        .expect("network request");
+        assert_eq!(
+            batches[&peers[1]].items[0].message,
+            block_by_height_message(500)
+        );
+        tokio::time::pause();
+        let window = Duration::from_millis(10);
+        let mut interval = new_gen2_batch_flush_interval(window);
+        for should_flush in [false, true] {
+            tokio::time::advance(window + Duration::from_millis(1)).await;
+            assert!(actions.pop_ready(&proofs).is_none());
+            tokio::select! {
+                biased;
+                _ = proofs.next() => panic!("proof worker must still be blocked"),
+                _ = interval.tick() => {
+                    assert_eq!(
+                        batches.get_mut(&peers[0]).expect("raw tx").should_flush_on_tick(),
+                        should_flush,
+                    );
+                }
+            }
+        }
+        assert!(
+            matches!(actions.effect.front(), Some(SwarmAction::SendGossip {
+            peer_id, message, ..
+        }) if *peer_id == peers[0] && message.as_ptr() == large.as_ptr())
+        );
+        assert!(proofs.next().now_or_never().is_none());
+        eprintln!("108 gossip fanouts x 31 recipients to raw-tx queue: {elapsed:?}");
+        drop(proofs);
+        release.send(()).expect("release proof worker");
+        blocker.await.expect("worker").expect("release");
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_outbound_gossip_conversion_records_send_metric() {
     let transcript = DriverTranscript::default();
@@ -9467,7 +9602,12 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
-    let mut proofs = GossipProofs::new(requester_peer_id, equix::EquiXBuilder::new(), 1);
+    let mut proofs = GossipProofs::new(
+        requester_peer_id,
+        equix::EquiXBuilder::new(),
+        1,
+        LIBP2P_CONFIG.gen2_batch_max_bytes(),
+    );
     let gossip_message = ByteBuf::from(jam_heard_tx_response(61_001, 32));
 
     // A recipient can disconnect before the proof completes. At capacity one,
@@ -9476,12 +9616,22 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
     proofs.push(PeerId::random(), message.clone(), tracing::Span::none());
     assert!(!proofs.has_room(&message));
     let (tx, _rx) = mpsc::channel(1);
+    let mut actions = ActionBuffers::default();
+    actions.effect.push_back(SwarmAction::SendGossip {
+        peer_id: responder_peer_id,
+        message,
+        span: tracing::Span::none(),
+    });
+    assert!(actions.pop_ready(&proofs).is_none());
+    proofs
+        .next()
+        .await
+        .expect("stale proof")
+        .expect("valid proof")
+        .send(&mut requester, &driver_state, &metrics)
+        .await;
     process_swarm_action(
-        SwarmAction::SendGossip {
-            peer_id: responder_peer_id,
-            message,
-            span: tracing::Span::none(),
-        },
+        actions.pop_ready(&proofs).expect("live recipient resumed"),
         &mut requester,
         &tx,
         &mut TrackedJoinSet::new(),
@@ -22221,7 +22371,12 @@ async fn deferred_handoff_latency() {
     );
     let mut swarm = observed_address_test_swarm();
     let mut builder = equix::EquiXBuilder::new();
-    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), builder.clone(), 1);
+    let mut proofs = GossipProofs::new(
+        *swarm.local_peer_id(),
+        builder.clone(),
+        1,
+        LIBP2P_CONFIG.gen2_batch_max_bytes(),
+    );
     for height in 11..=30 {
         let full = height > 20;
         if full {

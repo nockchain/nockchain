@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -63,7 +63,7 @@ mod tests;
 mod watchdog;
 
 pub(crate) use actions::SwarmAction;
-use actions::{process_swarm_action, GossipProofs, SwarmActionDispatcher};
+use actions::{process_swarm_action, ActionBuffers, GossipProofs, SwarmActionDispatcher};
 pub(crate) use gen2::{
     build_retry_request_contexts, collect_tip5_zset_strings, handle_outbound_request_failure,
     heard_block_height_from_fact_poke, heard_block_tx_ids_from_fact_poke,
@@ -1081,11 +1081,14 @@ pub fn make_libp2p_driver(
             );
 
             let mut connectivity_interval = tokio::time::interval(peer_status_interval);
-            let mut buffered_swarm_actions = VecDeque::new();
+            let mut actions = ActionBuffers::default();
             let mut gossip = GossipProofs::new(
                 *swarm.local_peer_id(),
                 equix_builder.clone(),
-                swarm_action_queue_capacity,
+                // At most one recipient per peer per kernel effect. Bound
+                // waiting fanouts by the peer window as well as queue slots.
+                swarm_action_queue_capacity.min(req_res_limits.gen2_max_inflight_per_peer),
+                req_res_limits.gen2_batch_max_bytes,
             );
             // The sole consumer must run even while the swarm is backpressured.
             // A stopped consumer is a driver failure, not a completed request.
@@ -1096,7 +1099,7 @@ pub fn make_libp2p_driver(
                 driver_state.clone(),
             ));
             loop {
-                if let Some(swarm_action) = buffered_swarm_actions.pop_front() {
+                if let Some(swarm_action) = actions.pop_ready(&gossip) {
                     process_swarm_action(
                         swarm_action, &mut swarm, &swarm_tx, &mut join_set, &driver_state,
                         &metrics, &peer_exclusions, &mut equix_builder, &mut gossip,
@@ -1137,7 +1140,9 @@ pub fn make_libp2p_driver(
                             dial_more_peers(&mut swarm, state_guard, &peer_exclusions);
                         }
                     },
-                    result = effect_handle.next_effect(), if effects_open => {
+                    // Never accumulate a second effect while a fanout waits
+                    // for space. Proof completion, timers and I/O stay live.
+                    result = effect_handle.next_effect(), if effects_open && actions.effect.is_empty() => {
                         let noun_slab = match frontier_reconcile::triage_kernel_effect_recv(
                             result, &metrics, &lag_signal,
                         ) {
@@ -1154,7 +1159,7 @@ pub fn make_libp2p_driver(
                         // effects interleave. Buffering those actions locally keeps
                         // the select loop from awaiting its own bounded swarm queue.
                         let mut swarm_actions =
-                            SwarmActionDispatcher::Buffered(&mut buffered_swarm_actions);
+                            SwarmActionDispatcher::Buffered(&mut actions.effect);
                         handle_effect_with_dispatcher(
                             noun_slab,
                             &mut swarm_actions,
@@ -1375,7 +1380,7 @@ pub fn make_libp2p_driver(
                                 OutboundFailure { peer, request_id, error, .. }
                             )) => {
                                 let mut swarm_actions =
-                                    SwarmActionDispatcher::Buffered(&mut buffered_swarm_actions);
+                                    SwarmActionDispatcher::Buffered(&mut actions.network);
                                 gen2::handle_outbound_request_failure_with_dispatcher(
                                     &mut swarm_actions,
                                     Arc::clone(&driver_state),
@@ -1432,7 +1437,7 @@ pub fn make_libp2p_driver(
                         }
                     },
                     Some(swarm_action) = swarm_rx.recv() => {
-                        buffered_swarm_actions.push_back(swarm_action);
+                        actions.network.push_back(swarm_action);
                     },
                     _ = kad_bootstrap.tick() => {
                         // Kademlia has no known peers; retry our configured bootstrap peers
