@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -492,7 +493,12 @@ pub(crate) fn restore_verified_snapshot(
         SnapshotVerifyMode::Full,
     )?;
     let tmp_path = operative_pma_path.with_extension("restore.tmp");
-    copy_snapshot_file(Path::new(&record.pma_path), &tmp_path)?;
+    let metadata = verification.file_metadata;
+    copy_snapshot_file(
+        Path::new(&record.pma_path),
+        &tmp_path,
+        metadata.alloc_words..metadata.data_words,
+    )?;
     replace_file(&tmp_path, operative_pma_path)?;
     Ok(verification.manifest)
 }
@@ -566,7 +572,13 @@ fn create_ready_snapshot(
     durability::sync_path_data(pma.path(), "snapshot_source_pma_fdatasync")?;
 
     let copy_start = Instant::now();
-    copy_snapshot_file(pma.path(), &tmp_snapshot_pma_path)?;
+    let alloc_words = pma.alloc_offset_words();
+    let pma_words = u64::try_from(pma.size_words()).expect("PMA size exceeds u64");
+    copy_snapshot_file(
+        pma.path(),
+        &tmp_snapshot_pma_path,
+        alloc_words.words()..pma_words,
+    )?;
     debug!(
         event_num,
         src = ?pma.path(),
@@ -576,18 +588,14 @@ fn create_ready_snapshot(
     );
     replace_file(&tmp_snapshot_pma_path, &snapshot_pma_path)?;
     let hash_start = Instant::now();
-    let used_blake3 = Hash::from_bytes(hash_file_prefix(
-        &snapshot_pma_path,
-        pma.alloc_offset_words()
-            .checked_bytes()
-            .expect("PMA alloc offset exceeds u64 byte range"),
-    )?);
+    let used_bytes = alloc_words
+        .checked_bytes()
+        .expect("PMA alloc offset exceeds u64 byte range");
+    let used_blake3 = Hash::from_bytes(hash_file_prefix(&snapshot_pma_path, used_bytes)?);
     debug!(
         event_num,
         path = ?snapshot_pma_path,
-        len_bytes = pma.alloc_offset_words()
-            .checked_bytes()
-            .expect("PMA alloc offset exceeds u64 byte range"),
+        len_bytes = used_bytes,
         elapsed_ms = duration_ms(hash_start.elapsed()),
         "snapshot used-range hash done"
     );
@@ -596,8 +604,8 @@ fn create_ready_snapshot(
         timestamp_tag.clone(),
         ker_hash,
         event_num,
-        u64::try_from(pma.size_words()).expect("PMA size exceeds u64 addressable range"),
-        pma.alloc_offset_words().into(),
+        pma_words,
+        alloc_words.into(),
         kernel_root_raw,
         cold_offset,
         used_blake3,
@@ -630,7 +638,7 @@ fn create_ready_snapshot(
         event_num,
         pma_path: snapshot_pma_path.to_string_lossy().into_owned(),
         manifest_path: snapshot_manifest_path.to_string_lossy().into_owned(),
-        alloc_words: pma.alloc_offset_words().into(),
+        alloc_words: alloc_words.into(),
         kernel_root_raw,
         cold_offset,
         used_blake3: manifest.used_blake3.to_vec(),
@@ -884,14 +892,55 @@ fn sync_parent_dir(path: &Path) -> Result<(), io::Error> {
     durability::sync_parent_dir(path, "snapshot_parent_dir_fsync")
 }
 
-fn copy_snapshot_file(src: &Path, dst: &Path) -> Result<(), io::Error> {
+fn copy_snapshot_file(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src, dst)?;
-    let file = File::open(dst)?;
-    durability::sync_all(&file, "snapshot_file_fsync", Some(dst))?;
-    Ok(())
+    // Keep std's copy-on-write clone on macOS. On filesystems that materialize
+    // holes during a whole-file copy, don't write the PMA's unused capacity.
+    let file = if cfg!(target_os = "macos") || free_words.is_empty() {
+        fs::copy(src, dst)?;
+        File::open(dst)?
+    } else {
+        copy_sparse_pma(src, dst, free_words)?
+    };
+    durability::sync_all(&file, "snapshot_file_fsync", Some(dst))
+}
+
+fn copy_sparse_pma(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result<File> {
+    let bytes = |words| {
+        PmaOffsetWords::from_words(words)
+            .checked_bytes()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PMA byte offset overflow"))
+    };
+    let used_bytes = bytes(free_words.start)?;
+    let trailer_start = bytes(free_words.end)?;
+    let mut input = File::open(src)?;
+    let metadata = input.metadata()?;
+    if metadata.len() <= trailer_start {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        options.mode(metadata.permissions().mode());
+    }
+    let mut output = options.write(true).create(true).truncate(true).open(dst)?;
+    output.set_permissions(metadata.permissions())?;
+    if io::copy(&mut (&mut input).take(used_bytes), &mut output)? != used_bytes {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    // Preserve the original capacity, trailer (including the reservation), and
+    // logical file length. The bump allocator owns only the prefix above.
+    input.seek(SeekFrom::Start(trailer_start))?;
+    output.seek(SeekFrom::Start(trailer_start))?;
+    if io::copy(&mut input, &mut output)? != metadata.len() - trailer_start {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(output)
 }
 
 fn replace_file(src: &Path, dst: &Path) -> Result<(), io::Error> {
@@ -1085,7 +1134,7 @@ fn mat_cell(writer: &mut StructureBitWriter) -> Result<(), PmaDirectJamError> {
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::Write;
     use std::path::PathBuf;
 
     use nockvm::jets::cold::Cold;
@@ -1159,6 +1208,105 @@ mod tests {
             .expect("seek pma");
         file.write_all(&value.to_ne_bytes()).expect("write word");
         durability::sync_all(&file, "snapshot_test_file_fsync", None).expect("sync file");
+    }
+
+    #[test]
+    fn sparse_pma_copy_skips_free_words_and_preserves_verified_state() {
+        let (sandbox, src, manifest_path, manifest, _) = build_test_snapshot();
+        let dst = sandbox.path().join("snapshot.pma.tmp");
+        let expected = fs::read(&src).expect("original PMA");
+        // Neither discarded allocations nor an interrupted previous copy should
+        // populate the gap between the last allocated word and the trailer.
+        overwrite_u64(&src, manifest.alloc_words, u64::MAX);
+        fs::copy(&src, &dst).expect("stale temporary PMA");
+        overwrite_u64(&dst, manifest.pma_words - 1, u64::MAX);
+
+        let free_words = manifest.alloc_words..manifest.pma_words;
+        copy_sparse_pma(&src, &dst, free_words).expect("sparse copy");
+        assert_eq!(fs::read(&dst).expect("copied PMA"), expected);
+        verify_snapshot(&manifest_path, &dst, SnapshotVerifyMode::Full).expect("verify copy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unused_capacity_does_not_scale_snapshot_writes() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new()?;
+        let src = tmp.path().join("source.pma");
+        let dst = tmp.path().join("copy.pma");
+        let mut source = File::create(&src)?;
+        let used = 1024 * 1024;
+        let capacity = 128 * used;
+        source.write_all(&vec![7; used as usize])?;
+        source.seek(SeekFrom::Start(capacity))?;
+        source.write_all(&[3; 64])?;
+        source.sync_all()?;
+
+        copy_snapshot_file(&src, &dst, used / 8..capacity / 8)?;
+        let meta = fs::metadata(&dst)?;
+        assert_eq!(meta.len(), capacity + 64);
+        // Allow block rounding and extent metadata on the guest filesystem.
+        assert!(meta.blocks() * 512 < 2 * used);
+        let mut copy = File::open(dst)?;
+        let mut sample = [0; 64];
+        copy.seek(SeekFrom::Start(used - 64))?;
+        copy.read_exact(&mut sample)?;
+        assert_eq!(sample, [7; 64]);
+        copy.seek(SeekFrom::Start(capacity))?;
+        copy.read_exact(&mut sample)?;
+        assert_eq!(sample, [3; 64]);
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_snapshot_recovers_after_operative_pma_loss() {
+        let (sandbox, path, _, original, root) = build_test_snapshot();
+        let pma = Pma::open(path.clone()).expect("open PMA");
+        let reserved_words = pma.reserved_words();
+        let open_log = || {
+            EventLog::open(EventLogConfig {
+                path: sandbox.path().join("event-log.sqlite3"),
+            })
+            .expect("open event log")
+        };
+        let mut log = open_log();
+        let interval = Duration::from_secs(1);
+        let status = maybe_create_rotating_snapshot(
+            &mut log,
+            &pma,
+            Hash::from_bytes(original.ker_hash),
+            original.event_num,
+            root,
+            original.cold_offset,
+            interval,
+            Some(interval),
+        )
+        .expect("rotate");
+        assert!(status.created());
+        drop(log);
+        drop(pma);
+        fs::remove_file(&path).expect("lose operative PMA");
+
+        let record = open_log()
+            .ready_rotating_snapshots()
+            .expect("list ready snapshots")
+            .pop()
+            .expect("ready rotating snapshot");
+        let restored = restore_verified_snapshot(&record, &path).expect("restore PMA");
+        assert_eq!(restored.event_num, original.event_num);
+        assert_eq!(restored.kernel_root_raw, root);
+        assert_eq!(restored.used_blake3, original.used_blake3);
+        verify_snapshot(
+            Path::new(&record.manifest_path),
+            &path,
+            SnapshotVerifyMode::Full,
+        )
+        .expect("verify restored PMA");
+        let reopened = Pma::open(path).expect("reopen restored PMA");
+        assert_eq!(reopened.alloc_offset_words().words(), original.alloc_words);
+        assert_eq!(reopened.size_words() as u64, original.pma_words);
+        assert_eq!(reopened.reserved_words(), reserved_words);
     }
 
     #[test]
