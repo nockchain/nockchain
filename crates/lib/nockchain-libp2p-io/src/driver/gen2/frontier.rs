@@ -422,6 +422,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_block_rechecks_acceptance_and_renewed_demand_at_dispatch() {
+        use crate::driver::gen2::route_response_fact;
+
+        let metrics = metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(Arc::clone(&metrics), 100)));
+        let (traffic, _tasks, mut kernel) = traffic().await;
+        let (swarm_tx, _swarm_rx) = mpsc::channel(1);
+        let peer = PeerId::random();
+        for (height, leased) in [(1, false), (2, true)] {
+            let winner = if leased { "prefetched" } else { "direct" };
+            let submit = |id| {
+                route_response_fact(
+                    peer,
+                    fact(id, height),
+                    &traffic,
+                    &metrics,
+                    &state,
+                    &swarm_tx,
+                )
+            };
+            let mut active = {
+                let mut state = state.lock().await;
+                state.first_negative = height;
+                state.note_kernel_block_height_requested(height);
+                leased.then(|| {
+                    assert!(state.defer_heard_block_with_source(
+                        peer,
+                        height,
+                        winner.into(),
+                        fact(winner, height),
+                        BlockSource::Prefetch,
+                    ));
+                    state.take_ready_deferred_heard_block_entries()
+                })
+            };
+
+            // Queue a second copy, then publish the first copy's acceptance
+            // before yielding to the single-threaded TrafficCop.
+            let mut duplicate = std::pin::pin!(submit(winner));
+            assert!(duplicate.as_mut().now_or_never().is_none());
+            {
+                let mut state = state.try_lock().expect("route released the claim lock");
+                state.finish_processing_block_seen(winner);
+                state.record_accepted_chain_progress(winner, height);
+                assert!(state.advance_seen_frontier(height));
+            }
+            tokio::select! {
+                result = &mut duplicate => result.expect("duplicate should be gated"),
+                _ = kernel.recv() => panic!("accepted copy reached the kernel twice"),
+            }
+
+            // A different digest still needs validation, as does a replay
+            // requested after the response entered the queue.
+            for id in ["fork", winner] {
+                let mut route = std::pin::pin!(submit(id));
+                assert!(route.as_mut().now_or_never().is_none());
+                if id == winner {
+                    let mut state = state.try_lock().expect("queued route");
+                    state.note_kernel_block_height_requested(height);
+                    // Cancellation of the old, accepted lease must not consume
+                    // the renewed request before this replay is dispatched.
+                    if let Some(active) = active.take() {
+                        state.requeue_deferred_heard_block_entries(active);
+                        assert_eq!(state.deferred_heard_block_total(), 0);
+                    }
+                }
+                let action = tokio::select! {
+                    _ = &mut route => panic!("needed block was gated"),
+                    action = kernel.recv() => action.expect("kernel should stay open"),
+                };
+                let IOAction::Poke { ack_channel, .. } = action else {
+                    panic!("expected a block poke");
+                };
+                assert!(state.lock().await.is_processing_block(id));
+                ack_channel
+                    .send(PokeResult::Ack)
+                    .expect("route awaiting ack");
+                route.await.expect("block should be delivered");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn peer_lanes_dispatch_ready_prefetch_before_same_peer_gossip() {
         use crate::driver::Libp2pWire;
 
