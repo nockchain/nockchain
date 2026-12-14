@@ -18,6 +18,7 @@ use nockapp::AtomExt;
 use nockvm::noun::{Atom, NounAllocator, D, T};
 use nockvm_macros::tas;
 use serde_bytes::ByteBuf;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::behaviour::codec::NockchainCodec;
@@ -660,9 +661,9 @@ pub struct KeyFairQueuePressureObservation {
 pub async fn observe_bounded_key_fair_queue_pressure() -> KeyFairQueuePressureObservation {
     let (sender, mut receiver) = key_fair_queue::channel_with_limits::<u8, u8>(2, 1);
     sender.send(1, 10).expect("first value should fit");
-    let per_key_rejected = matches!(sender.send(1, 11), Err(key_fair_queue::Error::Full));
+    let per_key_rejected = matches!(sender.send(1, 11), Err(TrySendError::Full(_)));
     sender.send(2, 20).expect("second key should fit");
-    let total_rejected = matches!(sender.send(3, 30), Err(key_fair_queue::Error::Full));
+    let total_rejected = matches!(sender.send(3, 30), Err(TrySendError::Full(_)));
 
     let received_before_recovery = receiver.recv().await;
     let recovered_after_recv = sender.send(3, 30).is_ok();
@@ -709,7 +710,7 @@ pub async fn observe_mixed_peer_key_fair_queue_pressure() -> MixedPeerQueuePress
     }
     let hostile_per_key_rejected = matches!(
         sender.send(QueuePressurePeer::Hostile, 4),
-        Err(key_fair_queue::Error::Full)
+        Err(TrySendError::Full(_))
     );
 
     let mut accepted_honest_items = 0;
@@ -725,7 +726,7 @@ pub async fn observe_mixed_peer_key_fair_queue_pressure() -> MixedPeerQueuePress
 
     let total_rejected_after_mixed_fill = matches!(
         sender.send(QueuePressurePeer::Honest(4), 40),
-        Err(key_fair_queue::Error::Full)
+        Err(TrySendError::Full(_))
     );
 
     let mut received = Vec::new();

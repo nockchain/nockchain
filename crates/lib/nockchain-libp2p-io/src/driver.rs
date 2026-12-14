@@ -1528,7 +1528,12 @@ async fn send_timer_poke(
     let enable_fut = Box::pin(async { true });
     let (timing, timing_rx) = tokio::sync::oneshot::channel();
     traffic_cop
-        .poke_high_priority(None, wire, slab, enable_fut, Some(timing))
+        .poke_high_priority(
+            traffic_cop::HighPriorityWire::System(wire),
+            slab,
+            enable_fut,
+            Some(timing),
+        )
         .await?;
     // The poke itself already completed above; a dropped timing channel
     // only costs the metric, not the task's success.

@@ -1,8 +1,10 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 #[cfg(test)]
 pub fn channel<K: Eq + Hash, V>() -> (Sender<K, V>, Receiver<K, V>) {
@@ -83,39 +85,38 @@ pub struct Receiver<K, V> {
     key_sender: mpsc::UnboundedSender<K>,
 }
 
-#[derive(Debug)]
-pub enum Error<K> {
-    SendError(mpsc::error::SendError<K>),
-    Full,
-}
-
-impl<K> From<mpsc::error::SendError<K>> for Error<K> {
-    fn from(err: mpsc::error::SendError<K>) -> Self {
-        Error::SendError(err)
-    }
-}
-
 impl<K: Eq + Hash + Clone, V> Sender<K, V> {
-    pub fn send(&self, key: K, value: V) -> Result<(), Error<K>> {
-        let should_schedule = {
-            let mut enqueued = lock_queue_state(&self.enqueued);
-            if enqueued.total_len >= self.limits.max_total {
-                return Err(Error::Full);
-            }
-            let queue = enqueued.values.entry(key.clone()).or_default();
-            if queue.len() >= self.limits.max_per_key {
-                return Err(Error::Full);
-            }
-            let should_schedule = queue.is_empty();
-            queue.push_back(value);
-            enqueued.total_len = enqueued.total_len.saturating_add(1);
-            should_schedule
-        };
+    pub fn send(&self, key: K, value: V) -> Result<(), TrySendError<V>> {
+        self.send_reserving(key, value, 0)
+    }
 
-        if should_schedule {
-            self.key_sender.send(key)?;
+    /// Leave `reserve` slots free under both the global and per-key limits.
+    pub fn send_reserving(&self, key: K, value: V, reserve: usize) -> Result<(), TrySendError<V>> {
+        let mut enqueued = lock_queue_state(&self.enqueued);
+        if self.key_sender.is_closed() {
+            return Err(TrySendError::Closed(value));
         }
-
+        let max_per_key = self.limits.max_per_key.saturating_sub(reserve);
+        if enqueued.total_len >= self.limits.max_total.saturating_sub(reserve) || max_per_key == 0 {
+            return Err(TrySendError::Full(value));
+        }
+        match enqueued.values.entry(key) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().len() >= max_per_key {
+                    return Err(TrySendError::Full(value));
+                }
+                entry.get_mut().push_back(value);
+            }
+            Entry::Vacant(entry) => {
+                // Publish the key under the same lock as its first value. If the
+                // receiver has gone away, return the unscheduled value intact.
+                if self.key_sender.send(entry.key().clone()).is_err() {
+                    return Err(TrySendError::Closed(value));
+                }
+                entry.insert(VecDeque::new()).push_back(value);
+            }
+        }
+        enqueued.total_len += 1;
         Ok(())
     }
 }
@@ -152,7 +153,7 @@ impl<K: Eq + Hash + Clone, V> Receiver<K, V> {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel, channel_with_limits, Error};
+    use super::{channel, channel_with_limits, TrySendError};
 
     #[tokio::test]
     async fn preserves_multiple_values_for_same_key() {
@@ -199,7 +200,7 @@ mod tests {
         let (sender, mut receiver) = channel_with_limits::<u8, u8>(4, 1);
 
         sender.send(1, 10).expect("first send should fit");
-        assert!(matches!(sender.send(1, 11), Err(Error::Full)));
+        assert!(matches!(sender.send(1, 11), Err(TrySendError::Full(11))));
         assert_eq!(receiver.recv().await, Some((1, 10)));
     }
 
@@ -209,7 +210,7 @@ mod tests {
 
         sender.send(1, 10).expect("first send should fit");
         sender.send(2, 20).expect("second send should fit");
-        assert!(matches!(sender.send(3, 30), Err(Error::Full)));
+        assert!(matches!(sender.send(3, 30), Err(TrySendError::Full(30))));
         assert_eq!(receiver.recv().await, Some((1, 10)));
         sender.send(3, 30).expect("space freed after recv");
     }

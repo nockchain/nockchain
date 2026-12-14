@@ -8,7 +8,6 @@ use libp2p::request_response::ResponseChannel;
 use libp2p::swarm::ConnectionId;
 use libp2p::PeerId;
 use nockapp::driver::PokeResult;
-use nockapp::wire::Wire;
 use nockapp::NockAppError;
 use nockvm::noun::NounAllocator;
 use tokio::sync::{mpsc, Mutex};
@@ -396,8 +395,7 @@ pub(super) async fn handle_inbound_request(
                     let (timing, timing_rx) = tokio::sync::oneshot::channel();
                     let poke_result = traffic
                         .poke_high_priority(
-                            Some(peer),
-                            wire.to_wire(),
+                            traffic_cop::HighPriorityWire::Peer(wire),
                             poke.clone(),
                             enable_fut,
                             Some(timing),

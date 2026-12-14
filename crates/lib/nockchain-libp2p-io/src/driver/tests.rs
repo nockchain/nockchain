@@ -4610,7 +4610,6 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup_peek_or_timer() {
     use nockapp::drivers::timer::TimerWire;
-    use nockapp::wire::{SystemWire, Wire};
 
     let transcript = DriverTranscript::default();
     transcript.record(
@@ -4634,8 +4633,7 @@ async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup
             poke.set_root(D(tas!(b"inc")));
             let result = traffic
                 .poke_high_priority(
-                    Some(peer),
-                    SystemWire.to_wire(),
+                    traffic_cop::HighPriorityWire::Peer(Libp2pWire::Gossip(peer)),
                     poke,
                     Box::pin(async { true }),
                     Some(timing),
@@ -4658,8 +4656,7 @@ async fn req_res_driver_gen2_like_high_priority_backlog_does_not_starve_followup
             let (timing, timing_rx) = tokio::sync::oneshot::channel();
             let timer_result = followup_timer_traffic
                 .poke_high_priority(
-                    None,
-                    TimerWire::Tick.to_wire(),
+                    traffic_cop::HighPriorityWire::System(TimerWire::Tick.to_wire()),
                     timer_poke_slab(),
                     Box::pin(async { true }),
                     Some(timing),
@@ -4765,8 +4762,7 @@ async fn req_res_driver_route_response_fact_high_priority_backlog_does_not_starv
             let (timing, timing_rx) = tokio::sync::oneshot::channel();
             let timer_result = followup_timer_traffic
                 .poke_high_priority(
-                    None,
-                    TimerWire::Tick.to_wire(),
+                    traffic_cop::HighPriorityWire::System(TimerWire::Tick.to_wire()),
                     timer_poke_slab(),
                     Box::pin(async { true }),
                     Some(timing),

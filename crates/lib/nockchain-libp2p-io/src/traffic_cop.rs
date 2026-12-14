@@ -5,14 +5,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::PeerId;
-use nockapp::driver::{NockAppHandle, PokeResult};
+use nockapp::driver::{IOAction, NockAppHandle, PokeResult};
 use nockapp::noun::slab::NounSlab;
-use nockapp::wire::WireRepr;
+use nockapp::wire::{Wire, WireRepr};
 use nockapp::NockAppError;
 use tokio::select;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use tracing::{debug, error, trace, warn};
 
+use crate::driver::Libp2pWire;
 use crate::key_fair_queue;
 use crate::tracked_join_set::TrackedJoinSet;
 
@@ -91,10 +93,49 @@ struct TrafficCopPoke {
     result: oneshot::Sender<Result<PokeResult, NockAppError>>,
 }
 
+pub(crate) enum HighPriorityWire {
+    System(WireRepr),
+    Peer(Libp2pWire),
+    DeferredBlock(PeerId),
+}
+
+struct PeerPokes {
+    responses: key_fair_queue::Receiver<PeerId, TrafficCopPoke>,
+    gossip: key_fair_queue::Receiver<PeerId, TrafficCopPoke>,
+    response_turn: bool,
+}
+
+impl PeerPokes {
+    // Reserve every other peer turn for each busy lane. An idle lane keeps
+    // first refusal on the next turn, without making its sibling wait.
+    async fn recv(&mut self) -> Option<(PeerId, TrafficCopPoke)> {
+        let (first, second) = if self.response_turn {
+            (&mut self.responses, &mut self.gossip)
+        } else {
+            (&mut self.gossip, &mut self.responses)
+        };
+        select! { biased;
+            Some(poke) = first.recv() => {
+                self.response_turn = !self.response_turn;
+                Some(poke)
+            }
+            Some(poke) = second.recv() => Some(poke),
+            else => None,
+        }
+    }
+}
+
+struct TrafficCopQueues {
+    system_high: key_fair_queue::Receiver<(), TrafficCopPoke>,
+    peer_high: PeerPokes,
+    low: key_fair_queue::Receiver<Option<PeerId>, TrafficCopAction>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TrafficCop {
     system_high_priority_pokes: key_fair_queue::Sender<(), TrafficCopPoke>,
-    peer_high_priority_pokes: key_fair_queue::Sender<PeerId, TrafficCopPoke>,
+    responses: key_fair_queue::Sender<PeerId, TrafficCopPoke>,
+    gossip: key_fair_queue::Sender<PeerId, TrafficCopPoke>,
     low_priority: key_fair_queue::Sender<Option<PeerId>, TrafficCopAction>,
     /// Unix timestamp of the last successful TrafficCop kernel operation.
     /// See `unix_now` docstring above. Exposed via `last_poke_completed_at()`
@@ -121,33 +162,52 @@ impl TrafficCop {
         join_set: &mut TrackedJoinSet<Result<(), NockAppError>>,
         peek_timeout: Duration,
     ) -> Self {
-        let (system_high_priority_pokes, system_high) = key_fair_queue::channel_with_limits(
+        let (traffic, queues) = Self::channels(
             HIGH_PRIORITY_QUEUE_MAX_TOTAL, HIGH_PRIORITY_QUEUE_MAX_PER_KEY,
         );
-        let (peer_high_priority_pokes, peer_high) = key_fair_queue::channel_with_limits(
-            HIGH_PRIORITY_QUEUE_MAX_TOTAL, HIGH_PRIORITY_QUEUE_MAX_PER_KEY,
-        );
-        let (low_priority, low) = key_fair_queue::channel_with_limits(
-            LOW_PRIORITY_QUEUE_MAX_TOTAL, LOW_PRIORITY_QUEUE_MAX_PER_KEY,
-        );
-        let last_poke_completed_at = Arc::new(AtomicU64::new(unix_now()));
         join_set.spawn(
             "traffic_cop".to_string(),
             traffic_cop_task(
                 handle,
-                system_high,
-                peer_high,
-                low,
+                queues,
                 peek_timeout,
-                last_poke_completed_at.clone(),
+                Arc::clone(&traffic.last_poke_completed_at),
             ),
         );
-        Self {
-            system_high_priority_pokes,
-            peer_high_priority_pokes,
-            low_priority,
-            last_poke_completed_at,
-        }
+        traffic
+    }
+
+    fn channels(peer_total: usize, per_peer: usize) -> (Self, TrafficCopQueues) {
+        let (system_high_priority_pokes, system_high) = key_fair_queue::channel_with_limits(
+            HIGH_PRIORITY_QUEUE_MAX_TOTAL, HIGH_PRIORITY_QUEUE_MAX_PER_KEY,
+        );
+        // Split, rather than double, both bounds. Keep requested transactions
+        // and elders with their blocks: a bundle awaits its txs before even
+        // queueing its block. Unsolicited gossip cannot consume these slots.
+        let (responses, response_rx) =
+            key_fair_queue::channel_with_limits(peer_total / 2, per_peer / 2);
+        let (gossip, gossip_rx) = key_fair_queue::channel_with_limits(peer_total / 2, per_peer / 2);
+        let (low_priority, low) = key_fair_queue::channel_with_limits(
+            LOW_PRIORITY_QUEUE_MAX_TOTAL, LOW_PRIORITY_QUEUE_MAX_PER_KEY,
+        );
+        (
+            Self {
+                system_high_priority_pokes,
+                responses,
+                gossip,
+                low_priority,
+                last_poke_completed_at: Arc::new(AtomicU64::new(unix_now())),
+            },
+            TrafficCopQueues {
+                system_high,
+                peer_high: PeerPokes {
+                    responses: response_rx,
+                    gossip: gossip_rx,
+                    response_turn: true,
+                },
+                low,
+            },
+        )
     }
 
     /// Hand to the watchdog thread for kernel-side liveness tracking separate
@@ -163,15 +223,14 @@ impl TrafficCop {
     /// enable: Future which is polled just prior to poking, intended to allow checking block/tx caches
     pub(crate) async fn poke_high_priority(
         &self,
-        peer_id: Option<PeerId>,
-        wire: WireRepr,
+        wire: HighPriorityWire,
         cause: NounSlab,
         enable: Pin<Box<dyn Future<Output = bool> + Send>>,
         timing: Option<oneshot::Sender<std::time::Duration>>,
     ) -> Result<PokeResult, NockAppError> {
         let (result_tx, result_rx) = oneshot::channel();
         let queued_at = Instant::now();
-        let action = TrafficCopPoke {
+        let action = |wire| TrafficCopPoke {
             queued_at,
             wire,
             cause,
@@ -179,20 +238,39 @@ impl TrafficCop {
             enable,
             result: result_tx,
         };
-        match peer_id {
-            Some(peer_id) => self
-                .peer_high_priority_pokes
-                .send(peer_id, action)
-                .map_err(key_fair_queue_error_to_nockapp)?,
-            None => self
-                .system_high_priority_pokes
-                .send((), action)
-                .map_err(key_fair_queue_error_to_nockapp)?,
-        }
+        let (peer_id, lane) = match wire {
+            HighPriorityWire::Peer(wire) => {
+                // One serial flush worker can have one leased block queued.
+                // Keep room for it so a full response lane cannot repeatedly
+                // restore and immediately rearm the same deferred batch.
+                let (peer, queue, lane, reserve) = match wire {
+                    Libp2pWire::Response(peer) => (peer, &self.responses, "response", 1),
+                    Libp2pWire::Gossip(peer) => (peer, &self.gossip, "gossip", 0),
+                };
+                queue
+                    .send_reserving(peer, action(wire.to_wire()), reserve)
+                    .map_err(peer_poke_error)?;
+                (Some(peer), lane)
+            }
+            HighPriorityWire::DeferredBlock(peer) => {
+                let wire = Libp2pWire::Response(peer).to_wire();
+                self.responses
+                    .send(peer, action(wire))
+                    .map_err(peer_poke_error)?;
+                (Some(peer), "deferred")
+            }
+            HighPriorityWire::System(wire) => {
+                self.system_high_priority_pokes
+                    .send((), action(wire))
+                    .map_err(key_fair_queue_error_to_nockapp)?;
+                (None, "system")
+            }
+        };
         debug!(
             target: "nockchain::kernel_queue",
             monotonic_us = observation_time_us(),
             priority = if peer_id.is_some() { "peer_high" } else { "system_high" },
+            lane,
             peer = ?peer_id,
             operation = "poke",
             "Queued kernel operation"
@@ -259,10 +337,26 @@ impl TrafficCop {
     }
 }
 
-fn key_fair_queue_error_to_nockapp<K>(error: key_fair_queue::Error<K>) -> NockAppError {
+fn peer_poke_error(error: TrySendError<TrafficCopPoke>) -> NockAppError {
     match error {
-        key_fair_queue::Error::SendError(_) => NockAppError::ChannelClosedError,
-        key_fair_queue::Error::Full => {
+        TrySendError::Closed(_) => NockAppError::ChannelClosedError,
+        // Preserve the full-channel contract of NockAppHandle::try_poke.
+        // Response routing retries this case; a generic error retires the
+        // deferred block as if it had been delivered. No ack is awaited.
+        TrySendError::Full(poke) => NockAppError::MPSCFullError(IOAction::Poke {
+            wire: poke.wire,
+            poke: poke.cause,
+            ack_channel: oneshot::channel().0,
+            timeout: None,
+            observer: None,
+        }),
+    }
+}
+
+fn key_fair_queue_error_to_nockapp<V>(error: TrySendError<V>) -> NockAppError {
+    match error {
+        TrySendError::Closed(_) => NockAppError::ChannelClosedError,
+        TrySendError::Full(_) => {
             NockAppError::OtherError(String::from("traffic cop queue is full"))
         }
     }
@@ -270,9 +364,11 @@ fn key_fair_queue_error_to_nockapp<K>(error: key_fair_queue::Error<K>) -> NockAp
 
 async fn traffic_cop_task(
     handle: NockAppHandle,
-    mut system_high: key_fair_queue::Receiver<(), TrafficCopPoke>,
-    mut peer_high: key_fair_queue::Receiver<PeerId, TrafficCopPoke>,
-    mut low: key_fair_queue::Receiver<Option<PeerId>, TrafficCopAction>,
+    TrafficCopQueues {
+        mut system_high,
+        mut peer_high,
+        mut low,
+    }: TrafficCopQueues,
     peek_timeout: Duration,
     last_poke_completed_at: Arc<AtomicU64>,
 ) -> Result<(), NockAppError> {
@@ -525,9 +621,8 @@ async fn process_low_priority_action(
 
 #[cfg(test)]
 mod tests {
-    use nockapp::driver::IOAction;
     use nockapp::nockapp::test::setup_nockapp;
-    use nockapp::wire::{SystemWire, Wire};
+    use nockapp::wire::SystemWire;
     use nockvm::noun::{NounAllocator, D};
 
     use super::*;
@@ -558,6 +653,106 @@ mod tests {
         )
     }
 
+    fn peer_id(tag: u8) -> PeerId {
+        PeerId::from_bytes(&[0, 1, tag]).expect("one-byte identity multihash")
+    }
+
+    #[tokio::test]
+    async fn peer_lanes_reserve_capacity_and_return_undelivered_work() {
+        use futures::FutureExt;
+
+        let (traffic, mut queues) = TrafficCop::channels(8, 4);
+        let gossip = |tag| HighPriorityWire::Peer(Libp2pWire::Gossip(peer_id(tag)));
+        let response = |tag| HighPriorityWire::Peer(Libp2pWire::Response(peer_id(tag)));
+        let submit =
+            |wire| traffic.poke_high_priority(wire, slab(1), Box::pin(async { true }), None);
+        let admit = |wire| {
+            let mut pending = Box::pin(submit(wire));
+            assert!(pending.as_mut().now_or_never().is_none());
+            pending
+        };
+        let reject = |wire| {
+            assert!(matches!(
+                submit(wire).now_or_never(),
+                Some(Err(NockAppError::MPSCFullError(IOAction::Poke { .. })))
+            ));
+        };
+
+        let first = admit(gossip(1));
+        let _second = admit(gossip(1));
+        reject(gossip(1));
+        let _third = admit(gossip(2));
+        let _fourth = admit(gossip(2));
+        reject(gossip(3));
+
+        // Neither same-peer nor global gossip pressure consumes response
+        // admission. Ordinary responses in turn leave the flush slot free.
+        let first_response = admit(response(1));
+        reject(response(1));
+        let _b = admit(response(2));
+        let _c = admit(response(3));
+        reject(response(4));
+        let _flush = admit(HighPriorityWire::DeferredBlock(peer_id(1)));
+        reject(HighPriorityWire::DeferredBlock(peer_id(4)));
+
+        let (_, poke) = queues.peer_high.recv().await.expect("response queued");
+        poke.result
+            .send(Ok(PokeResult::Ack))
+            .expect("live receiver");
+        assert!(matches!(
+            first_response.now_or_never(),
+            Some(Ok(PokeResult::Ack))
+        ));
+        let (_, poke) = queues.peer_high.recv().await.expect("gossip queued");
+        poke.result
+            .send(Ok(PokeResult::Ack))
+            .expect("live receiver");
+        assert!(matches!(first.now_or_never(), Some(Ok(PokeResult::Ack))));
+        let _retry = admit(gossip(1));
+    }
+
+    #[tokio::test]
+    async fn peer_lanes_alternate_and_rotate_peers_without_waiting_for_an_idle_lane() {
+        use futures::FutureExt;
+
+        let (traffic, mut queues) = TrafficCop::channels(16, 8);
+        let a = peer_id(1);
+        let b = peer_id(2);
+        let mut receipts = Vec::new();
+        for (queue, peer) in [
+            (&traffic.gossip, a),
+            (&traffic.gossip, a),
+            (&traffic.gossip, b),
+            (&traffic.responses, a),
+            (&traffic.responses, a),
+            (&traffic.responses, b),
+            (&traffic.responses, b),
+            (&traffic.responses, b),
+        ] {
+            let (action, receipt) = poke(1);
+            queue.send(peer, action).expect("queue has room");
+            receipts.push(receipt);
+        }
+        // Each lane rotates A, B, A. The two remaining responses can run
+        // consecutively without waiting for gossip.
+        for index in [3usize, 0, 5, 2, 4, 1, 6, 7] {
+            let (_, action) = queues
+                .peer_high
+                .recv()
+                .now_or_never()
+                .flatten()
+                .expect("a peer turn must be available");
+            action
+                .result
+                .send(Ok(PokeResult::Ack))
+                .expect("live receiver");
+            assert!(matches!(
+                receipts[index].try_recv(),
+                Ok(Ok(PokeResult::Ack))
+            ));
+        }
+    }
+
     async fn queued_low_work_survives_interleaved_system_work(low_is_peek: bool) {
         let (_home, app) = setup_nockapp("test-ker.jam").await;
         let base = app.get_handle();
@@ -569,20 +764,24 @@ mod tests {
             metrics: base.metrics.clone(),
             exit: base.exit.clone(),
         };
-        let (system_tx, system_rx) = key_fair_queue::channel();
-        let (peer_tx, peer_rx) = key_fair_queue::channel();
-        let (low_tx, low_rx) = key_fair_queue::channel();
+        let (traffic, queues) = TrafficCop::channels(32, 32);
         let mut receipts = Vec::new();
         let peer = PeerId::random();
-        for _ in 0..12 {
+        for index in 0..12 {
             let (action, receipt) = poke(2);
             receipts.push(receipt);
-            peer_tx.send(peer, action).expect("peer work should queue");
+            let queue = if index % 2 == 0 {
+                &traffic.responses
+            } else {
+                &traffic.gossip
+            };
+            queue.send(peer, action).expect("peer work should queue");
         }
         let (peek_result, peek_receipt) = oneshot::channel();
         let (low_poke, low_poke_receipt) = poke(3);
         if low_is_peek {
-            low_tx
+            traffic
+                .low_priority
                 .send(
                     Some(peer),
                     TrafficCopAction::Peek {
@@ -593,15 +792,14 @@ mod tests {
                 )
                 .expect("peek should queue");
         } else {
-            low_tx
+            traffic
+                .low_priority
                 .send(Some(peer), TrafficCopAction::Poke(low_poke))
                 .expect("low poke should queue");
         }
         let worker = tokio::spawn(traffic_cop_task(
             handle,
-            system_rx,
-            peer_rx,
-            low_rx,
+            queues,
             Duration::from_secs(2),
             Arc::new(AtomicU64::new(0)),
         ));
@@ -639,7 +837,8 @@ mod tests {
                         // completion. It must not reset the peer allowance.
                         let (system, receipt) = poke(1);
                         receipts.push(receipt);
-                        system_tx
+                        traffic
+                            .system_high_priority_pokes
                             .send((), system)
                             .expect("system work should queue");
                     }
