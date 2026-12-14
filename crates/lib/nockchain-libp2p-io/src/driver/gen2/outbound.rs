@@ -226,12 +226,26 @@ pub(super) async fn handle_outbound_response(
                                         retry_item_ids.insert(result.item_id);
                                         continue;
                                     };
-                                    if let Some(data_request) =
-                                        data_request_batch_item(request_context.as_ref(), result.item_id)
-                                    {
-                                        if let Err(err) =
-                                            validate_response_envelope_for_request(&data_request, envelope)
-                                        {
+                                    let data_request =
+                                        data_request_batch_item(request_context.as_ref(), result.item_id);
+                                    let decoded = match &data_request {
+                                        Some(request) => validate_response_envelope_for_request(request, envelope),
+                                        None if envelope.kind == EnvelopeKind::HeardBlockRangeWithTxs => Ok(None),
+                                        None => {
+                                            // An undecodable local request has no height to check.
+                                            // Still check the response's own metadata when routing.
+                                            let started = Instant::now();
+                                            let fact = if envelope.kind == EnvelopeKind::HeardBlockWithTxs {
+                                                response_fact_from_result_message(&envelope.message)
+                                            } else {
+                                                response_fact_from_envelope(envelope)
+                                            };
+                                            fact.map(|fact| Some((fact, started.elapsed())))
+                                        }
+                                    };
+                                    let singleton = match decoded {
+                                        Ok(singleton) => singleton,
+                                        Err(err) => {
                                             semantic_failure_count =
                                                 semantic_failure_count.saturating_add(1);
                                             record_response_validation_abuse(
@@ -251,10 +265,10 @@ pub(super) async fn handle_outbound_response(
                                                 error = %err,
                                                 "Retrying batch result item with mismatched response envelope"
                                             );
-                                            if let NockchainDataRequest::BlockRangeWithTxs {
+                                            if let Some(NockchainDataRequest::BlockRangeWithTxs {
                                                 start_height,
                                                 ..
-                                            } = data_request
+                                            }) = data_request
                                             {
                                                 driver_state
                                                     .lock()
@@ -273,6 +287,8 @@ pub(super) async fn handle_outbound_response(
                                             retry_item_ids.insert(result.item_id);
                                             continue;
                                         }
+                                    };
+                                    if let Some(data_request) = data_request {
                                         // Stamp the entire validated range before any transaction
                                         // or block can wait for kernel admission. Per-item route
                                         // timestamps would count earlier pokes as network delay.
@@ -295,41 +311,43 @@ pub(super) async fn handle_outbound_response(
                                                 );
                                             }
                                         }
-                                    }
-                                    record_batch_result_response_hint(
-                                        &driver_state,
-                                        request_context.as_ref(),
-                                        result.item_id,
-                                        envelope,
-                                    )
-                                    .await;
-
-                                    let route_outcome: Result<(), NockAppError> = if envelope.kind
-                                        == EnvelopeKind::HeardBlockRangeWithTxs
-                                    {
-                                        trace!(
-                                            peer = %peer,
-                                            request_id = %request_id,
-                                            item_id = result.item_id,
-                                            range_block_count = envelope
-                                                .range_blocks
-                                                .as_ref()
-                                                .map(Vec::len)
-                                                .unwrap_or(0),
-                                            "Unpacking block-range batch result item"
-                                        );
-                                        let mut range_swarm_actions =
-                                            SwarmActionDispatcher::Channel(&swarm_tx);
-                                        route_block_range_envelope_with_dispatcher(
-                                            peer,
-                                            envelope,
-                                            &traffic,
-                                            &metrics,
+                                        record_batch_result_response_hint(
                                             &driver_state,
-                                            &mut range_swarm_actions,
+                                            data_request,
+                                            result.item_id,
+                                            envelope,
                                         )
-                                        .await
-                                    } else if envelope.kind == EnvelopeKind::HeardBlockWithTxs {
+                                        .await;
+                                    }
+
+                                    let route_outcome = match singleton {
+                                        None => {
+                                            trace!(
+                                                peer = %peer,
+                                                request_id = %request_id,
+                                                item_id = result.item_id,
+                                                range_block_count = envelope
+                                                    .range_blocks
+                                                    .as_ref()
+                                                    .map(Vec::len)
+                                                    .unwrap_or(0),
+                                                "Unpacking block-range batch result item"
+                                            );
+                                            let mut range_swarm_actions =
+                                                SwarmActionDispatcher::Channel(&swarm_tx);
+                                            route_block_range_envelope_with_dispatcher(
+                                                peer,
+                                                envelope,
+                                                &traffic,
+                                                &metrics,
+                                                &driver_state,
+                                                &mut range_swarm_actions,
+                                            )
+                                            .await
+                                        }
+                                        Some((response, decode_elapsed))
+                                            if envelope.kind == EnvelopeKind::HeardBlockWithTxs =>
+                                        {
                                             trace!(
                                                 peer = %peer,
                                                 request_id = %request_id,
@@ -351,14 +369,7 @@ pub(super) async fn handle_outbound_response(
                                                     .unwrap_or(0),
                                                 "Unpacking bundle batch result item"
                                             );
-                                            let decode_started = Instant::now();
-                                            let decoded_block = response_fact_from_result_message(
-                                                &envelope.message,
-                                            );
-                                            let decode_elapsed = decode_started.elapsed();
-                                            if let Ok(NockchainFact::HeardBlock(_, fact_poke)) =
-                                                decoded_block.as_ref()
-                                            {
+                                            if let NockchainFact::HeardBlock(_, fact_poke) = &response {
                                                 info!(
                                                     target: "nockchain::kernel_timing",
                                                     peer = %peer,
@@ -378,41 +389,15 @@ pub(super) async fn handle_outbound_response(
                                             route_bundle_envelope(
                                                 peer,
                                                 envelope,
+                                                response,
                                                 &traffic,
                                                 &metrics,
                                                 &driver_state,
                                                 &swarm_tx,
                                             )
                                             .await
-                                        } else {
-                                            let decode_started = Instant::now();
-                                            let response = match response_fact_from_envelope(envelope) {
-                                                Ok(response) => response,
-                                                Err(err) => {
-                                                    semantic_failure_count =
-                                                        semantic_failure_count.saturating_add(1);
-                                                    record_response_validation_abuse(
-                                                        &swarm_tx,
-                                                        &driver_state,
-                                                        &metrics,
-                                                        &peer_exclusions,
-                                                        peer,
-                                                        request_id,
-                                                        request_context.as_ref(),
-                                                    )
-                                                    .await?;
-                                                    warn!(
-                                                        peer = %peer,
-                                                        request_id = %request_id,
-                                                        item_id = result.item_id,
-                                                        error = %err,
-                                                        "Retrying malformed batch result item payload"
-                                                    );
-                                                    retry_item_ids.insert(result.item_id);
-                                                    continue;
-                                                }
-                                            };
-                                            let decode_elapsed = decode_started.elapsed();
+                                        }
+                                        Some((response, decode_elapsed)) => {
                                             if let NockchainFact::HeardBlock(_, fact_poke) =
                                                 &response
                                             {
@@ -447,7 +432,8 @@ pub(super) async fn handle_outbound_response(
                                                 &swarm_tx,
                                             )
                                             .await
-                                        };
+                                        }
+                                    };
 
                                     match route_outcome {
                                         // A kernel Ack means it handled the response, even when
@@ -825,14 +811,10 @@ fn response_envelope_encoded_bytes(envelope: &ResponseEnvelope) -> usize {
 
 async fn record_batch_result_response_hint(
     driver_state: &Arc<Mutex<P2PState>>,
-    request_context: Option<&OutboundRequestContext>,
+    mut data_request: NockchainDataRequest,
     item_id: u32,
     envelope: &ResponseEnvelope,
 ) {
-    let Some(mut data_request) = data_request_batch_item(request_context, item_id) else {
-        return;
-    };
-
     if let NockchainDataRequest::BlockRangeWithTxs { start_height, .. } = data_request {
         let actual_len = envelope.range_blocks.as_ref().map(Vec::len).unwrap_or(0);
         if actual_len == 0 {

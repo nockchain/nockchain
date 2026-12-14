@@ -14262,6 +14262,18 @@ fn build_bundle_envelope(
     (envelope, block_id_base58, bundled_tx_ids, unincluded_tx_ids)
 }
 
+#[test]
+fn bundle_response_rejects_wrong_height_and_mismatched_block_id() {
+    let (mut envelope, _, _, _) = build_bundle_envelope(55, &[500], &[]);
+    let request = NockchainDataRequest::BlockWithTxsByHeight(55);
+    let wrong_height = NockchainDataRequest::BlockWithTxsByHeight(56);
+    assert!(validate_response_envelope_for_request(&wrong_height, &envelope).is_err());
+
+    envelope.block_id = Some(base58_for_tip5_seed(10_056));
+    envelope.validate().expect("well-formed but wrong id");
+    assert!(validate_response_envelope_for_request(&request, &envelope).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() {
     use tokio::sync::mpsc;
@@ -14293,8 +14305,14 @@ async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() 
     let (swarm_tx, mut swarm_rx) = mpsc::channel(16);
     let peer = PeerId::random();
 
+    let (block_fact, _) = validate_response_envelope_for_request(
+        &NockchainDataRequest::BlockWithTxsByHeight(height),
+        &envelope,
+    )
+    .expect("bundle should match the request")
+    .expect("singleton should yield its block");
     route_bundle_envelope(
-        peer, &envelope, &scripted_traffic.traffic, &metrics, &driver_state, &swarm_tx,
+        peer, &envelope, block_fact, &scripted_traffic.traffic, &metrics, &driver_state, &swarm_tx,
     )
     .await
     .expect("bundle unpack should succeed");
