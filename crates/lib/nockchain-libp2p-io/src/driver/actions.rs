@@ -39,7 +39,7 @@ pub(crate) enum SwarmAction {
     },
     SendGossip {
         peer_id: PeerId,
-        message: ByteBuf,
+        message: bytes::Bytes,
         span: tracing::Span,
     },
     RetryRequests {
@@ -117,7 +117,12 @@ pub(super) async fn process_swarm_action(
             span,
         } => {
             gen2::process_send_gossip_action(
-                peer_id, message, swarm, driver_state, metrics, equix_builder,
+                peer_id,
+                ByteBuf::from(Vec::from(message)),
+                swarm,
+                driver_state,
+                metrics,
+                equix_builder,
             )
             .instrument(span)
             .await

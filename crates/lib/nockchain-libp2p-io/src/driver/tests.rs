@@ -10797,7 +10797,8 @@ async fn first_peer_tx_effect_excludes_source_but_later_announcements_reach_it()
                 }) => {
                     assert_eq!(peer_id, expected_peer);
                     assert_eq!(
-                        &message, payload,
+                        message.as_ref(),
+                        payload.as_slice(),
                         "producer metadata must not alter fact bytes"
                     );
                 }
@@ -12043,7 +12044,7 @@ async fn heard_block_gossip_skips_all_recorded_source_peers() {
             ..
         }) => {
             assert_eq!(peer_id, other);
-            assert_eq!(sent, message);
+            assert_eq!(sent.as_ref(), message.as_slice());
         }
         other => panic!("expected gossip to the other peer, got {other:?}"),
     }
@@ -12102,7 +12103,7 @@ async fn test_gossip_effect_current_version_forwards_payload_and_clears_caches()
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
             }
             other => panic!("expected gossip SendGossip action, got {:?}", other),
         }
@@ -12204,7 +12205,7 @@ async fn unvalidated_future_block_does_not_suppress_outbound_gossip() {
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
             }
             other => panic!("expected gossip SendGossip action, got {other:?}"),
         }
@@ -12248,13 +12249,16 @@ async fn test_buffered_gossip_effect_returns_without_waiting_on_swarm_queue() {
     .expect("buffered effect dispatch should not block")
     .expect("gossip effect should succeed");
 
+    let mut shared = None;
     for expected_peer in peers {
         match buffered_swarm_actions.pop_front() {
             Some(SwarmAction::SendGossip {
                 peer_id, message, ..
             }) => {
                 assert_eq!(peer_id, expected_peer, "gossip should preserve peer order");
-                assert_eq!(message, expected_message);
+                assert_eq!(message.as_ref(), expected_message.as_slice());
+                let first = shared.get_or_insert_with(|| message.clone());
+                assert_eq!(first.as_ptr(), message.as_ptr());
             }
             other => panic!(
                 "expected buffered gossip SendGossip action, got {:?}",

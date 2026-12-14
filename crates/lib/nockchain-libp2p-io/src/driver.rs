@@ -1929,7 +1929,7 @@ async fn handle_effect_with_dispatcher(
                 tracing::Span::none()
             };
 
-            let gossip_message = ByteBuf::from(tail_slab.jam().as_ref());
+            let gossip_message = tail_slab.jam();
             debug!("Gossiping to {} peers", connected_peers.len());
             for peer_id in connected_peers {
                 if transaction_source == Some(peer_id)
