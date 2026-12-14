@@ -208,6 +208,7 @@ pub struct ProofStreamWindow {
 }
 
 pub struct Constraints(pub ProofMap<usize, MPDenseConstraints>);
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ConstraintsSlice<'a>(pub ProofMap<usize, MPDenseConstraintsSlice<'a>>);
 pub struct IndexBPolyMap<'a>(pub ProofMap<usize, &'a [Belt]>);
 pub struct IndexFPolyMap<'a>(pub ProofMap<usize, &'a [Felt]>);
@@ -221,6 +222,7 @@ pub struct MPDenseConstraints {
     pub extra: Vec<ConstraintData>,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub struct MPDenseConstraintsSlice<'a> {
     pub boundary: Vec<ConstraintDataSlice<'a>>,
     pub row: Vec<ConstraintDataSlice<'a>>,
@@ -264,6 +266,7 @@ pub struct ConstraintData {
     pub degs: Vec<u64>,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ConstraintDataSlice<'a> {
     pub constraint: MPUltraSlice<'a>,
     pub degs: Vec<u64>,
@@ -294,6 +297,7 @@ pub struct CountMap(pub ProofMap<usize, Counts>);
 const TYP_LEN: usize = 3;
 const IDX_LEN: usize = 10;
 
+#[cfg_attr(test, derive(PartialEq))]
 pub enum MPUltraSlice<'a> {
     Mega(MPMegaSlice<'a>),
     Comp(MPCompSlice<'a>),
@@ -328,6 +332,7 @@ pub struct Mega {
     pub exp: u64,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone)]
 pub struct MPMegaSlice<'a>(Vec<(&'a [Belt], Belt)>);
 pub struct MPMega(pub ProofMap<BPolyVec, Belt>);
@@ -338,11 +343,68 @@ impl MPMega {
     }
 }
 
+// A permutation contains no nouns or coefficients. Repeated compositions often
+// visit the same keys in the same order, even when their coefficients change.
+// Both shipped constraint sets have three 90,127-term maps. Four slots
+// retain at most 2 MiB of indices per active decoder thread.
+#[derive(Default)]
+struct TermOrders {
+    orders: [Vec<u32>; 4],
+    next: usize,
+}
+
+impl TermOrders {
+    fn ordered<'a>(&mut self, terms: &[(&'a [Belt], Belt)]) -> MPMegaSlice<'a> {
+        let mut result = Vec::with_capacity(terms.len());
+        for order in &self.orders {
+            if order.len() != terms.len() {
+                continue;
+            }
+            result.clear();
+            let mut previous = None;
+            for &index in order {
+                let term = terms[index as usize];
+                // Strict order proves both sorting and uniqueness. A duplicate
+                // must go through the stable last-write-wins path instead.
+                if previous.is_some_and(|key| key >= term.0) {
+                    break;
+                }
+                result.push(term);
+                previous = Some(term.0);
+            }
+            if result.len() == terms.len() {
+                return MPMegaSlice(result);
+            }
+        }
+        let slot = self.next;
+        self.next = (slot + 1) % self.orders.len();
+        let order = &mut self.orders[slot];
+        order.clear();
+        order.reserve_exact(terms.len());
+        order.extend(0..terms.len() as u32);
+        order.sort_by_key(|&i| terms[i as usize].0);
+        result.clear();
+        result.extend(order.iter().map(|&i| terms[i as usize]));
+        MPMegaSlice::from_sorted(result)
+    }
+}
+
+thread_local! {
+    static TERM_ORDERS: std::cell::RefCell<TermOrders> = std::cell::RefCell::default();
+}
+
 impl<'a> MPMegaSlice<'a> {
     fn from_terms(mut terms: Vec<(&'a [Belt], Belt)>) -> Self {
         // The evaluator only scans terms. Preserve sorted map order and the
         // last coefficient for each key in the original traversal order.
+        if (16_384..=131_072).contains(&terms.len()) {
+            return TERM_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms));
+        }
         terms.sort_by_key(|&(key, _)| key);
+        Self::from_sorted(terms)
+    }
+
+    fn from_sorted(mut terms: Vec<(&'a [Belt], Belt)>) -> Self {
         terms.dedup_by(|later, earlier| {
             if later.0 != earlier.0 {
                 return false;
@@ -358,6 +420,7 @@ impl<'a> MPMegaSlice<'a> {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub struct MPCompSlice<'a> {
     pub dep: Vec<MPMegaSlice<'a>>,
     pub com: Vec<MPMegaSlice<'a>>,
@@ -859,6 +922,30 @@ mod term_tests {
         let result = mpeval_ultra_felt(&composition(2), &[], &[], &[]).unwrap();
         assert_eq!(result, [Felt::lift(Belt(24))]);
         assert!(mpeval_ultra_felt(&composition(1), &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn large_maps_recheck_order_and_use_current_coefficients() {
+        let keys: Vec<_> = (0..16_384).map(|n| [Belt(n)]).collect();
+        let mut terms: Vec<_> = keys.iter().rev().map(|k| (&k[..], Belt(1))).collect();
+        let check = |terms: &[(&[Belt], Belt)]| {
+            let expected: ProofMap<_, _> = terms.iter().copied().collect();
+            assert!(MPMegaSlice::from_terms(terms.to_vec()).iter().eq(expected));
+        };
+        check(&terms);
+        terms[0].1 = Belt(9);
+        check(&terms);
+        // Only the last comparison in the previous order reveals the change.
+        terms.swap(0, 1);
+        check(&terms);
+        terms[0].0 = terms[1].0;
+        check(&terms);
+        terms[1].1 = Belt(0);
+        check(&terms);
+        for _ in 0..6 {
+            terms.rotate_left(31);
+            check(&terms);
+        }
     }
 
     #[test]

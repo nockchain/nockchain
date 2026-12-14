@@ -83,6 +83,24 @@ fn load_preprocess(bytes: &[u8], expected_version: u64) -> Result<PreprocessData
     Ok(PreprocessData::from_noun(&data, &space)?)
 }
 
+#[test]
+#[cfg_attr(miri, ignore)]
+fn borrowed_constraints_match_owned_before_and_after_order_reuse() {
+    for bytes in [CONSTRAINTS_0_1, CONSTRAINTS_2] {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        let noun = Noun::cue_bytes_slice(&mut stack, bytes).expect("constraint fixture");
+        let space = stack.noun_space();
+        let [_, data] = noun.uncell(&space).expect("versioned data");
+        let [_, map, _] = data.uncell(&space).expect("preprocess data");
+        let owned = Constraints::try_from(map, &space).expect("owned constraints");
+        let expected = owned.to_slice();
+        for _ in 0..2 {
+            let actual = ConstraintsSlice::try_from(map, &space).expect("borrowed constraints");
+            assert!(actual == expected);
+        }
+    }
+}
+
 static PRE_V0_V1: LazyLock<PreprocessData> = LazyLock::new(|| {
     load_preprocess(CONSTRAINTS_0_1, 0).expect("failed to load constraints-0-1.jam")
 });
