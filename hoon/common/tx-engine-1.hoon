@@ -1277,12 +1277,12 @@
     ?-  -.sp
       %0  %.y
       %1
-        ?:  =(-.nam fund-note-firstname)  %.y
         =/  sen=spend-1  +.sp
         =/  proof=lock-merkle-proof  lmp.witness.sen
         ?@  -.proof  %.y
         =+  [sc=* ax=@ mp=*]=proof
-        =(1 ax)
+        ::  Only a noncanonical stub needs the fund exception.
+        ?|(=(1 ax) =(-.nam fund-note-firstname))
     ==
   ++  valid-stub-axes
     |=  sps=form
