@@ -131,25 +131,37 @@ fn levy_verify_affine(args: &[ValidateArgs], stack: &mut NockStack) -> Result<No
     Ok(true.to_noun(stack))
 }
 
-// Only public signature responses use this table. The generator has odd
-// prime order, so none of its powers of two can double to the identity.
-// Keep the same low-to-high additions as ch_scal_big, including the first.
+// Five-bit digits cover a 255-bit response in 51 additions at most. Only
+// public responses index this table; signing still uses ch_scal_big.
+const RESPONSE_BITS: usize = 5;
+
 fn response_point(sig: &UBig) -> Result<CheetahPoint, JetErr> {
-    static POWERS: LazyLock<Vec<CheetahPoint>> = LazyLock::new(|| {
-        let bits = G_ORDER.bit_len();
-        let mut powers = Vec::with_capacity(bits);
-        powers.push(A_GEN);
-        for i in 1..bits {
-            powers.push(ch_double(powers[i - 1]).expect("generator doubling is defined"));
+    static WINDOWS: LazyLock<Vec<[CheetahPoint; 1 << RESPONSE_BITS]>> = LazyLock::new(|| {
+        let count = G_ORDER.bit_len().div_ceil(RESPONSE_BITS);
+        let mut windows = vec![[A_ID; 1 << RESPONSE_BITS]; count];
+        let mut multiple = A_GEN;
+        for row in &mut windows {
+            // row[d] = d * 32^i * G. The next multiple after row[31] is
+            // the base for row i+1. All additions are in G's prime-order group.
+            let base = multiple;
+            for entry in &mut row[1..] {
+                *entry = multiple;
+                multiple = ch_add(&multiple, &base).expect("generator addition is defined");
+            }
         }
-        powers
+        windows
     });
 
     debug_assert!(sig < &*G_ORDER);
     let mut point = A_ID;
-    for (i, power) in POWERS[..sig.bit_len()].iter().enumerate() {
-        if sig.bit(i) {
-            point = ch_add(&point, power)?;
+    let count = sig.bit_len().div_ceil(RESPONSE_BITS);
+    for (i, row) in WINDOWS[..count].iter().enumerate() {
+        let mut digit = 0;
+        for bit in 0..RESPONSE_BITS {
+            digit |= usize::from(sig.bit(i * RESPONSE_BITS + bit)) << bit;
+        }
+        if digit != 0 {
+            point = ch_add(&point, &row[digit])?;
         }
     }
     Ok(point)
@@ -574,6 +586,123 @@ mod tests {
         let upper = &*G_ORDER - &one;
         for scalar in [upper, (&one << (G_ORDER.bit_len() - 1)) - &one] {
             assert_eq!(response_point(&scalar)?, ch_scal_big(&scalar, &A_GEN)?);
+        }
+        Ok(())
+    }
+
+    // Pre-window implementation, also the control for the paired benchmark.
+    fn bitwise_response(sig: &UBig) -> Result<CheetahPoint, JetErr> {
+        static POWERS: LazyLock<Vec<CheetahPoint>> = LazyLock::new(|| {
+            let bits = G_ORDER.bit_len();
+            let mut powers = Vec::with_capacity(bits);
+            powers.push(A_GEN);
+            for i in 1..bits {
+                powers.push(ch_double(powers[i - 1]).expect("generator doubling is defined"));
+            }
+            powers
+        });
+
+        let mut point = A_ID;
+        for (i, power) in POWERS[..sig.bit_len()].iter().enumerate() {
+            if sig.bit(i) {
+                point = ch_add(&point, power)?;
+            }
+        }
+        Ok(point)
+    }
+
+    #[test]
+    fn response_windows_match_bitwise_additions() -> Result<(), JetErr> {
+        assert_eq!(response_point(&UBig::from(0u32))?, A_ID);
+        for offset in (0..G_ORDER.bit_len()).step_by(RESPONSE_BITS) {
+            for digit in 1u32..(1 << RESPONSE_BITS) {
+                let scalar = UBig::from(digit) << offset;
+                if scalar < *G_ORDER {
+                    assert_eq!(
+                        response_point(&scalar)?,
+                        bitwise_response(&scalar)?,
+                        "{scalar}"
+                    );
+                }
+            }
+        }
+        for (_, _, _, sig) in sign_kats() {
+            assert_eq!(response_point(&sig)?, ch_scal_big(&sig, &A_GEN)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_key_with_response_x_still_fails_after_range_checks() -> Result<(), JetErr> {
+        let sig = UBig::from(0xfedc_ba98_7654_3210u64);
+        let mut key = ch_scal_big(&sig, &A_GEN)?;
+        key.y = F6_ZERO;
+        let m = [Belt(0); 5];
+        let one = UBig::from(1u32);
+        // With chal=1 the two operands have equal x but are neither equal
+        // nor opposites, so the final affine addition must still fail.
+        assert!(matches!(
+            verify_affine(&key, &m, &one, &sig),
+            Err(JetErr::Fail(_))
+        ));
+        assert!(!verify_affine(&key, &m, &one, &(&sig + &*G_ORDER))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark of both scalar products and their affine sum"]
+    fn bench_levy_verify_points() -> Result<(), JetErr> {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let mut args = Vec::new();
+        for (sk, m, chal, sig) in sign_kats() {
+            args.push(ValidateArgs {
+                pubkey: ch_scal_big(&sk, &A_GEN)?,
+                m,
+                chal,
+                sig,
+            });
+        }
+        let methods: [fn(&UBig) -> Result<CheetahPoint, JetErr>; 2] =
+            [bitwise_response, response_point];
+        let names = ["bitwise", "window"];
+        for (i, response) in methods.iter().enumerate() {
+            let start = Instant::now();
+            let first = response(black_box(&args[0].sig))?;
+            eprintln!(
+                "{} first response incl. table: {:?}",
+                names[i],
+                start.elapsed()
+            );
+            assert_eq!(first, ch_scal_big(&args[0].sig, &A_GEN)?);
+        }
+        for arg in &args {
+            assert_eq!(bitwise_response(&arg.sig)?, response_point(&arg.sig)?);
+            assert!(verify_affine(&arg.pubkey, &arg.m, &arg.chal, &arg.sig)?);
+        }
+
+        let mut samples = [[Duration::ZERO; 11]; 2];
+        for round in 0..11 {
+            for i in [round % 2, 1 - round % 2] {
+                let response = methods[i];
+                let start = Instant::now();
+                for _ in 0..4 {
+                    for arg in black_box(&args) {
+                        let left = response(&arg.sig)?;
+                        let right = ch_neg(&ch_scal_big(&arg.chal, &arg.pubkey)?);
+                        black_box(ch_add(&left, &right)?);
+                    }
+                }
+                samples[i][round] = start.elapsed() / (4 * args.len() as u32);
+            }
+        }
+        for (name, mut times) in names.into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!(
+                "{name} per verification point (n=11): median {:?}, range {:?}..{:?}",
+                times[5], times[0], times[10]
+            );
         }
         Ok(())
     }
