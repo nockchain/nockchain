@@ -9417,19 +9417,45 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
-    let mut requester_equix = equix::EquiXBuilder::new();
+    let mut proofs = GossipProofs::new(requester_peer_id, equix::EquiXBuilder::new(), 1);
     let gossip_message = ByteBuf::from(jam_heard_tx_response(61_001, 32));
 
-    process_send_gossip_action(
-        responder_peer_id,
-        gossip_message.clone(),
+    // A recipient can disconnect before the proof completes. At capacity one,
+    // dispatch must retire that proof without sending or losing the next job.
+    let message = bytes::Bytes::copy_from_slice(&gossip_message);
+    proofs.push(PeerId::random(), message.clone(), tracing::Span::none());
+    assert!(!proofs.has_room(&message));
+    let (traffic, _kernel, _tasks) = controlled_frontier_traffic().await;
+    let (tx, _rx) = mpsc::channel(1);
+    process_swarm_action(
+        SwarmAction::SendGossip {
+            peer_id: responder_peer_id,
+            message,
+            span: tracing::Span::none(),
+        },
         &mut requester,
+        &tx,
+        &Arc::new(AtomicBool::new(false)),
+        &mut TrackedJoinSet::new(),
         &driver_state,
         &metrics,
-        &mut requester_equix,
+        &PeerExclusions::default(),
+        &mut equix::EquiXBuilder::new(),
+        &mut proofs,
+        &mut BTreeMap::new(),
+        runtime_limits_from_config(&LIBP2P_CONFIG),
+        &traffic,
     )
     .await
-    .expect("authenticated outbound gossip should send");
+    .expect("drain stale destination and enqueue live recipient");
+    assert_eq!(metrics.authenticated_gossip_sent.fetch_add(0), 0);
+    proofs
+        .next()
+        .await
+        .expect("pending proof")
+        .expect("valid proof")
+        .send(&mut requester, &driver_state, &metrics)
+        .await;
 
     assert_eq!(metrics.authenticated_gossip_sent.fetch_add(0), 1);
 
@@ -20504,6 +20530,7 @@ async fn dispatch_deferred_flush(
 ) {
     let mut equix_builder = equix::EquiXBuilder::new();
     let mut pending_gen2_batches = BTreeMap::new();
+    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
     process_swarm_action(
         SwarmAction::FlushDeferredHeardBlocks,
         swarm,
@@ -20514,6 +20541,7 @@ async fn dispatch_deferred_flush(
         metrics,
         &PeerExclusions::default(),
         &mut equix_builder,
+        &mut proofs,
         &mut pending_gen2_batches,
         runtime_limits_from_config(&LIBP2P_CONFIG),
         traffic,
@@ -22167,6 +22195,7 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
     let mut workers = TrackedJoinSet::new();
     let mut equix_builder = equix::EquiXBuilder::new();
     let mut pending = BTreeMap::new();
+    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
     process_swarm_action(
         action,
         &mut swarm,
@@ -22177,6 +22206,7 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
         &metrics,
         &PeerExclusions::default(),
         &mut equix_builder,
+        &mut proofs,
         &mut pending,
         runtime_limits_from_config(&LIBP2P_CONFIG),
         &live.traffic,

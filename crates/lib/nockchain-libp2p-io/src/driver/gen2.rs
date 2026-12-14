@@ -834,30 +834,6 @@ pub(super) async fn process_send_request_action(
     Ok(())
 }
 
-pub(super) async fn process_send_gossip_action(
-    peer_id: PeerId,
-    message: ByteBuf,
-    swarm: &mut Swarm<NockchainBehaviour>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    metrics: &Arc<NockchainP2PMetrics>,
-    equix_builder: &mut equix::EquiXBuilder,
-) -> Result<(), NockAppError> {
-    let request = NockchainRequest::authenticated_gossip_from_message(
-        equix_builder,
-        swarm.local_peer_id(),
-        &peer_id,
-        message,
-    )?;
-    send_outbound_request_now(
-        swarm,
-        driver_state,
-        metrics,
-        OutboundRequestContext::new(peer_id, request),
-    )
-    .await;
-    Ok(())
-}
-
 pub(super) fn spawn_retry_requests(
     join_set: &mut TrackedJoinSet<Result<(), NockAppError>>,
     swarm_tx: &mpsc::Sender<SwarmAction>,

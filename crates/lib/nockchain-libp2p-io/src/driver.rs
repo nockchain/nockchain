@@ -63,7 +63,7 @@ mod tests;
 mod watchdog;
 
 pub(crate) use actions::SwarmAction;
-use actions::{process_swarm_action, SwarmActionDispatcher};
+use actions::{process_swarm_action, GossipProofs, SwarmActionDispatcher};
 pub(crate) use gen2::{
     build_retry_request_contexts, collect_tip5_zset_strings, handle_outbound_request_failure,
     heard_block_height_from_fact_poke, heard_block_tx_ids_from_fact_poke,
@@ -1083,13 +1083,18 @@ pub fn make_libp2p_driver(
 
             let mut connectivity_interval = tokio::time::interval(peer_status_interval);
             let mut buffered_swarm_actions = VecDeque::new();
+            let mut gossip = GossipProofs::new(
+                *swarm.local_peer_id(),
+                equix_builder.clone(),
+                swarm_action_queue_capacity,
+            );
             let deferred_flush_running = Arc::new(AtomicBool::new(false));
             loop {
                 if let Some(swarm_action) = buffered_swarm_actions.pop_front() {
                     process_swarm_action(
                         swarm_action, &mut swarm, &swarm_tx, &deferred_flush_running,
                         &mut join_set, &driver_state, &metrics, &peer_exclusions,
-                        &mut equix_builder, &mut pending_gen2_batches, req_res_limits,
+                        &mut equix_builder, &mut gossip, &mut pending_gen2_batches, req_res_limits,
                         &traffic_cop,
                     )
                     .await?;
@@ -1100,6 +1105,9 @@ pub fn make_libp2p_driver(
                     nockchain_timer_mutex.clone().lock_owned().await
                 };
                 tokio::select! {
+                    Some(prepared) = gossip.next() => {
+                        prepared?.send(&mut swarm, &driver_state, &metrics).await;
+                    }
                     guard = timer_fut => {
                         join_set.spawn("timer".to_string(), send_timer_poke(guard, traffic_cop.clone(), metrics.clone()))
                     }
