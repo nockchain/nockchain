@@ -14460,6 +14460,180 @@ fn build_bundle_envelope(
 }
 
 #[test]
+fn borrowed_batch_result_size_matches_transport_at_array_boundaries() {
+    let (bundle, ..) = build_bundle_envelope(55, &[500], &[501]);
+    let block = bundled_block_from_fact(&heard_block_fact_with_tx_ids(56, &[]).0);
+    let range = ResponseEnvelope::heard_block_range_with_txs(vec![block]);
+    for count in [0, 1, 23, 24, 255, 256] {
+        let mut results: Vec<_> = (0..count)
+            .map(|id| batch_error_result(id, BatchErrorClass::Backpressure))
+            .collect();
+        for (item, envelope) in results.iter_mut().zip([&bundle, &range]) {
+            *item = RequestExecutionOutcome::Result {
+                envelope: envelope.clone(),
+            }
+            .into_batch_result_item(item.item_id);
+        }
+        let response = NockchainResponse::BatchResult { results };
+        let wire_bytes = cbor4ii_transport::serde::to_vec(Vec::new(), &response)
+            .unwrap()
+            .len();
+        let NockchainResponse::BatchResult { results } = response else {
+            unreachable!()
+        };
+        assert_eq!(batch_result_encoded_bytes(&results).unwrap(), wire_bytes);
+        assert!(batch_results_fit(&results, wire_bytes).unwrap());
+        assert!(!batch_results_fit(&results, wire_bytes - 1).unwrap());
+    }
+}
+
+// Exercise the actual response consumer and traffic queues. Check the
+// delivered jams against the previous deep-copy handoff outside the timer.
+async fn run_bundle_handoff(height: u64, envelope: ResponseEnvelope, samples: usize) -> Duration {
+    let (traffic, mut kernel, _tasks) = controlled_frontier_traffic().await;
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    state.lock().await.first_negative = height;
+    let (tx, rx) = mpsc::channel(4);
+    let peer = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let local = PeerId::from_bytes(&[0, 1, 2]).unwrap();
+    let request_id = fresh_outbound_request_id();
+    let mut builder = equix::EquiXBuilder::new();
+    let request = NockchainRequest::new_batch_request(
+        &mut builder,
+        &local,
+        &peer,
+        vec![BatchRequestItem {
+            item_id: 65536,
+            message: block_with_txs_by_height_request_message(height).unwrap(),
+        }],
+    )
+    .unwrap();
+    let expected: Vec<_> = envelope
+        .tx_envelopes
+        .iter()
+        .flatten()
+        .map(|tx| &tx.message)
+        .chain(std::iter::once(&envelope.message))
+        .map(|message| {
+            NockchainFact::from_message_bytes(message)
+                .unwrap()
+                .fact_poke()
+                .clone()
+                .jam()
+        })
+        .collect();
+    let response = NockchainResponse::BatchResult {
+        results: vec![RequestExecutionOutcome::Result { envelope }.into_batch_result_item(65536)],
+    };
+    let wire_bytes = cbor4ii_transport::serde::to_vec(Vec::new(), &response)
+        .unwrap()
+        .len();
+    let mut elapsed = Duration::ZERO;
+    let mut delivered = Vec::with_capacity(expected.len());
+    for round in 0..=samples {
+        state.lock().await.record_outbound_request(
+            request_id,
+            OutboundRequestContext::new(peer, request.clone()),
+        );
+        let route = handle_request_response(
+            peer,
+            ConnectionId::new_unchecked(1),
+            request_response::Message::Response {
+                request_id,
+                response: measured_test_response(response.clone()),
+            },
+            tx.clone(),
+            &mut builder,
+            local,
+            traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            PeerExclusions::default(),
+        );
+        let mut route = std::pin::pin!(route);
+        let start = Instant::now();
+        loop {
+            let action = tokio::select! {
+                result = &mut route => {
+                    result.unwrap();
+                    break;
+                }
+                action = next_controlled_kernel_action(&mut kernel) => action,
+            };
+            let IOAction::Poke {
+                poke, ack_channel, ..
+            } = action
+            else {
+                panic!("expected bundled fact");
+            };
+            assert!(delivered.len() < expected.len(), "extra kernel poke");
+            delivered.push(poke);
+            ack_channel.send(PokeResult::Ack).unwrap();
+        }
+        if round != 0 {
+            elapsed += start.elapsed();
+        }
+        assert_eq!(delivered.len(), expected.len());
+        for (poke, jam) in delivered.drain(..).zip(&expected) {
+            assert_eq!(poke.jam(), *jam);
+        }
+        let state = state.lock().await;
+        assert!(state.outbound_request_context(request_id).is_none());
+        let demand = NockchainDataRequest::BlockWithTxsByHeight(height);
+        assert_eq!(
+            state.estimated_response_message_bytes(&demand, 0).0,
+            wire_bytes
+        );
+        assert!(rx.is_empty(), "unexpected retry or fallback");
+    }
+    elapsed
+}
+
+#[tokio::test]
+async fn immediate_bundle_handoff_preserves_order_payloads_and_hint_on_replay() {
+    let (envelope, ..) = build_bundle_envelope(55, &[500, 501], &[502]);
+    run_bundle_handoff(55, envelope, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "release probe: one warmup, 32 measured Gen2 bundle deliveries per payload shape"]
+async fn measure_validated_bundle_handoff() {
+    const HEIGHT: u64 = 55_000;
+    const SAMPLES: usize = 32;
+    // Equal synthetic payload bytes, different noun traversal costs. This
+    // measures dispatch through Ack, not consensus proof verification.
+    for chunks in [1usize, 2048] {
+        let (mut envelope, ..) = build_bundle_envelope(HEIGHT, &[500], &[]);
+        let mut slab: NounSlab = NounSlab::new();
+        let tag = make_tas(&mut slab, "heard-block").as_noun();
+        let id = tip5_tuple(&mut slab, 10_000 + HEIGHT);
+        let parent = tip5_tuple(&mut slab, 20_000 + HEIGHT);
+        let ids = tip5_zset(&mut slab, &[500]);
+        let mut body = D(0);
+        for index in 0..chunks {
+            let mut data = vec![0xcd; 256 * 1024 / chunks];
+            data[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let atom = Atom::from_value(&mut slab, data).unwrap().as_noun();
+            body = T(&mut slab, &[atom, body]);
+        }
+        let message = T(
+            &mut slab,
+            &[tag, D(1), id, D(0), parent, ids, D(0), D(0), D(0), D(0), D(0), D(HEIGHT), body],
+        );
+        slab.set_root(message);
+        envelope.message = ByteBuf::from(Vec::from(slab.jam()));
+        let block_bytes = envelope.message.len();
+        let total = run_bundle_handoff(HEIGHT, envelope, SAMPLES).await;
+        eprintln!(
+            "bundle_handoff chunks={chunks} block_bytes={block_bytes} samples={SAMPLES} total_us={}",
+            total.as_micros()
+        );
+    }
+}
+
+#[test]
 fn bundle_response_rejects_wrong_height_and_mismatched_block_id() {
     let (mut envelope, _, _, _) = build_bundle_envelope(55, &[500], &[]);
     let request = NockchainDataRequest::BlockWithTxsByHeight(55);

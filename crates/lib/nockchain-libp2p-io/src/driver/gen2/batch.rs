@@ -802,9 +802,15 @@ pub(crate) fn req_res_message_encoded_bytes<T: serde::Serialize>(
 pub(crate) fn batch_result_encoded_bytes(
     results: &[BatchResultItem],
 ) -> Result<usize, NockAppError> {
-    req_res_message_encoded_bytes(&NockchainResponse::BatchResult {
-        results: results.to_vec(),
-    })
+    // Vec and slice use the same CBOR array encoding. Count the real wire
+    // wrapper without its empty array, then the borrowed array (including
+    // its own header). Never copy the nested block and transaction bodies.
+    let wrapper = req_res_message_encoded_bytes(&NockchainResponse::BatchResult {
+        results: Vec::new(),
+    })?
+    .checked_sub(cbor_argument_bytes(0))
+    .ok_or_else(batch_size_overflow)?;
+    checked_size_sum(&[wrapper, req_res_message_encoded_bytes(&results)?])
 }
 pub(crate) fn batch_results_fit(
     results: &[BatchResultItem],

@@ -47,8 +47,11 @@ pub(super) async fn handle_outbound_response(
         NockchainResponse::BatchResult { results } => count_batch_result_item_failures(results),
         NockchainResponse::Result { .. } | NockchainResponse::Ack { .. } => 0,
     };
-    let response_composition = ResponseComposition::from_response(&response);
-    if let Some(request_context) = request_context.as_ref() {
+    if let Some(request_context) = request_context
+        .as_ref()
+        .filter(|_| tracing::enabled!(tracing::Level::DEBUG))
+    {
+        let response_composition = ResponseComposition::from_response(&response);
         debug!(
             peer = %peer,
             request_id = %request_id,
@@ -320,7 +323,7 @@ pub(super) async fn handle_outbound_response(
                                         record_batch_result_response_hint(
                                             &driver_state,
                                             data_request,
-                                            result.item_id,
+                                            &result,
                                             envelope,
                                         )
                                         .await;
@@ -833,7 +836,7 @@ fn response_envelope_encoded_bytes(envelope: &ResponseEnvelope) -> usize {
 async fn record_batch_result_response_hint(
     driver_state: &Arc<Mutex<P2PState>>,
     mut data_request: NockchainDataRequest,
-    item_id: u32,
+    result: &BatchResultItem,
     envelope: &ResponseEnvelope,
 ) {
     if let NockchainDataRequest::BlockRangeWithTxs { start_height, .. } = data_request {
@@ -843,7 +846,7 @@ async fn record_batch_result_response_hint(
         }
         let Ok(len) = u8::try_from(actual_len) else {
             warn!(
-                item_id,
+                item_id = result.item_id,
                 actual_len, "Skipping response-size hint for overlong block range"
             );
             return;
@@ -851,19 +854,9 @@ async fn record_batch_result_response_hint(
         data_request = NockchainDataRequest::BlockRangeWithTxs { start_height, len };
     }
 
-    driver_state.lock().await.record_response_message_hint(
-        &data_request,
-        batch_result_item_response_bytes(item_id, envelope),
-    );
-}
-
-fn batch_result_item_response_bytes(item_id: u32, envelope: &ResponseEnvelope) -> usize {
-    match batch_result_encoded_bytes(&[BatchResultItem {
-        item_id,
-        status: BatchResultStatus::Result,
-        error: None,
-        envelope: Some(envelope.clone()),
-    }]) {
+    // The item has already passed response validation. Count it as a
+    // singleton before taking the shared lock, not as the whole batch.
+    let bytes = match batch_result_encoded_bytes(std::slice::from_ref(result)) {
         Ok(bytes) => bytes,
         Err(err) => {
             trace!(
@@ -872,7 +865,11 @@ fn batch_result_item_response_bytes(item_id: u32, envelope: &ResponseEnvelope) -
             );
             response_envelope_encoded_bytes(envelope)
         }
-    }
+    };
+    driver_state
+        .lock()
+        .await
+        .record_response_message_hint(&data_request, bytes);
 }
 
 async fn record_response_validation_abuse(

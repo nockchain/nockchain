@@ -327,8 +327,18 @@ fn block_selection_observer(
     Some(((height, selection), observer))
 }
 
-/// Route a fact already admitted at the current frontier. An exclusive loan
-/// keeps the original Send-only noun slab available if routing is cancelled.
+/// An immediate route only needs the fact's metadata after enqueue. Move
+/// the decoded arena to the traffic cop instead of copying the noun graph.
+pub(super) fn take_immediate_poke(fact: &mut NockchainFact) -> NounSlab {
+    match fact {
+        NockchainFact::HeardBlock(_, slab)
+        | NockchainFact::HeardTx(_, slab)
+        | NockchainFact::HeardElders(_, _, slab) => std::mem::take(slab),
+    }
+}
+
+/// Route a fact already admitted at the current frontier. Only a deferred
+/// lease needs its original Send-only noun slab back on cancellation.
 pub(super) async fn route_ready_response_fact_with_dispatcher(
     peer: PeerId,
     response: &mut NockchainFact,
@@ -414,12 +424,19 @@ pub(super) async fn route_ready_response_fact_with_dispatcher(
         should_process
     });
 
-    let wire = if deferred_lease_height.is_some() {
-        traffic_cop::HighPriorityWire::DeferredBlock(peer)
+    let (wire, poke_slab) = if deferred_lease_height.is_some() {
+        // The lease must retain its own complete fact for cancellation or
+        // backpressure recovery, even after the queue accepts the poke.
+        (
+            traffic_cop::HighPriorityWire::DeferredBlock(peer),
+            response.fact_poke().clone(),
+        )
     } else {
-        traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(peer))
+        (
+            traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(peer)),
+            take_immediate_poke(response),
+        )
     };
-    let poke_slab = response.fact_poke().clone();
 
     let (timing, timing_rx) = tokio::sync::oneshot::channel();
     let route = retirement.insert(RouteRetirement {

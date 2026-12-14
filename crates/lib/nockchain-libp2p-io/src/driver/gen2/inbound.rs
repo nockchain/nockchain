@@ -299,7 +299,7 @@ pub(super) async fn handle_inbound_request(
                     });
 
                 let poke_kernel = tokio::task::spawn(async move {
-                    let gossip = NockchainFact::from_owned_noun_slab(request_slab)?;
+                    let mut gossip = NockchainFact::from_owned_noun_slab(request_slab)?;
                     let state_arc = driver_state_for_poke;
                     let track_state_arc = state_arc.clone();
                     // Kernel effects can be dispatched before the poke Ack is
@@ -391,12 +391,12 @@ pub(super) async fn handle_inbound_request(
                         }
                     }
 
-                    let poke = gossip.fact_poke();
+                    let poke = super::routing::take_immediate_poke(&mut gossip);
                     let (timing, timing_rx) = tokio::sync::oneshot::channel();
                     let poke_result = traffic
                         .poke_high_priority(
                             traffic_cop::HighPriorityWire::Peer(wire),
-                            poke.clone(),
+                            poke,
                             enable_fut,
                             Some(timing),
                         )
@@ -451,11 +451,11 @@ pub(super) async fn handle_inbound_request(
                                     metrics.gossip_acked_heard_elders.increment();
                                 }
                             }
-                            if let Some(tx_ids) = heard_block_tx_ids.as_ref() {
+                            if let Some(tx_ids) = heard_block_tx_ids {
                                 track_state_arc
                                     .lock()
                                     .await
-                                    .track_tx_ids_and_peer(tx_ids.iter().cloned(), peer);
+                                    .track_tx_ids_and_peer(tx_ids, peer);
                             }
                             Ok(())
                         }
