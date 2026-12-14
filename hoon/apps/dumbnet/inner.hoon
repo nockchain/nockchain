@@ -1871,8 +1871,12 @@
       =?  c.k  is-new-heaviest
         (garbage-collect:con retain.a.k)
       ::
-      ::  if new block is heaviest, regossip txs that haven't been garbage collected
-      =?  effs  is-new-heaviest
+      ::  Historical heads can advance many times per second during catch-up.
+      ::  Only repeat mempool announcements within the driver's one-day relay
+      ::  window. Initial acceptance and explicit resends are independent.
+      =/  near-head=?
+        (lte (time-in-secs:page:t now) (add ~(timestamp get:page:t pag) 86.400))
+      =?  effs  &(is-new-heaviest near-head)
         (weld regossip-excluded-txs-effects effs)
       ::  regossip block transactions if mining
       =.  effs  (weld (regossip-block-txs-effects pag) effs)
