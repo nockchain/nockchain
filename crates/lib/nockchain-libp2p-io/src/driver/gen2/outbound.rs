@@ -273,6 +273,28 @@ pub(super) async fn handle_outbound_response(
                                             retry_item_ids.insert(result.item_id);
                                             continue;
                                         }
+                                        // Stamp the entire validated range before any transaction
+                                        // or block can wait for kernel admission. Per-item route
+                                        // timestamps would count earlier pokes as network delay.
+                                        if let NockchainDataRequest::BlockRangeWithTxs {
+                                            start_height, ..
+                                        } = data_request
+                                        {
+                                            for (index, block) in envelope
+                                                .range_blocks
+                                                .iter()
+                                                .flatten()
+                                                .enumerate()
+                                            {
+                                                // Validation checked each height and overflow.
+                                                info!(
+                                                    target: "nockchain::kernel_timing",
+                                                    block_id = %block.block_id,
+                                                    block_height = ?Some(start_height + index as u64),
+                                                    "Decoded range block response fact"
+                                                );
+                                            }
+                                        }
                                     }
                                     record_batch_result_response_hint(
                                         &driver_state,
