@@ -836,8 +836,9 @@ impl<'a> MPMegaSlice<'a> {
                         option_env!("GIT_SHA")
                     )
                 });
+                let (key, coefficient) = term_cell.head_tail();
                 (
-                    BPolySlice::try_from(term_cell.head().noun(), space)
+                    BPolySlice::try_from(key.noun(), space)
                         .unwrap_or_else(|err| {
                             panic!(
                                 "Panicked with {err:?} at {}:{} (git sha: {:?})",
@@ -847,7 +848,7 @@ impl<'a> MPMegaSlice<'a> {
                             )
                         })
                         .0,
-                    Belt(term_cell.tail().as_atom()?.as_u64()?),
+                    Belt(coefficient.as_atom()?.as_u64()?),
                 )
             };
             terms.push((k, v));
@@ -871,15 +872,17 @@ mod term_tests {
         let malformed = T(&mut stack, &[D(42), D(0)]);
         let mut node = |key: Vec<u64>, value, left, right| {
             let poly = BPolyVec::from(key).to_noun(&mut stack);
-            let entry = T(&mut stack, &[poly, D(value)]);
+            let coefficient = Atom::new(&mut stack, value).as_noun();
+            let entry = T(&mut stack, &[poly, coefficient]);
             T(&mut stack, &[entry, left, right])
         };
-        let leaf = node(vec![3], 1, D(0), D(0));
-        let left = node(vec![3, 1], 2, D(0), leaf);
+        // Exercise both sides of the direct/indirect atom boundary.
+        let leaf = node(vec![3], (1 << 63) - 1, D(0), D(0));
+        let left = node(vec![3, 1], 1 << 63, D(0), leaf);
         let last = node(vec![3], 0, D(0), D(0));
         let right = node(vec![1], 4, last, D(0));
         let fork = node(vec![3], 5, left, right);
-        let root = node(vec![2], 6, malformed, fork);
+        let root = node(vec![2], u64::MAX, malformed, fork);
         let space = stack.noun_space();
         for map in [D(0), leaf, left, right, fork, malformed, root] {
             let owned = MPMega::try_from(map, &space).expect("owned map");
