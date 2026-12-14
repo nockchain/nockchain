@@ -311,13 +311,13 @@ pub unsafe fn unifying_equality(stack: &mut NockStack, a: *mut Noun, b: *mut Nou
         return true;
     }
 
-    {
-        let space = stack.fast_noun_space();
-        if let (Ok(aa), Ok(bb)) = ((*a).as_allocated(), (*b).as_allocated()) {
-            if let (Some(am), Some(bm)) = (aa.get_cached_mug(&space), bb.get_cached_mug(&space)) {
-                if am != bm {
-                    return false;
-                }
+    // The comparison only pushes and pops scratch work. Neither the stack
+    // epoch nor the installed PMA changes, even as unification rewrites nouns.
+    let space = stack.fast_noun_space();
+    if let (Ok(aa), Ok(bb)) = ((*a).as_allocated(), (*b).as_allocated()) {
+        if let (Some(am), Some(bm)) = (aa.get_cached_mug(&space), bb.get_cached_mug(&space)) {
+            if am != bm {
+                return false;
             }
         }
     }
@@ -339,11 +339,7 @@ pub unsafe fn unifying_equality(stack: &mut NockStack, a: *mut Noun, b: *mut Nou
         }
 
         if let (Ok(xa), Ok(ya)) = ((*x).as_allocated(), (*y).as_allocated()) {
-            let cached = {
-                let space = stack.fast_noun_space();
-                (xa.get_cached_mug(&space), ya.get_cached_mug(&space))
-            };
-            if let (Some(xm), Some(ym)) = cached {
+            if let (Some(xm), Some(ym)) = (xa.get_cached_mug(&space), ya.get_cached_mug(&space)) {
                 if xm != ym {
                     break;
                 }
@@ -352,7 +348,6 @@ pub unsafe fn unifying_equality(stack: &mut NockStack, a: *mut Noun, b: *mut Nou
             match (xa.as_either(), ya.as_either()) {
                 (Left(xi), Left(yi)) => {
                     let (data_equal, xptr, yptr) = {
-                        let space = stack.fast_noun_space();
                         let xi_handle = xi.as_atom().in_space(&space);
                         let yi_handle = yi.as_atom().in_space(&space);
                         let xsize = xi_handle.size();
@@ -373,7 +368,6 @@ pub unsafe fn unifying_equality(stack: &mut NockStack, a: *mut Noun, b: *mut Nou
 
                     if data_equal {
                         let replace_x = {
-                            let space = stack.fast_noun_space();
                             let x_loc = (*x).allocated_location(&space);
                             let y_loc = (*y).allocated_location(&space);
                             match (x_loc, y_loc) {
@@ -398,23 +392,19 @@ pub unsafe fn unifying_equality(stack: &mut NockStack, a: *mut Noun, b: *mut Nou
                 }
 
                 (Right(xc), Right(yc)) => {
-                    let (xh, yh, xt, yt, xptr, yptr) = {
-                        let space = stack.fast_noun_space();
-                        (
-                            xc.head_as_mut(&space),
-                            yc.head_as_mut(&space),
-                            xc.tail_as_mut(&space),
-                            yc.tail_as_mut(&space),
-                            xc.to_raw_pointer(&space) as *const u64,
-                            yc.to_raw_pointer(&space) as *const u64,
-                        )
-                    };
+                    let (xh, yh, xt, yt, xptr, yptr) = (
+                        xc.head_as_mut(&space),
+                        yc.head_as_mut(&space),
+                        xc.tail_as_mut(&space),
+                        yc.tail_as_mut(&space),
+                        xc.to_raw_pointer(&space) as *const u64,
+                        yc.to_raw_pointer(&space) as *const u64,
+                    );
 
                     // check head; only compute tail eq if needed; push only unequal sides
                     if raw_word_eq(xh, yh) {
                         if raw_word_eq(xt, yt) {
                             let replace_x = {
-                                let space = stack.fast_noun_space();
                                 let x_loc = (*x).allocated_location(&space);
                                 let y_loc = (*y).allocated_location(&space);
                                 match (x_loc, y_loc) {
