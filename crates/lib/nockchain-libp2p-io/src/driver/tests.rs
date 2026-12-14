@@ -19881,32 +19881,35 @@ async fn req_res_driver_terminal_elders_batch_item_releases_elders_slot() {
 async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_the_only_peer() {
     let metrics = isolated_test_metrics();
     let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
-    let mut peers = [PeerId::random(), PeerId::random()];
-    peers.sort_unstable();
+    let peers = [PeerId::random(), PeerId::random()];
     let [source, other] = peers;
     seed_connected_peer(&mut state, source, 400);
     seed_connected_peer(&mut state, other, 401);
+    state.track_block_id_str_and_peer("earlier".to_owned(), source);
+    state.validate_and_untrack_block_sources("earlier".to_owned());
+    state.record_accepted_chain_progress("earlier", 10);
+    state.track_tx_ids_and_peer(["unique-tx".to_owned()], source);
     let state = Arc::new(Mutex::new(state));
     let exclusions = PeerExclusions::default();
     let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
     let (tx, mut rx) = mpsc::channel(8);
     let mut builder = equix::EquiXBuilder::new();
     let local = PeerId::random();
-    for (message, error, cooled) in [
+    for (message, error, expected_height_peer) in [
         (
             ByteBuf::from(jam_raw_tx_request(44)),
             BatchErrorClass::Internal,
-            false,
+            source,
         ),
         (
             ByteBuf::from(jam_block_by_height_request(11)),
             BatchErrorClass::Backpressure,
-            false,
+            source,
         ),
         (
             crate::messages::block_with_txs_by_height_request_message(12).unwrap(),
             BatchErrorClass::Internal,
-            true,
+            other,
         ),
     ] {
         let request_id = fresh_outbound_request_id();
@@ -19948,21 +19951,41 @@ async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_t
         )
         .await
         .unwrap();
-        assert_eq!(exclusions.is_peer_request_cooled_down(&source), cooled);
+        assert!(!exclusions.is_peer_request_cooled_down(&source));
+        let guard = state.lock().await;
+        assert_eq!(guard.request_score(&source), 0);
+        for _ in 0..2 {
+            assert_eq!(
+                guard.select_block_height_request_peer(peers.to_vec(), &exclusions),
+                Some(expected_height_peer)
+            );
+        }
         assert!(
             rx.try_recv().is_err(),
             "exhaustion must not create more work"
         );
     }
-    let state = state.lock().await;
-    for _ in 0..2 {
-        assert_eq!(
-            state.select_block_height_request_peer(peers.to_vec(), &exclusions),
-            Some(other)
-        );
-    }
+    let mut state = state.lock().await;
+    assert_eq!(
+        state.select_request_peers_with_preferences(
+            peers.to_vec(),
+            1,
+            &exclusions,
+            false,
+            &state.get_peers_for_tx_id("unique-tx"),
+        ),
+        vec![source]
+    );
     assert_eq!(
         state.select_block_height_request_peer(vec![source], &exclusions),
+        Some(source)
+    );
+
+    state.track_block_id_str_and_peer("later".to_owned(), source);
+    state.validate_and_untrack_block_sources("later".to_owned());
+    state.record_accepted_chain_progress("later", 13);
+    assert_eq!(
+        state.select_block_height_request_peer(peers.to_vec(), &exclusions),
         Some(source)
     );
 }

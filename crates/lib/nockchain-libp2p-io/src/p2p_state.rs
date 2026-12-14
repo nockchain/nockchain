@@ -193,6 +193,7 @@ struct PeerRequestHealth {
     failures: u64,
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
+    last_exhausted_height_error: Option<Instant>,
     last_chain_progress: Option<Instant>,
     direct_selection: Option<Arc<OnceLock<Instant>>>,
 }
@@ -210,6 +211,13 @@ impl PeerRequestHealth {
     fn supplied_recent_progress(&self, now: Instant) -> bool {
         self.latest_progress()
             .is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
+    }
+
+    fn has_recent_height_error(&self, now: Instant) -> bool {
+        self.last_exhausted_height_error.is_some_and(|failed_at| {
+            now.duration_since(failed_at) < PREFETCH_BANDWIDTH_WINDOW
+                && self.latest_progress().is_none_or(|at| at <= failed_at)
+        })
     }
 }
 
@@ -720,8 +728,8 @@ pub struct P2PState {
     /// Bounded by the connected peer set.
     elders_inflight: BTreeMap<PeerId, Instant>,
     peer_request_health: BTreeMap<PeerId, PeerRequestHealth>,
-    /// Independent round-robin positions for progress, configured and ordinary peers.
-    block_height_peer_cursors: [AtomicUsize; 3],
+    /// Independent round-robin positions for progress, configured, ordinary and fallback peers.
+    block_height_peer_cursors: [AtomicUsize; 4],
     deferred_heard_blocks: BTreeMap<u64, BTreeMap<String, DeferredHeardBlock>>,
     /// Leased worker entries still occupy buffer capacity until completed.
     deferred_flush_inflight: BTreeMap<u64, BTreeMap<String, DeferredFlushLease>>,
@@ -1465,6 +1473,14 @@ impl P2PState {
         health.last_failure = Some(now);
     }
 
+    pub(crate) fn record_exhausted_height_error(&mut self, peer_id: PeerId, at: Instant) {
+        // A delayed response must not recreate health for a closed session.
+        if self.peer_connections.contains_key(&peer_id) {
+            let health = self.peer_request_health.entry(peer_id).or_default();
+            health.last_exhausted_height_error = health.last_exhausted_height_error.max(Some(at));
+        }
+    }
+
     pub(crate) fn set_configured_recovery_peers(
         &mut self,
         initial: Arc<[Multiaddr]>,
@@ -1486,11 +1502,10 @@ impl P2PState {
             .eligible_request_peers(target_peers, exclusions)
             .into_iter()
             .map(|peer| {
-                let recent_progress = self
-                    .peer_request_health
-                    .get(&peer)
-                    .is_some_and(|health| health.supplied_recent_progress(now));
-                let priority = if recent_progress {
+                let health = self.peer_request_health.get(&peer);
+                let priority = if health.is_some_and(|health| health.has_recent_height_error(now)) {
+                    3
+                } else if health.is_some_and(|health| health.supplied_recent_progress(now)) {
                     0
                 } else if self.has_configured_recovery_connection(&peer) {
                     1
@@ -7030,6 +7045,44 @@ mod tests {
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(ordinary, peers.iter().copied().collect());
+    }
+
+    #[test]
+    fn block_height_source_preference_recovers_after_expiry_or_verified_progress() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let exclusions = PeerExclusions::default();
+        let source = PeerId::random();
+        let other = PeerId::random();
+        let address: Multiaddr = "/ip4/203.0.113.9/udp/3000/quic-v1".parse().unwrap();
+        let alternate: Multiaddr = "/ip4/203.0.113.10/udp/3000/quic-v1".parse().unwrap();
+        for (index, peer, addr) in [(1, source, &address), (2, other, &alternate)] {
+            state.track_connection(
+                ConnectionId::new_unchecked(index),
+                peer,
+                addr,
+                dialer_endpoint(addr.clone()),
+            );
+        }
+        state.set_configured_recovery_peers(Arc::from([address]), Arc::default());
+        let select = |state: &P2PState| {
+            state.select_block_height_request_peer(vec![source, other], &exclusions)
+        };
+        let now = Instant::now();
+        state.record_exhausted_height_error(source, now - PREFETCH_BANDWIDTH_WINDOW);
+        assert_eq!(select(&state), Some(source));
+
+        state.record_exhausted_height_error(source, now - Duration::from_secs(1));
+        state.record_request_success(source);
+        assert_eq!(select(&state), Some(other));
+        assert!(exclusions.record_peer_request_failure(other));
+        assert_eq!(select(&state), Some(source));
+        exclusions.record_peer_request_success(&other);
+        assert_eq!(select(&state), Some(other));
+
+        let selection = Arc::new(OnceLock::new());
+        state.watch_direct_block_selection(source, "accepted", 1, selection.clone());
+        selection.set(now).unwrap();
+        assert_eq!(select(&state), Some(source));
     }
 
     #[test]
