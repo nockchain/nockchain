@@ -40,8 +40,26 @@ fn mpeval_mega_felt(
     dyns: &[Belt],
     deps: &[Felt],
 ) -> Result<Felt, JetErr> {
+    if mp_mega.iter().size_hint().0 >= 16_384 {
+        mpeval_mega_felt_inner::<true>(mp_mega, args, chals, dyns, deps)
+    } else {
+        mpeval_mega_felt_inner::<false>(mp_mega, args, chals, dyns, deps)
+    }
+}
+
+fn mpeval_mega_felt_inner<const REUSE: bool>(
+    mp_mega: &MPMegaSlice,
+    args: &[Felt],
+    chals: &[Belt],
+    dyns: &[Belt],
+    deps: &[Felt],
+) -> Result<Felt, JetErr> {
     use crate::form::proof::ConstraintMegaTyp::*;
 
+    // Sorted terms often share the first few extension factors. Only these
+    // factors enter the product; coefficients and base-field factors vary.
+    let mut prefix = [(Belt::zero(), Felt::zero()); 8];
+    let mut valid = 0;
     let mut acc = Felt::zero();
     for (megas, coefficient) in mp_mega.iter() {
         if coefficient.is_zero() {
@@ -51,6 +69,7 @@ fn mpeval_mega_felt(
         // The first extension factor initializes the product without a multiply.
         let mut scalar = coefficient;
         let mut product: Option<Felt> = None;
+        let mut depth = 0;
         for encoded in megas {
             let mega = crate::form::proof::Mega::try_from(encoded).map_err(|_| BAIL_FAIL)?;
             let exp = mega.exp as usize;
@@ -78,8 +97,20 @@ fn mpeval_mega_felt(
                     if exp == 0 {
                         continue;
                     }
+                    if REUSE && depth < valid && prefix[depth].0 == *encoded {
+                        product = Some(prefix[depth].1);
+                        depth += 1;
+                        continue;
+                    }
                     let power = felt_power(value, exp as u64);
-                    product = Some(product.map_or(power, |prior| prior * power));
+                    let next = product.map_or(power, |prior| prior * power);
+                    product = Some(next);
+                    if REUSE && depth < prefix.len() {
+                        prefix[depth] = (*encoded, next);
+                        depth += 1;
+                        // The old suffix depended on a different prefix.
+                        valid = depth;
+                    }
                 }
             }
         }
@@ -480,6 +511,61 @@ mod tests {
             );
             check_mega_products(coeff, Felt::zero(), Belt(0), Belt(0), Felt::zero());
         }
+    }
+
+    #[test]
+    fn mpeval_mega_felt_prefix_matches_uncached_terms() {
+        use ConstraintMegaTyp::*;
+
+        let x = term(VAR, 0, 1);
+        let y = term(VAR, 1, 1);
+        let z = term(VAR, 2, 1);
+        let c = term(COM, 0, 1);
+        let r = term(RND, 0, 1);
+        let d = term(DYN, 0, 1);
+        let mut poly = MPMega(
+            [
+                (PolyVec(vec![x; 9]), Belt(1)),
+                (PolyVec(vec![x; 10]), Belt(2)),
+                (PolyVec(vec![x, x, c]), Belt(3)),
+                (PolyVec(vec![x, r]), Belt(5)),
+                (PolyVec(vec![x, r, x, c]), Belt(7)),
+                (PolyVec(vec![x, d, x, c]), Belt(11)),
+                // Change the middle factor but keep the same suffix.
+                (PolyVec(vec![x, c, c]), Belt(13)),
+                (PolyVec(vec![x, y, c]), Belt(17)),
+                (PolyVec(vec![x, term(VAR, 1, 2), c]), Belt(19)),
+                (PolyVec(vec![x, term(VAR, 2, 2), c]), Belt(21)),
+                (PolyVec(vec![z]), Belt(23)),
+                (PolyVec(vec![z, y]), Belt(29)),
+            ]
+            .into(),
+        );
+        let evaluate = |poly: &MPMega, value: Felt| {
+            let terms = poly.to_slice();
+            let args = [value, Felt::from([7, 11, 13]), Felt::zero()];
+            let deps = [Felt::from([17, 19, 23])];
+            let (chals, dyns) = ([Belt(31)], [Belt(37)]);
+            (
+                mpeval_mega_felt_inner::<true>(&terms, &args, &chals, &dyns, &deps),
+                mpeval_mega_felt_inner::<false>(&terms, &args, &chals, &dyns, &deps),
+            )
+        };
+        let x_value = Felt::from([2, 3, 5]);
+        for value in [
+            x_value,
+            #[cfg(not(debug_assertions))]
+            Felt::from([u64::MAX, crate::form::belt::PRIME, 5]),
+        ] {
+            let (cached, plain) = evaluate(&poly, value);
+            assert_eq!(cached.expect("cached sum"), plain.expect("uncached sum"));
+        }
+
+        // Reusing a zero product must not hide an invalid zeroth power.
+        poly.0.insert(PolyVec(vec![z, y, term(COM, 1, 0)]), Belt(1));
+        let (cached, plain) = evaluate(&poly, x_value);
+        assert_bail_fail(cached);
+        assert_bail_fail(plain);
     }
 
     #[test]
