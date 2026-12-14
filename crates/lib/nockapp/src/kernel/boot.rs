@@ -332,6 +332,31 @@ impl Cli {
                 }
             })
     }
+
+    fn rotating_retention(
+        &self,
+        name: &str,
+        policy: Option<&std::ffi::OsStr>,
+    ) -> std::io::Result<bool> {
+        if name != "nockchain"
+            || self.ephemeral
+            || self.disable_fsync
+            || self
+                .normalized_rotating_snapshot_interval_event_time()
+                .is_none()
+        {
+            return Ok(false);
+        }
+        match policy {
+            None => Ok(true),
+            Some(value) if value == "rotating" => Ok(true),
+            Some(value) if value == "archive" => Ok(false),
+            Some(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NOCKCHAIN_EVENT_LOG_RETENTION must be rotating or archive",
+            )),
+        }
+    }
 }
 
 fn parse_optional_u64(input: &str) -> Result<u64, String> {
@@ -844,6 +869,41 @@ INSERT INTO events (
             cli.normalized_rotating_snapshot_interval_event_time(),
             Some(Duration::from_secs(5))
         );
+    }
+
+    #[test]
+    fn rotating_retention_requires_durable_node_snapshots() {
+        let mut cli = super::Cli::try_parse_from(["nockchain"]).unwrap();
+        let node = "nockchain";
+        assert!(cli.rotating_retention(node, None).unwrap());
+        assert!(cli
+            .rotating_retention(node, Some("rotating".as_ref()))
+            .unwrap());
+        assert!(!cli
+            .rotating_retention(node, Some("archive".as_ref()))
+            .unwrap());
+        for value in ["", "archve"] {
+            assert_eq!(
+                cli.rotating_retention(node, Some(value.as_ref()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(!cli.rotating_retention("wallet", None).unwrap());
+        cli.ephemeral = true;
+        assert!(!cli.rotating_retention(node, None).unwrap());
+        cli.ephemeral = false;
+        cli.disable_fsync = true;
+        assert!(!cli.rotating_retention(node, None).unwrap());
+        cli.disable_fsync = false;
+        for interval in [None, Some(0)] {
+            cli.rotating_snapshot_interval_event_time = interval;
+            assert!(!cli.rotating_retention(node, None).unwrap());
+            assert!(!cli
+                .rotating_retention(node, Some("rotating".as_ref()))
+                .unwrap());
+        }
     }
 
     #[test]
@@ -2717,12 +2777,10 @@ pub async fn setup_<J: Jammer + Send + 'static>(
         cli.rotating_snapshot_interval_event_time = None;
         cli.disable_fsync = true;
     }
-    let rotating_retention = name == "nockchain"
-        && !cli.disable_fsync
-        && cli
-            .normalized_rotating_snapshot_interval_event_time()
-            .is_some()
-        && std::env::var("NOCKCHAIN_EVENT_LOG_RETENTION").as_deref() == Ok("rotating");
+    let rotating_retention = cli.rotating_retention(
+        name,
+        std::env::var_os("NOCKCHAIN_EVENT_LOG_RETENTION").as_deref(),
+    )?;
     durability::set_fsync_disabled(cli.disable_fsync);
     let nock_test_jets_env = std::env::var("NOCK_TEST_JETS").unwrap_or_default();
     let test_jets = parse_test_jets(nock_test_jets_env.as_str());
@@ -2828,6 +2886,9 @@ pub async fn setup_<J: Jammer + Send + 'static>(
     }
     if let Some(interval) = rotating_snapshot_interval_event_time {
         info!("Rotating snapshot interval event time: {:?}", interval);
+        if rotating_retention {
+            info!("Event log retention: rotating");
+        }
     } else {
         info!("Rotating snapshots disabled");
     }
