@@ -102,6 +102,7 @@ pub struct PmaDirectReader {
     alloc_words: u64,
     cache_capacity: usize,
     cache: Vec<CachedPage>,
+    last_slot: usize,
     tick: u64,
 }
 
@@ -131,6 +132,7 @@ impl PmaDirectReader {
             alloc_words,
             cache_capacity,
             cache: Vec::with_capacity(cache_capacity),
+            last_slot: 0,
             tick: 0,
         })
     }
@@ -173,8 +175,22 @@ impl PmaDirectReader {
         Ok(u64::from_ne_bytes(bytes))
     }
 
+    #[inline]
     fn ensure_page(&mut self, index: u64) -> Result<usize, PmaDirectJamError> {
         self.tick = self.tick.wrapping_add(1);
+        // A cell's head and tail, and often the next cell, share a page.
+        // Check the slot's tag even on a hit: eviction can reuse the buffer.
+        if let Some(page) = self.cache.get_mut(self.last_slot) {
+            if page.index == index {
+                page.last_used = self.tick;
+                return Ok(self.last_slot);
+            }
+        }
+        self.last_slot = self.find_or_load_page(index)?;
+        Ok(self.last_slot)
+    }
+
+    fn find_or_load_page(&mut self, index: u64) -> Result<usize, PmaDirectJamError> {
         if let Some((idx, entry)) = self
             .cache
             .iter_mut()
@@ -206,7 +222,13 @@ impl PmaDirectReader {
         };
 
         let data = self.cache[slot].data.as_mut_slice();
-        Self::read_page(&self.file, self.page_size, self.data_words, index, data)?;
+        if let Err(err) = Self::read_page(&self.file, self.page_size, self.data_words, index, data)
+        {
+            // Neither the previous nor the requested page is valid after a
+            // failed fill. Don't expose stale or partial bytes on a later hit.
+            self.cache.swap_remove(slot);
+            return Err(err);
+        }
         Ok(slot)
     }
 
@@ -403,4 +425,62 @@ fn open_direct_file(path: &Path, require_direct_io: bool) -> Result<File, PmaDir
     }
 
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    #[test]
+    fn cells_cross_pages_and_survive_slot_reuse() -> Result<(), PmaDirectJamError> {
+        let words = (page_size()? / 8) as u64;
+        let mut file = NamedTempFile::new()?;
+        let bytes: Vec<_> = (0..3 * words).flat_map(u64::to_ne_bytes).collect();
+        file.write_all(&bytes)?;
+        for cache_pages in [1, 2] {
+            let mut reader = PmaDirectReader::from_path(
+                file.path(),
+                3 * words,
+                3 * words,
+                PmaDirectJamConfig {
+                    cache_pages,
+                    require_direct_io: false,
+                },
+            )?;
+            for offset in [0, words - 2, words, 0, 2 * words, words, 2 * words - 2, 0] {
+                assert_eq!(reader.read_cell(offset)?, (offset + 1, offset + 2));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_page_fill_does_not_cache_evicted_bytes() -> Result<(), PmaDirectJamError> {
+        let words = (page_size()? / 8) as u64;
+        let mut file = NamedTempFile::new()?;
+        file.write_all(&42u64.to_ne_bytes())?;
+        file.as_file().set_len(words * 8)?;
+        let mut reader = PmaDirectReader::from_path(
+            file.path(),
+            2 * words,
+            2 * words,
+            PmaDirectJamConfig {
+                cache_pages: 1,
+                require_direct_io: false,
+            },
+        )?;
+        assert_eq!(reader.read_u64(0)?, 42);
+        for _ in 0..2 {
+            assert!(matches!(
+                reader.read_u64(words),
+                Err(PmaDirectJamError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
+        assert_eq!(reader.read_u64(0)?, 42);
+        Ok(())
+    }
 }

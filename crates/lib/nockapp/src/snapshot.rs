@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -514,12 +514,20 @@ pub(crate) fn retain_replay_suffix(
     {
         return Ok(());
     }
-    let verified = verify_snapshot(
+    let verify_start = Instant::now();
+    let verification = verify_snapshot(
         Path::new(&older.manifest_path),
         Path::new(&older.pma_path),
         SnapshotVerifyMode::Full,
-    )?
-    .manifest;
+    );
+    debug!(
+        event_num = newest.event_num,
+        older_event_num = older.event_num,
+        verified = verification.is_ok(),
+        elapsed_ms = duration_ms(verify_start.elapsed()),
+        "snapshot verify older stage done"
+    );
+    let verified = verification?.manifest;
     if verified.kind != SnapshotKind::Rotating
         || verified.event_num != older.event_num
         || verified.timestamp_tag != older.timestamp_tag
@@ -527,7 +535,14 @@ pub(crate) fn retain_replay_suffix(
     {
         return Ok(());
     }
+    let retain_start = Instant::now();
     log.retain_after_rotation(older.event_num, newest.event_num)?;
+    debug!(
+        event_num = newest.event_num,
+        older_event_num = older.event_num,
+        elapsed_ms = duration_ms(retain_start.elapsed()),
+        "snapshot retain replay suffix done"
+    );
     Ok(())
 }
 
@@ -573,6 +588,7 @@ pub(crate) fn restore_verified_snapshot(
         Path::new(&record.pma_path),
         &tmp_path,
         metadata.alloc_words..metadata.data_words,
+        SnapshotCopy::Restore,
     )?;
     replace_file(&tmp_path, operative_pma_path)?;
     Ok(verification.manifest)
@@ -642,38 +658,60 @@ fn create_ready_snapshot(
     let tmp_snapshot_pma_path = pma_dir.join(format!("{file_stem}.pma.tmp"));
     let created_at_ms = current_time_ms()?;
 
+    let sync_start = Instant::now();
     pma.sync_used_data()?;
     pma.sync_trailer()?;
     durability::sync_path_data(pma.path(), "snapshot_source_pma_fdatasync")?;
+    debug!(
+        event_num,
+        elapsed_ms = duration_ms(sync_start.elapsed()),
+        "snapshot source sync done"
+    );
 
     let copy_start = Instant::now();
     let alloc_words = pma.alloc_offset_words();
     let pma_words = u64::try_from(pma.size_words()).expect("PMA size exceeds u64");
-    copy_snapshot_file(
+    let used_bytes = alloc_words
+        .checked_bytes()
+        .expect("PMA alloc offset exceeds u64 byte range");
+    let copied_hash = copy_snapshot_file(
         pma.path(),
         &tmp_snapshot_pma_path,
         alloc_words.words()..pma_words,
+        SnapshotCopy::Build,
     )?;
     debug!(
         event_num,
         src = ?pma.path(),
         dst = ?tmp_snapshot_pma_path,
+        len_bytes = used_bytes,
+        hashed_during_copy = copied_hash.is_some(),
         elapsed_ms = duration_ms(copy_start.elapsed()),
         "snapshot file copy done"
     );
+    let publish_start = Instant::now();
     replace_file(&tmp_snapshot_pma_path, &snapshot_pma_path)?;
-    let hash_start = Instant::now();
-    let used_bytes = alloc_words
-        .checked_bytes()
-        .expect("PMA alloc offset exceeds u64 byte range");
-    let used_blake3 = Hash::from_bytes(hash_file_prefix(&snapshot_pma_path, used_bytes)?);
     debug!(
         event_num,
-        path = ?snapshot_pma_path,
-        len_bytes = used_bytes,
-        elapsed_ms = duration_ms(hash_start.elapsed()),
-        "snapshot used-range hash done"
+        elapsed_ms = duration_ms(publish_start.elapsed()),
+        "snapshot PMA rename and directory sync done"
     );
+    let used_blake3 = if let Some(hash) = copied_hash {
+        hash
+    } else {
+        // Filesystem copies (including macOS clones) don't expose the byte stream.
+        let hash_start = Instant::now();
+        let hash = Hash::from_bytes(hash_file_prefix(&snapshot_pma_path, used_bytes)?);
+        debug!(
+            event_num,
+            path = ?snapshot_pma_path,
+            len_bytes = used_bytes,
+            elapsed_ms = duration_ms(hash_start.elapsed()),
+            "snapshot used-range hash done"
+        );
+        hash
+    };
+    let manifest_start = Instant::now();
     let manifest = SnapshotManifest::new(
         kind,
         timestamp_tag.clone(),
@@ -688,6 +726,11 @@ fn create_ready_snapshot(
         created_at_ms,
     )?;
     manifest.write_to_path(&snapshot_manifest_path)?;
+    debug!(
+        event_num,
+        elapsed_ms = duration_ms(manifest_start.elapsed()),
+        "snapshot manifest write done"
+    );
 
     let verify_start = Instant::now();
     if let Err(err) = verify_snapshot(
@@ -707,6 +750,7 @@ fn create_ready_snapshot(
         "snapshot verify build stage done"
     );
 
+    let ready_start = Instant::now();
     event_log.insert_ready_snapshot(&ReadySnapshotRecord {
         snapshot_id: 0,
         kind: snapshot_kind_name(kind).to_string(),
@@ -723,6 +767,11 @@ fn create_ready_snapshot(
         base_snapshot_id,
         timestamp_tag,
     })?;
+    debug!(
+        event_num,
+        elapsed_ms = duration_ms(ready_start.elapsed()),
+        "snapshot ready record insert done"
+    );
     Ok(manifest)
 }
 
@@ -979,39 +1028,64 @@ fn to_hash_bytes(hash: Hash) -> HashBytes {
 }
 
 fn hash_file_prefix(path: &Path, len_bytes: u64) -> Result<HashBytes, io::Error> {
-    let mut file = File::open(path)?;
+    hash_prefix(&mut File::open(path)?, len_bytes, None).map(to_hash_bytes)
+}
+
+// Hash exactly the allocated bytes. For a sparse build, hash the bytes sent to
+// the writer; Full verification still rereads the published file independently.
+fn hash_prefix(input: &mut File, len_bytes: u64, mut copy: Option<&mut File>) -> io::Result<Hash> {
     let mut hasher = Hasher::new();
     let mut remaining = len_bytes;
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; len_bytes.min(128 * 1024) as usize];
     while remaining > 0 {
         let read_len = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..read_len])?;
-        hasher.update(&buf[..read_len]);
+        let chunk = &mut buf[..read_len];
+        input.read_exact(chunk)?;
+        hasher.update(chunk);
+        if let Some(output) = &mut copy {
+            output.write_all(chunk)?;
+        }
         remaining -= read_len as u64;
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok(hasher.finalize())
 }
 
 fn sync_parent_dir(path: &Path) -> Result<(), io::Error> {
     durability::sync_parent_dir(path, "snapshot_parent_dir_fsync")
 }
 
-fn copy_snapshot_file(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result<()> {
+enum SnapshotCopy {
+    Build,
+    Restore,
+}
+
+fn copy_snapshot_file(
+    src: &Path,
+    dst: &Path,
+    free_words: Range<u64>,
+    purpose: SnapshotCopy,
+) -> io::Result<Option<Hash>> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     // Keep std's copy-on-write clone on macOS. On filesystems that materialize
     // holes during a whole-file copy, don't write the PMA's unused capacity.
-    let file = if cfg!(target_os = "macos") || free_words.is_empty() {
+    let (file, copied_hash) = if cfg!(target_os = "macos") || free_words.is_empty() {
         fs::copy(src, dst)?;
-        File::open(dst)?
+        (File::open(dst)?, None)
     } else {
-        copy_sparse_pma(src, dst, free_words)?
+        copy_sparse_pma(src, dst, free_words, purpose)?
     };
-    durability::sync_all(&file, "snapshot_file_fsync", Some(dst))
+    durability::sync_all(&file, "snapshot_file_fsync", Some(dst))?;
+    Ok(copied_hash)
 }
 
-fn copy_sparse_pma(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result<File> {
+fn copy_sparse_pma(
+    src: &Path,
+    dst: &Path,
+    free_words: Range<u64>,
+    purpose: SnapshotCopy,
+) -> io::Result<(File, Option<Hash>)> {
     let bytes = |words| {
         PmaOffsetWords::from_words(words)
             .checked_bytes()
@@ -1034,9 +1108,16 @@ fn copy_sparse_pma(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result
     }
     let mut output = options.write(true).create(true).truncate(true).open(dst)?;
     output.set_permissions(metadata.permissions())?;
-    if io::copy(&mut (&mut input).take(used_bytes), &mut output)? != used_bytes {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
+    let copied_hash = match purpose {
+        SnapshotCopy::Build => Some(hash_prefix(&mut input, used_bytes, Some(&mut output))?),
+        SnapshotCopy::Restore => {
+            // The source has already been verified. Keep the kernel copy path.
+            if io::copy(&mut (&mut input).take(used_bytes), &mut output)? != used_bytes {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            None
+        }
+    };
     // Preserve the original capacity, trailer (including the reservation), and
     // logical file length. The bump allocator owns only the prefix above.
     input.seek(SeekFrom::Start(trailer_start))?;
@@ -1044,7 +1125,7 @@ fn copy_sparse_pma(src: &Path, dst: &Path, free_words: Range<u64>) -> io::Result
     if io::copy(&mut input, &mut output)? != metadata.len() - trailer_start {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(output)
+    Ok((output, copied_hash))
 }
 
 fn replace_file(src: &Path, dst: &Path) -> Result<(), io::Error> {
@@ -1232,7 +1313,6 @@ fn mat_cell(writer: &mut StructureBitWriter) -> Result<(), PmaDirectJamError> {
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
-    use std::io::Write;
     use std::path::PathBuf;
 
     use nockvm::jets::cold::Cold;
@@ -1320,9 +1400,40 @@ mod tests {
         overwrite_u64(&dst, manifest.pma_words - 1, u64::MAX);
 
         let free_words = manifest.alloc_words..manifest.pma_words;
-        copy_sparse_pma(&src, &dst, free_words).expect("sparse copy");
+        let (_, copied_hash) =
+            copy_sparse_pma(&src, &dst, free_words.clone(), SnapshotCopy::Build).expect("build");
+        let prefix = &expected[..manifest.alloc_words as usize * 8];
+        assert_eq!(copied_hash, Some(blake3::hash(prefix)));
         assert_eq!(fs::read(&dst).expect("copied PMA"), expected);
         verify_snapshot(&manifest_path, &dst, SnapshotVerifyMode::Full).expect("verify copy");
+
+        let restored = sandbox.path().join("restored.pma");
+        copy_sparse_pma(&dst, &restored, free_words, SnapshotCopy::Restore).expect("restore");
+        assert_eq!(fs::read(restored).expect("restored PMA"), expected);
+    }
+
+    #[test]
+    fn copied_digest_covers_partial_final_chunk_and_excludes_gap_and_trailer() -> io::Result<()> {
+        let tmp = TempDir::new()?;
+        let src = tmp.path().join("source.pma");
+        let dst = tmp.path().join("copy.pma");
+        let used = 256 * 1024 + 24;
+        let mut bytes = vec![3u8; used + 4096 + 64];
+        bytes[used - 1] = 9;
+        bytes[used..].fill(7);
+        fs::write(&src, &bytes)?;
+        let free_words = (used / 8) as u64..((used + 4096) / 8) as u64;
+        let (_, digest) = copy_sparse_pma(&src, &dst, free_words, SnapshotCopy::Build)?;
+        let expected = blake3::hash(&bytes[..used]);
+        assert_eq!(digest, Some(expected));
+        assert_eq!(hash_file_prefix(&dst, used as u64)?, *expected.as_bytes());
+        assert_eq!(
+            hash_file_prefix(&dst, bytes.len() as u64 + 1)
+                .expect_err("a truncated prefix cannot be hashed")
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -1341,7 +1452,7 @@ mod tests {
         source.write_all(&[3; 64])?;
         source.sync_all()?;
 
-        copy_snapshot_file(&src, &dst, used / 8..capacity / 8)?;
+        copy_snapshot_file(&src, &dst, used / 8..capacity / 8, SnapshotCopy::Build)?;
         let meta = fs::metadata(&dst)?;
         assert_eq!(meta.len(), capacity + 64);
         // Allow block rounding and extent metadata on the guest filesystem.
@@ -1406,6 +1517,100 @@ mod tests {
         assert_eq!(reopened.alloc_offset_words().words(), original.alloc_words);
         assert_eq!(reopened.size_words() as u64, original.pma_words);
         assert_eq!(reopened.reserved_words(), reserved_words);
+    }
+
+    fn exercise_rotation_pair(cells: usize, corrupt_older: bool) {
+        let mut fixture = TestPmaStack::with_words(4 * cells, 4 * cells);
+        let mut log = EventLog::open(EventLogConfig {
+            path: fixture.sandbox_path().join("events.db"),
+            rotating_retention: true,
+        })
+        .expect("open event log");
+        let (stack, pma) = fixture.stack_pma_mut();
+        let mut root = D(0);
+        for i in 1..=cells {
+            root = T(stack, &[D(i as u64), root]);
+        }
+        let interval = Duration::from_secs(1);
+        for event_num in 1..=2 {
+            root = T(stack, &[D(event_num), root]);
+            // SAFETY: all nodes belong to this fixture's stack and installed PMA.
+            let raw = unsafe {
+                root.copy_to_pma(stack, pma);
+                root.as_raw()
+            };
+            log.append_event(&crate::event_log::EventLogEntry {
+                event_num,
+                job_jam: vec![event_num as u8],
+                wire_source: "sys".into(),
+                wire_version: 1,
+                wire_tags_json: "[]".into(),
+                cause_hash: vec![3; OUT_LEN],
+                job_hash: vec![4; OUT_LEN],
+                event_processing_duration: interval,
+                created_at_ms: event_num as i64,
+            })
+            .expect("append event");
+            let start = Instant::now();
+            let status = maybe_create_rotating_snapshot(
+                &mut log,
+                pma,
+                blake3::hash(b"kernel"),
+                event_num,
+                raw,
+                PmaOffsetWords::from_words(0),
+                interval,
+                Some(interval),
+            )
+            .expect("build snapshot");
+            let elapsed = start.elapsed();
+            if !corrupt_older {
+                println!(
+                    "rotation={event_num} elapsed_ms={:.3}",
+                    duration_ms(elapsed)
+                );
+            }
+            if event_num == 2 && corrupt_older {
+                assert!(matches!(
+                    status,
+                    RotatingSnapshotBuildStatus::CreatedWithCleanupError(
+                        SnapshotBuildError::Verify(SnapshotVerifyError::UsedHashMismatch { .. })
+                    )
+                ));
+            } else {
+                assert!(matches!(status, RotatingSnapshotBuildStatus::Created));
+            }
+            if event_num == 1 && corrupt_older {
+                let older = log.ready_rotating_snapshots().expect("older image");
+                // Change the final direct atom to another valid atom. A graph
+                // walk alone, or reusing the first rotation's digest, misses it.
+                overwrite_u64(
+                    Path::new(&older[0].pma_path),
+                    pma.alloc_offset_words().words() - 1,
+                    1,
+                );
+            }
+        }
+        let floor = log.replay_floor().expect("replay floor");
+        assert_eq!(floor, if corrupt_older { 0 } else { 1 });
+        assert!(log.covers_suffix(floor, 2).expect("replay suffix"));
+    }
+
+    #[test]
+    fn corrupt_older_pma_preserves_replay_suffix() {
+        exercise_rotation_pair(1 << 14, true);
+    }
+
+    #[test]
+    #[ignore = "benchmark harness"]
+    fn rotating_snapshot_stage_bench() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_ansi(false)
+            .with_test_writer()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        exercise_rotation_pair(1 << 19, false);
     }
 
     #[test]
