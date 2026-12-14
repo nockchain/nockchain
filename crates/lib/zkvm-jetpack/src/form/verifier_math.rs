@@ -4,7 +4,7 @@ use num_traits::Pow;
 
 use crate::form::belt::{based_check, Belt};
 use crate::form::felt::{fadd_, finv_, fmul_, fpow_, fscal_, fsub_, Felt};
-use crate::form::math::prover::ProcessedDegrees;
+use crate::form::math::prover::{PolyWithDegreeFudges, ProcessedDegrees};
 use crate::form::poly::{BPolySlice, FPolySlice};
 use crate::form::proof::{CountMap, MPMegaSlice, MPUltraSlice};
 
@@ -35,6 +35,7 @@ fn felt_power(value: &Felt, exponent: u64) -> Felt {
 // Eight KiB, local to one polynomial and its fixed args/dependencies. The
 // high byte of the Fibonacci hash selects a slot, never proves a match.
 const PRODUCT_SLOTS: usize = 256;
+const REUSE_THRESHOLD: usize = 1_024;
 
 #[inline]
 fn product_slot(key: u64) -> usize {
@@ -49,7 +50,7 @@ fn mpeval_mega_felt(
     dyns: &[Belt],
     deps: &[Felt],
 ) -> Result<Felt, JetErr> {
-    if mp_mega.iter().size_hint().0 >= 1_024 {
+    if mp_mega.iter().size_hint().0 >= REUSE_THRESHOLD {
         mpeval_mega_felt_inner::<true>(mp_mega, args, chals, dyns, deps)
     } else {
         mpeval_mega_felt_inner::<false>(mp_mega, args, chals, dyns, deps)
@@ -64,25 +65,27 @@ fn mpeval_mega_felt_inner<const REUSE: bool>(
     dyns: &[Belt],
     deps: &[Felt],
 ) -> Result<Felt, JetErr> {
-    eval_mega_terms::<REUSE>(mp_mega.iter(), args, chals, dyns, deps, Felt::zero())
+    let terms = mp_mega.iter().map(|(key, coeff)| (key, [coeff]));
+    let [sum] = eval_mega_terms::<REUSE, 1>(terms, args, chals, dyns, deps, [Felt::zero()])?;
+    Ok(sum)
 }
 
-fn eval_mega_terms<'a, const REUSE: bool>(
-    mut terms: impl Iterator<Item = (&'a [Belt], Belt)>,
+fn eval_mega_terms<'a, const REUSE: bool, const N: usize>(
+    mut terms: impl Iterator<Item = (&'a [Belt], [Belt; N])>,
     args: &[Felt],
     chals: &[Belt],
     dyns: &[Belt],
     deps: &[Felt],
-    mut acc: Felt,
-) -> Result<Felt, JetErr> {
+    mut acc: [Felt; N],
+) -> Result<[Felt; N], JetErr> {
     use crate::form::proof::ConstraintMegaTyp::*;
 
     // Sorted terms can repeat the same extension factors far apart, with
     // different coefficients and intervening base-field factors.
     let mut products = [(0u64, Felt::zero()); PRODUCT_SLOTS];
     let mut cold_terms = 0;
-    for (megas, coefficient) in terms.by_ref() {
-        if coefficient.is_zero() {
+    for (megas, coefficients) in terms.by_ref() {
+        if coefficients.iter().all(|c| c.is_zero()) {
             continue;
         }
         if REUSE {
@@ -90,7 +93,7 @@ fn eval_mega_terms<'a, const REUSE: bool>(
         }
         // Keep the coefficient, challenges and dynamics in the base field.
         // The first extension factor initializes the product without a multiply.
-        let mut scalar = coefficient;
+        let mut scalars = coefficients;
         let mut product: Option<Felt> = None;
         let mut key = 0u64;
         for encoded in megas {
@@ -108,11 +111,13 @@ fn eval_mega_terms<'a, const REUSE: bool>(
                         2 => value * value,
                         _ => value.pow(exp),
                     };
-                    scalar = if scalar.is_one() {
-                        power
-                    } else {
-                        scalar * power
-                    };
+                    for scalar in &mut scalars {
+                        *scalar = if scalar.is_one() {
+                            power
+                        } else {
+                            *scalar * power
+                        };
+                    }
                 }
                 VAR | COM => {
                     let inputs = if mega.typ == VAR { args } else { deps };
@@ -148,21 +153,69 @@ fn eval_mega_terms<'a, const REUSE: bool>(
                 }
             }
         }
-        let term = match product {
-            Some(value) if scalar.is_one() => value,
-            Some(value) => fscal_(&scalar, &value),
-            None if based_check(scalar.0) => Felt::lift(scalar),
-            // A raw constant still needs the original product's reduction.
-            None => Felt::lift(scalar * Belt::one()),
-        };
-        acc = acc + term;
+        for i in 0..N {
+            if N > 1 && coefficients[i].is_zero() {
+                continue;
+            }
+            let scalar = scalars[i];
+            let term = match product {
+                Some(value) if scalar.is_one() => value,
+                Some(value) => fscal_(&scalar, &value),
+                None if based_check(scalar.0) => Felt::lift(scalar),
+                // A raw constant still needs the original product's reduction.
+                None => Felt::lift(scalar * Belt::one()),
+            };
+            acc[i] = acc[i] + term;
+        }
         // Stop probing after a sustained run without useful reuse. Carry
         // the running sum into the ordinary loop, not a separate suffix sum.
         if REUSE && cold_terms == 128 {
-            return eval_mega_terms::<false>(terms, args, chals, dyns, deps, acc);
+            return eval_mega_terms::<false, N>(terms, args, chals, dyns, deps, acc);
         }
     }
     Ok(acc)
+}
+
+// The three extra constraints share a long sorted prefix of monomials, not
+// their coefficients. Decode each common key once with the same inputs and
+// no dependencies. At the first difference resume each independent sum at
+// that exact row, including the mismatching key.
+fn eval_shared_megas(
+    group: &[PolyWithDegreeFudges<'_>; 3],
+    args: &[Felt],
+    chals: &[Belt],
+    dyns: &[Belt],
+) -> Result<Option<[Felt; 3]>, JetErr> {
+    let [Some(a), Some(b), Some(c)] = group.each_ref().map(|constraint| match constraint.poly {
+        MPUltraSlice::Mega(map)
+            if constraint.degrees.len() == 1 && map.iter().size_hint().0 >= REUSE_THRESHOLD =>
+        {
+            Some(map)
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let same = |x: &[Belt], y: &[Belt]| std::ptr::eq(x, y) || x == y;
+    let mut consumed = 0;
+    let common =
+        a.iter()
+            .zip(b.iter())
+            .zip(c.iter())
+            .map_while(|(((key, x), (second, y)), (third, z))| {
+                if !same(key, second) || !same(key, third) {
+                    return None;
+                }
+                consumed += 1;
+                Some((key, [x, y, z]))
+            });
+    let mut sums = eval_mega_terms::<true, 3>(common, args, chals, dyns, &[], [Felt::zero(); 3])?;
+    for (sum, map) in sums.iter_mut().zip([a, b, c]) {
+        let rest = map.iter().skip(consumed).map(|(key, coeff)| (key, [coeff]));
+        let [value] = eval_mega_terms::<true, 1>(rest, args, chals, dyns, &[], [*sum])?;
+        *sum = value;
+    }
+    Ok(Some(sums))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,7 +317,7 @@ pub fn eval_composition_poly_with_degrees(
 }
 
 fn evaluate_constraints(
-    constraints: &[crate::form::math::prover::PolyWithDegreeFudges<'_>],
+    mut constraints: &[PolyWithDegreeFudges<'_>],
     dyns: &BPolySlice<'_>,
     evals: &[Felt],
     weights: &[Belt],
@@ -276,26 +329,41 @@ fn evaluate_constraints(
     let mut idx = 0;
     let mut previous_power = None;
 
-    for constraint in constraints {
-        let evaled = mpeval_ultra_felt(constraint.poly, evals, challenges, dyns.0)?;
-        for (deg, eval) in constraint.degrees.iter().zip(evaled.iter()) {
-            let alpha = *weights.get(2 * idx).ok_or(BAIL_FAIL)?;
-            let beta = *weights.get(2 * idx + 1).ok_or(BAIL_FAIL)?;
+    let mut accumulate = |deg: u64, eval: Felt| -> Result<(), JetErr> {
+        let alpha = *weights.get(2 * idx).ok_or(BAIL_FAIL)?;
+        let beta = *weights.get(2 * idx + 1).ok_or(BAIL_FAIL)?;
 
-            let degree_factor = match previous_power {
-                Some((previous, factor)) if previous == *deg => factor,
-                _ => {
-                    let factor = felt_power(deep_challenge, fri_degree_bound - deg);
-                    previous_power = Some((*deg, factor));
-                    factor
+        let degree_factor = match previous_power {
+            Some((previous, factor)) if previous == deg => factor,
+            _ => {
+                let factor = felt_power(deep_challenge, fri_degree_bound - deg);
+                previous_power = Some((deg, factor));
+                factor
+            }
+        };
+        let mut weight_factor = fscal_(&alpha, &degree_factor);
+        weight_factor[0] = beta + weight_factor[0];
+
+        acc = fadd_(&acc, &fmul_(&eval, &weight_factor));
+        idx += 1;
+        Ok(())
+    };
+
+    while let Some((constraint, rest)) = constraints.split_first() {
+        if let Some((group, tail)) = constraints.split_first_chunk::<3>() {
+            if let Some(values) = eval_shared_megas(group, evals, challenges, dyns.0)? {
+                for (item, value) in group.iter().zip(values) {
+                    accumulate(item.degrees[0], value)?;
                 }
-            };
-            let mut weight_factor = fscal_(&alpha, &degree_factor);
-            weight_factor[0] = beta + weight_factor[0];
-
-            acc = fadd_(&acc, &fmul_(eval, &weight_factor));
-            idx += 1;
+                constraints = tail;
+                continue;
+            }
         }
+        let evaled = mpeval_ultra_felt(constraint.poly, evals, challenges, dyns.0)?;
+        for (&deg, eval) in constraint.degrees.iter().zip(evaled) {
+            accumulate(deg, eval)?;
+        }
+        constraints = rest;
     }
 
     Ok(acc)
@@ -726,6 +794,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_megas_validate_active_lanes_and_resume_at_the_first_difference() {
+        use ConstraintMegaTyp::*;
+
+        let x = term(VAR, 0, 1);
+        let r = term(RND, 0, 2);
+        let mut maps = [0, 1, 2].map(|lane| {
+            MPMega(
+                (0..1024)
+                    .map(|i| {
+                        let key = PolyVec(vec![x, r, term(CON, i, 1)]);
+                        let coeff = if i % 3 == lane { 0 } else { i + lane + 1 };
+                        (key, Belt(coeff))
+                    })
+                    .collect(),
+            )
+        });
+        let args = [Felt::from([2, 3, 5]), Felt::from([7, 11, 13])];
+        let evaluate = |maps: &[MPMega; 3]| {
+            let polys = maps.each_ref().map(|m| MPUltraSlice::Mega(m.to_slice()));
+            let group = std::array::from_fn(|i| PolyWithDegreeFudges {
+                poly: &polys[i],
+                degrees: vec![i as u64],
+            });
+            eval_shared_megas(&group, &args, &[Belt(17)], &[])
+        };
+        let check = |maps: &[MPMega; 3]| {
+            let expected = maps.each_ref().map(|map| {
+                mpeval_mega_felt_inner::<false>(&map.to_slice(), &args, &[Belt(17)], &[], &[])
+                    .expect("independent evaluation")
+            });
+            assert_eq!(evaluate(maps).expect("valid group"), Some(expected));
+        };
+        // An invalid term with only zero coefficients is never decoded.
+        for map in &mut maps {
+            map.0.insert(PolyVec(vec![Belt(7)]), Belt::zero());
+        }
+        check(&maps);
+        maps[2].0.insert(PolyVec(vec![Belt(7)]), Belt::one());
+        assert_bail_fail(evaluate(&maps));
+        maps[2].0.insert(PolyVec(vec![Belt(7)]), Belt::zero());
+        maps[1]
+            .0
+            .insert(PolyVec(vec![x, r, term(CON, 511, 1), x]), Belt(3));
+        maps[2].0.insert(PolyVec(vec![term(VAR, 1, 1)]), Belt(19));
+        check(&maps);
+        maps[2].0.insert(PolyVec(vec![term(VAR, 2, 0)]), Belt(1));
+        assert_bail_fail(evaluate(&maps));
+    }
+
     fn check_belt_sum(elem: Belt, eval: Felt, weight: Felt) {
         let elems = [Belt(13), elem, Belt(19)];
         let evals = [Felt::zero(), Felt::from([1, 2, 3]), eval, Felt::one()];
@@ -825,6 +943,62 @@ mod tests {
         let mut normalized = vec![Felt::zero(); MAX_HEIGHT - HEIGHT];
         normalized.extend_from_slice(&shifted_trace);
         assert_eq!(PolyVec(normalized).degree(), MAX_HEIGHT as u32);
+    }
+}
+
+/// Compare a complete extra group with the same maps evaluated independently.
+/// Exclude preprocessing and keep fresh product tables in both measurements.
+#[test]
+#[ignore = "paired release measurement"]
+fn measure_shared_constraint_terms() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::form::preprocess::preprocess_degrees;
+    use crate::form::proof::ProofVersion;
+
+    let degrees = preprocess_degrees(&ProofVersion::V2, &[8, 8]);
+    let group = &degrees.extra.constraints[&0].extra;
+    let args: Vec<_> = (0u64..1024)
+        .map(|i| Felt::from([2 * i + 1, i + 3, i + 7]))
+        .collect();
+    let chals: Vec<_> = (0..1024).map(|i| Belt(i + 37)).collect();
+    let dyns: Vec<_> = (0..1024).map(|i| Belt(i + 101)).collect();
+    let weights = [2, 3, 5, 7, 11, 13].map(Belt);
+    let challenge = Felt::from([17, 19, 23]);
+    let eval = |constraints: &[PolyWithDegreeFudges<'_>], weights: &[Belt]| {
+        evaluate_constraints(
+            black_box(constraints),
+            &nockchain_math::poly::PolySlice(&dyns),
+            &args,
+            weights,
+            &chals,
+            &degrees.extra.fri_degree_bound,
+            &challenge,
+        )
+        .expect("evaluate extra constraints")
+    };
+    let control = || {
+        group.iter().enumerate().fold(Felt::zero(), |acc, (i, c)| {
+            acc + eval(std::slice::from_ref(c), &weights[2 * i..2 * i + 2])
+        })
+    };
+    let grouped = || eval(group, &weights);
+    assert_eq!(group.len(), 3);
+    let expected = control();
+    assert_eq!(grouped(), expected);
+    let mut samples = [[0; 5]; 2];
+    for round in 0..5 {
+        for lane in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let result = if lane == 0 { control() } else { grouped() };
+            samples[lane][round] = start.elapsed().as_nanos();
+            assert_eq!(black_box(result), expected);
+        }
+    }
+    for (name, mut times) in ["independent", "grouped"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!("extra {name} median_ns={} samples_ns={times:?}", times[2]);
     }
 }
 
