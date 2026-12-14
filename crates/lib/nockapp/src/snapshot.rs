@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bincode::{config, Decode, Encode};
 use blake3::{Hash, Hasher, OUT_LEN};
+use nockvm::noun::DIRECT_MAX;
 use nockvm::offset::PmaOffsetWords;
 use nockvm::pma::{
     classify_pma_noun, Pma, PmaDirectJamConfig, PmaDirectJamError, PmaDirectReader,
@@ -16,7 +17,7 @@ use nockvm::pma::{
 };
 use nockvm::serialization::met0_u64_to_usize;
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::event_log::{EventLog, EventLogError, ReadySnapshotRecord};
 use crate::utils::durability;
@@ -339,10 +340,11 @@ pub(crate) fn verify_snapshot(
 
     let stage_start = Instant::now();
     let used_blake3 = hash_file_prefix(pma_path, file_metadata.alloc_words.saturating_mul(8))?;
+    let hash_elapsed = stage_start.elapsed();
     debug!(
         mode = ?mode,
         event_num = manifest.event_num,
-        elapsed_ms = duration_ms(stage_start.elapsed()),
+        elapsed_ms = duration_ms(hash_elapsed),
         "snapshot verify stage done: hash_used_prefix"
     );
     if used_blake3 != manifest.used_blake3 {
@@ -385,6 +387,7 @@ pub(crate) fn verify_snapshot(
         "snapshot verify stage done: validate_cold_offset"
     );
 
+    let structure_start = Instant::now();
     let structure_stats = match (mode, manifest.structure_blake3) {
         (SnapshotVerifyMode::Fast, _) => None,
         (SnapshotVerifyMode::Full, None) => {
@@ -418,9 +421,12 @@ pub(crate) fn verify_snapshot(
         used_blake3,
         structure_stats,
     };
-    debug!(
+    info!(
         mode = ?mode,
         event_num = verification.manifest.event_num,
+        alloc_words = verification.manifest.alloc_words,
+        hash_ms = duration_ms(hash_elapsed),
+        structure_ms = duration_ms(structure_start.elapsed()),
         elapsed_ms = duration_ms(verify_start.elapsed()),
         "snapshot verify done"
     );
@@ -674,19 +680,20 @@ fn create_ready_snapshot(
     let used_bytes = alloc_words
         .checked_bytes()
         .expect("PMA alloc offset exceeds u64 byte range");
-    let copied_hash = copy_snapshot_file(
+    let (copied_hash, file_sync) = copy_snapshot_file(
         pma.path(),
         &tmp_snapshot_pma_path,
         alloc_words.words()..pma_words,
         SnapshotCopy::Build,
     )?;
+    let copy_elapsed = copy_start.elapsed();
     debug!(
         event_num,
         src = ?pma.path(),
         dst = ?tmp_snapshot_pma_path,
         len_bytes = used_bytes,
         hashed_during_copy = copied_hash.is_some(),
-        elapsed_ms = duration_ms(copy_start.elapsed()),
+        elapsed_ms = duration_ms(copy_elapsed),
         "snapshot file copy done"
     );
     let publish_start = Instant::now();
@@ -767,8 +774,13 @@ fn create_ready_snapshot(
         base_snapshot_id,
         timestamp_tag,
     })?;
-    debug!(
+    info!(
         event_num,
+        source_sync_ms = duration_ms(copy_start.duration_since(sync_start)),
+        capture_ms = duration_ms(copy_elapsed.saturating_sub(file_sync)),
+        file_sync_ms = duration_ms(file_sync),
+        rename_hash_manifest_ms = duration_ms(verify_start.duration_since(publish_start)),
+        verify_ms = duration_ms(ready_start.duration_since(verify_start)),
         elapsed_ms = duration_ms(ready_start.elapsed()),
         "snapshot ready record insert done"
     );
@@ -934,12 +946,17 @@ fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), Snapsho
     let mut slots = HashMap::new();
     let mut pages = Vec::new();
     let mut current = (u64::MAX, 0);
-    let mut stack = vec![root];
-    while let Some(raw) = stack.pop() {
+    // Follow a single non-direct child in place. Only a fork needs a
+    // deferred tail; a long left spine of cells ending in atoms needs none.
+    let mut stack = Vec::new();
+    let mut next = Some(root);
+    while let Some(raw) = next.take().or_else(|| stack.pop()) {
         match classify_pma_noun(raw)? {
             PmaRawNounKind::Direct(_) => {}
             PmaRawNounKind::Indirect { offset } => {
-                reader.indirect_atom_bits(offset.words())?;
+                // No bit length is consumed here. The header bounds the entire
+                // extent, and the prefix hash already read the final word.
+                reader.indirect_atom_words(offset.words())?;
             }
             PmaRawNounKind::Cell { offset } => {
                 let word = offset.words();
@@ -959,8 +976,14 @@ fn validate_graph(reader: &mut PmaDirectReader, root: u64) -> Result<(), Snapsho
                 }
                 *slot |= mask;
                 let (head, tail) = reader.read_cell(word)?;
-                stack.push(tail);
-                stack.push(head);
+                if head > DIRECT_MAX {
+                    next = Some(head);
+                    if tail > DIRECT_MAX {
+                        stack.push(tail);
+                    }
+                } else if tail > DIRECT_MAX {
+                    next = Some(tail);
+                }
             }
         }
     }
@@ -1076,7 +1099,7 @@ fn copy_snapshot_file(
     dst: &Path,
     free_words: Range<u64>,
     purpose: SnapshotCopy,
-) -> io::Result<Option<Hash>> {
+) -> io::Result<(Option<Hash>, Duration)> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1088,8 +1111,9 @@ fn copy_snapshot_file(
     } else {
         copy_sparse_pma(src, dst, free_words, purpose)?
     };
+    let sync_start = Instant::now();
     durability::sync_all(&file, "snapshot_file_fsync", Some(dst))?;
-    Ok(copied_hash)
+    Ok((copied_hash, sync_start.elapsed()))
 }
 
 fn copy_sparse_pma(
@@ -1529,6 +1553,62 @@ mod tests {
         assert_eq!(reopened.alloc_offset_words().words(), original.alloc_words);
         assert_eq!(reopened.size_words() as u64, original.pma_words);
         assert_eq!(reopened.reserved_words(), reserved_words);
+    }
+
+    #[test]
+    fn failed_child_validation_leaves_the_previous_rotation_recoverable() {
+        let (sandbox, path, _, original, root) = build_test_snapshot();
+        let PmaRawNounKind::Cell { offset } = classify_pma_noun(root).expect("classify root")
+        else {
+            panic!("expected a cell");
+        };
+        let mut log = EventLog::open(EventLogConfig {
+            path: sandbox.path().join("events.db"),
+            rotating_retention: false,
+        })
+        .expect("open log");
+        let rotate = |log: &mut EventLog, event_num| {
+            let pma = Pma::open(path.clone()).expect("open PMA");
+            maybe_create_rotating_snapshot(
+                log,
+                &pma,
+                Hash::from_bytes(original.ker_hash),
+                event_num,
+                root,
+                original.cold_offset,
+                Duration::from_secs(1),
+                Some(Duration::from_secs(1)),
+            )
+        };
+        let head = offset.words() + 1;
+        let tail = offset.words() + 2;
+        overwrite_u64(&path, head, DIRECT_MAX);
+        overwrite_u64(&path, tail, DIRECT_MAX);
+        assert!(rotate(&mut log, 1).expect("direct leaves").created());
+        let active = log.active_snapshot_id().expect("active image").expect("id");
+
+        // The first non-direct value is a pointer, not a valid PMA offset.
+        // Test each side of a spine, with the other side a direct leaf.
+        for (event, bad_child) in [(2, head), (3, tail)] {
+            overwrite_u64(&path, bad_child, DIRECT_MAX + 1);
+            assert!(matches!(
+                rotate(&mut log, event),
+                Err(SnapshotBuildError::Verify(SnapshotVerifyError::Direct(
+                    PmaDirectJamError::InvalidNoun { .. }
+                )))
+            ));
+            assert_eq!(
+                log.active_snapshot_id().expect("active image"),
+                Some(active)
+            );
+            overwrite_u64(&path, bad_child, DIRECT_MAX);
+        }
+        let ready = log.ready_rotating_snapshots().expect("ready images");
+        assert_eq!(ready.len(), 1);
+        fs::remove_file(&path).expect("lose operative PMA");
+        let recovered = restore_verified_snapshot(&ready[0], &path).expect("restore");
+        assert_eq!(recovered.event_num, 1);
+        assert_eq!(recovered.kernel_root_raw, root);
     }
 
     fn exercise_rotation_pair(cells: usize, corrupt_older: bool) {
