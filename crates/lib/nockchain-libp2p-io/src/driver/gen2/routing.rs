@@ -1,18 +1,21 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
-use nockapp::driver::PokeResult;
+use nockapp::driver::{NativePokeObserver, PokeResult};
+use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
+use nockvm::noun::NounHandle;
+use noun_serde::NounSerdeDecodeExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, trace, warn};
 
 use crate::driver::gen2::*;
 use crate::driver::{Libp2pWire, SwarmAction, SwarmActionDispatcher};
-use crate::messages::NockchainFact;
+use crate::messages::{block_id_from_page, NockchainFact, FACT_POKE_VERSION};
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{BlockSource, P2PState};
 use crate::traffic_cop;
@@ -231,6 +234,67 @@ pub(crate) async fn route_response_fact_with_source_with_dispatcher(
     .await
 }
 
+fn page_digest(page: NounHandle<'_>) -> Option<[u64; 5]> {
+    block_id_from_page(page)
+        .ok()?
+        .noun()
+        .decode(page.space())
+        .ok()
+}
+
+// Borrow the selected page from this poke's effects, before historical
+// gossip suppression. A pending head, a side branch or an Ack is not enough.
+fn selected_head_page(effect: NounHandle<'_>) -> Option<NounHandle<'_>> {
+    let effect = effect.as_cell().ok()?;
+    if !effect.head().eq_bytes(b"gossip") {
+        return None;
+    }
+    let envelope = effect.tail().as_cell().ok()?;
+    let context = envelope.head().as_cell().ok()?;
+    let phase = context.tail().as_cell().ok()?;
+    if !context.head().eq_bytes(b"chain")
+        || !phase.head().eq_bytes(b"new-head")
+        || phase.tail().as_atom().ok()?.as_u64().ok()? != 0
+    {
+        return None;
+    }
+    let fact = envelope.tail().as_cell().ok()?;
+    let payload = fact.tail().as_cell().ok()?;
+    (fact.head().as_atom().ok()?.as_u64().ok()? == FACT_POKE_VERSION
+        && payload.head().eq_bytes(b"heard-block"))
+    .then(|| payload.tail())
+}
+
+fn block_selection_observer(
+    poke: &NounSlab,
+    height: u64,
+) -> Option<((u64, Arc<OnceLock<Instant>>), NativePokeObserver)> {
+    let space = poke.noun_space();
+    let fact = unsafe { *poke.root() }.in_space(&space).as_cell().ok()?;
+    let payload = fact.tail().as_cell().ok()?.tail().as_cell().ok()?;
+    let digest = page_digest(payload.tail())?;
+    let selection = Arc::new(OnceLock::new());
+    let confirmed = Arc::clone(&selection);
+    let observer =
+        NativePokeObserver::new(traffic_cop::observation_time_us, move |_, _, result| {
+            let Ok(effects) = result else { return };
+            let space = effects.noun_space();
+            let mut list = unsafe { *effects.root() }.in_space(&space);
+            while let Ok(cell) = list.as_cell() {
+                list = cell.tail();
+                if let Some(page) = selected_head_page(cell.head()) {
+                    if page_digest(page) == Some(digest)
+                        && super::frontier::block_height_from_page_noun(page).ok() == Some(height)
+                    {
+                        let _ = confirmed.set(Instant::now());
+                        break;
+                    }
+                }
+            }
+        });
+    Some(((height, selection), observer))
+}
+
 /// Route a fact already admitted at the current frontier. An exclusive loan
 /// keeps the original Send-only noun slab available if routing is cancelled.
 pub(crate) async fn route_ready_response_fact_with_dispatcher(
@@ -293,6 +357,9 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
     } else {
         false
     };
+    let (selection, observer) = received_block_height
+        .and_then(|height| block_selection_observer(response.fact_poke(), height))
+        .unzip();
     let dispatch_lifetime = RouteDispatchLifetime(Arc::new(RouteDispatchState {
         active: AtomicBool::new(true),
         processing_started: AtomicBool::new(false),
@@ -323,6 +390,11 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
             &response_gate_for_enable, &mut state_guard, &metrics_arc, allow_seen_block_replay,
         );
         if should_process {
+            if let (Some((height, selection)), ResponseProcessingGate::HeardBlock(block_id)) =
+                (selection, &response_gate_for_enable)
+            {
+                state_guard.watch_direct_block_selection(peer, block_id, height, selection);
+            }
             dispatch_for_enable
                 .processing_started
                 .store(true, Ordering::Relaxed);
@@ -341,7 +413,7 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
     *retirement = Some(timing_rx);
     let route_started = Instant::now();
     let poke_result = traffic
-        .poke_high_priority(wire, poke_slab, enable, Some(timing))
+        .poke_high_priority_observed(wire, poke_slab, enable, Some(timing), observer)
         .await;
     // Timing channel drop is not a task-level error: the traffic cop may
     // have gated the poke before dispatch, in which case `poke_result` is

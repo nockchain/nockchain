@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::PeerId;
-use nockapp::driver::{IOAction, NockAppHandle, PokeResult};
+use nockapp::driver::{IOAction, NativePokeObserver, NockAppHandle, PokeResult};
 use nockapp::noun::slab::NounSlab;
 use nockapp::wire::{Wire, WireRepr};
 use nockapp::NockAppError;
@@ -89,6 +89,7 @@ struct TrafficCopPoke {
     wire: WireRepr,
     cause: NounSlab,
     timing: Option<oneshot::Sender<Duration>>,
+    observer: Option<NativePokeObserver>,
     enable: Pin<Box<dyn Future<Output = bool> + Send>>,
     result: oneshot::Sender<Result<PokeResult, NockAppError>>,
 }
@@ -228,6 +229,18 @@ impl TrafficCop {
         enable: Pin<Box<dyn Future<Output = bool> + Send>>,
         timing: Option<oneshot::Sender<std::time::Duration>>,
     ) -> Result<PokeResult, NockAppError> {
+        self.poke_high_priority_observed(wire, cause, enable, timing, None)
+            .await
+    }
+
+    pub(crate) async fn poke_high_priority_observed(
+        &self,
+        wire: HighPriorityWire,
+        cause: NounSlab,
+        enable: Pin<Box<dyn Future<Output = bool> + Send>>,
+        timing: Option<oneshot::Sender<Duration>>,
+        observer: Option<NativePokeObserver>,
+    ) -> Result<PokeResult, NockAppError> {
         let (result_tx, result_rx) = oneshot::channel();
         let queued_at = Instant::now();
         let action = |wire| TrafficCopPoke {
@@ -235,6 +248,7 @@ impl TrafficCop {
             wire,
             cause,
             timing,
+            observer,
             enable,
             result: result_tx,
         };
@@ -294,6 +308,7 @@ impl TrafficCop {
             wire,
             cause,
             timing,
+            observer: None,
             enable,
             result: result_tx,
         });
@@ -496,6 +511,7 @@ async fn process_poke(
         wire,
         cause,
         timing,
+        observer,
         enable,
         result,
     }: TrafficCopPoke,
@@ -548,7 +564,10 @@ async fn process_poke(
     }
 
     // No wall-clock timeout: slow consensus validation runs to completion.
-    let res = handle.poke(wire, cause).await;
+    let res = match observer {
+        Some(observer) => handle.poke_observed(wire, cause, observer).await,
+        None => handle.poke(wire, cause).await,
+    };
     last_poke_completed_at.store(unix_now(), Ordering::Relaxed);
     let outcome = match &res {
         Ok(PokeResult::Ack) => "ack",
@@ -646,6 +665,7 @@ mod tests {
                 wire: SystemWire.to_wire(),
                 cause: slab(value),
                 timing: None,
+                observer: None,
                 enable: Box::pin(async { true }),
                 result,
             },

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use libp2p::core::ConnectedPoint;
@@ -194,6 +194,23 @@ struct PeerRequestHealth {
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
     last_chain_progress: Option<Instant>,
+    direct_selection: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl PeerRequestHealth {
+    fn latest_progress(&self) -> Option<Instant> {
+        self.last_chain_progress.max(
+            self.direct_selection
+                .as_deref()
+                .and_then(OnceLock::get)
+                .copied(),
+        )
+    }
+
+    fn supplied_recent_progress(&self, now: Instant) -> bool {
+        self.latest_progress()
+            .is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
+    }
 }
 
 #[derive(Default)]
@@ -1174,9 +1191,10 @@ impl P2PState {
                     matches!(protocol, libp2p::multiaddr::Protocol::P2p(expected) if expected == *peer)
                 }) || self.outbound_connection_matches_address(*id, peer, configured)
             });
-            let useful = self.peer_request_health.get(peer).is_some_and(|health| {
-                health.last_chain_progress.is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
-            });
+            let useful = self
+                .peer_request_health
+                .get(peer)
+                .is_some_and(|health| health.supplied_recent_progress(now));
             (!protected && !useful).then_some(*id)
         })
     }
@@ -1468,11 +1486,10 @@ impl P2PState {
             .eligible_request_peers(target_peers, exclusions)
             .into_iter()
             .map(|peer| {
-                let recent_progress = self.peer_request_health.get(&peer).is_some_and(|health| {
-                    health
-                        .last_chain_progress
-                        .is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
-                });
+                let recent_progress = self
+                    .peer_request_health
+                    .get(&peer)
+                    .is_some_and(|health| health.supplied_recent_progress(now));
                 let priority = if recent_progress {
                     0
                 } else if self.has_configured_recovery_connection(&peer) {
@@ -1758,6 +1775,28 @@ impl P2PState {
                 }
             }
         }
+    }
+
+    /// Directly accepted pages skip %track. The native result can publish
+    /// their source before %request for the next height, without locking the
+    /// async driver state from the kernel callback. The traffic cop dispatches
+    /// one poke at a time, so the preceding observation has already retired.
+    pub(crate) fn watch_direct_block_selection(
+        &mut self,
+        peer: PeerId,
+        block_id: &str,
+        height: u64,
+        selection: Arc<OnceLock<Instant>>,
+    ) {
+        if height < self.first_negative
+            || !self.peer_connections.contains_key(&peer)
+            || self.validated_block_sources.contains_key(block_id)
+        {
+            return;
+        }
+        let health = self.peer_request_health.entry(peer).or_default();
+        health.last_chain_progress = health.latest_progress();
+        health.direct_selection = Some(selection);
     }
 
     pub(crate) fn record_accepted_chain_progress(&mut self, block_id: &str, height: u64) {

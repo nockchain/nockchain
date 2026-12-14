@@ -11099,6 +11099,59 @@ async fn block_height_source_preference_primary_and_alternate_keep_eligibility()
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_height_source_preference_direct_selection_precedes_broadcast_and_ignores_replay() {
+    let live = build_live_traffic_cop(start_nockchain_app().await);
+    seed_fakenet_pre_genesis(&live.effect_handle).await;
+    send_born(&live.effect_handle).await;
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut peers = [PeerId::random(), PeerId::random()];
+    peers.sort_unstable();
+    let [duplicate, supplier] = peers;
+    {
+        let mut guard = state.lock().await;
+        seed_connected_peer(&mut guard, duplicate, 800);
+        seed_connected_peer(&mut guard, supplier, 801);
+        let (future, _) = heard_block_fact_with_tx_ids(2, &[]);
+        let NockchainFact::HeardBlock(id, _) = &future else {
+            unreachable!()
+        };
+        assert!(guard.defer_heard_block(duplicate, 2, id.clone(), future));
+    }
+
+    // Do not feed the broadcast back to the driver. The successful direct
+    // path omits %track and emits the next request before heighted %seen.
+    for peer in [supplier, duplicate, supplier] {
+        route_response_fact(
+            peer,
+            fake_genesis_block_message_fact(),
+            &live.traffic,
+            &metrics,
+            &state,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let guard = state.lock().await;
+        assert_eq!(
+            guard.first_negative, 0,
+            "source credit cannot move the frontier"
+        );
+        assert!(!guard.has_ready_deferred_heard_blocks());
+        assert!(!guard.has_kernel_block_height_request(1));
+        for _ in 0..2 {
+            assert_eq!(
+                guard.select_block_height_request_peer(peers.to_vec(), &PeerExclusions::default()),
+                Some(supplier),
+            );
+        }
+    }
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 3);
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn block_height_source_preference_accepted_supplier_follows_frontier_not_gossip_ack() {
     let metrics = isolated_test_metrics();
