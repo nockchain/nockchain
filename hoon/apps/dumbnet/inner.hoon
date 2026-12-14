@@ -1555,6 +1555,21 @@
         [(liar-effect wir %tx-id-invalid)]~
       ?.  (valid-stub-axes:raw-tx:t raw)
         `k
+      =/  id-b58  (to-b58:hash:t computed-id)
+      ~>  %slog.[0 (cat 3 'heard-tx: Raw transaction id: ' id-b58)]
+      ::
+      ::  A retained transaction follows resend policy, not today's fee floor.
+      ::  For new bodies, the fee depends only on the typed spends and height.
+      ::  A fee failure discards without effects, just like a body failure.
+      ::  Check it before verifying signatures or constructing merged outputs.
+      =/  retained=?  (has-raw-tx:con computed-id)
+      =/  fee-valid=?
+        ?:  retained  %.y
+        ?^  -.raw  %.y
+        (meets-min-fee:spends:t [spends.raw get-cur-height:con])
+      ?.  fee-valid
+        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
+        `k
       =/  body-valid=?
         ?^  -.raw
           (validate:raw-tx:t raw)
@@ -1576,11 +1591,8 @@
         ~>  %slog.[1 'heard-tx: Transaction outputs invalid, discarding']
         `k
       ::
-      =/  id-b58  (to-b58:hash:t computed-id)
-      ~>  %slog.[0 (cat 3 'heard-tx: Raw transaction id: ' id-b58)]
-      ::
       ::  check if we already have raw-tx
-      ?:  (has-raw-tx:con computed-id)
+      ?:  retained
         ::  Duplicate txs are never re-added to the mempool. Peer-origin
         ::  duplicates emit only %seen; echoing them would create gossip loops.
         ::  Local grpc duplicates are operator re-submissions and are gossiped
@@ -1610,17 +1622,6 @@
         %.y
       ?.  v0-valid
         ~>  %slog.[1 'heard-tx: v0 transaction cannot be mined at next height, discarding']
-        `k
-      ::
-      ::  reject v1 transactions that cannot pass the same minimum-fee gate
-      ::  used at block inclusion. Retaining them would lock their inputs and
-      ::  repeatedly re-gossip transactions that can never be mined.
-      =/  fee-valid=?
-        ?^  -.raw
-          %.y
-        (meets-min-fee:spends:t [spends.raw get-cur-height:con])
-      ?.  fee-valid
-        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
         `k
       ::
       ::  check if raw-tx is part of a pending block

@@ -35,6 +35,25 @@
           !(~(has-raw-tx k-by:h nockchain) tx-id)
           !(~(has z-in:zoon (filter-heard-tx-effects:h effs)) raw)
       ==
+::  An underpriced body must leave no reservation or seen effect. A later
+::  correctly priced spend of the same coin remains admissible.
+++  test-v1-mempool-reprice-after-peer-rejection
+  =+  [nockchain cheap]=(setup-v1-spendable-tx 0)
+  =+  [other priced]=(setup-v1-spendable-tx 256)
+  ?>  =(~(input-names get:raw-tx:t cheap) ~(input-names get:raw-tx:t priced))
+  =/  before  internal.outer.nockchain
+  =^  first  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx cheap] nockchain)
+  =^  again  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx cheap] nockchain)
+  ?>  ?&(=(~ first) =(~ again) =(before internal.outer.nockchain))
+  =^  accepted  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx priced] nockchain)
+  %+  expect-eq
+    !>([%.y %.y])
+  !>  :*  (~(has-raw-tx k-by:h nockchain) ~(id get:raw-tx:t priced))
+          (~(has z-in:zoon (filter-heard-tx-effects:h accepted)) priced)
+      ==
 
 :::
 :::  +test-v0-mempool-reject-tx-at-cutoff: when the next candidate is at the
