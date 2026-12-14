@@ -758,13 +758,6 @@ impl MPDenseConstraints {
     }
 }
 
-// #[inline(always)]
-// unsafe fn bpoly_from_cell_unchecked<'a>(cell: nockvm::noun::Cell) -> &'a [Belt] {
-//     let len = cell.head().as_direct().unwrap_unchecked().data() as usize;
-//     let ptr = cell.tail().as_indirect().unwrap_unchecked().data_pointer();
-//     std::slice::from_raw_parts(ptr as *const Belt, len)
-// }
-
 impl<'a> MPMegaSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let noun_handle = noun.in_space(space);
@@ -803,8 +796,53 @@ impl<'a> MPMegaSlice<'a> {
 
 #[cfg(test)]
 mod term_tests {
+    use nockvm::mem::{NockStack, NOCK_STACK_SIZE};
+    use nockvm::noun::D;
+
     use super::*;
     use crate::form::verifier_math::mpeval_ultra_felt;
+
+    #[test]
+    fn borrowed_map_matches_owned_preorder_with_skipped_subtrees() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        let malformed = T(&mut stack, &[D(42), D(0)]);
+        let mut node = |key: Vec<u64>, value, left, right| {
+            let poly = BPolyVec::from(key).to_noun(&mut stack);
+            let entry = T(&mut stack, &[poly, D(value)]);
+            T(&mut stack, &[entry, left, right])
+        };
+        let leaf = node(vec![3], 1, D(0), D(0));
+        let left = node(vec![3, 1], 2, D(0), leaf);
+        let last = node(vec![3], 0, D(0), D(0));
+        let right = node(vec![1], 4, last, D(0));
+        let fork = node(vec![3], 5, left, right);
+        let root = node(vec![2], 6, malformed, fork);
+        let space = stack.noun_space();
+        for map in [D(0), leaf, left, right, fork, malformed, root] {
+            let owned = MPMega::try_from(map, &space).expect("owned map");
+            let borrowed = MPMegaSlice::try_from(map, &space).expect("borrowed map");
+            assert!(borrowed.iter().eq(owned.to_slice().iter()));
+        }
+    }
+
+    #[test]
+    fn invalid_coefficient_fails_before_visiting_malformed_right_entry() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        let key = BPolyVec::from(vec![1]).to_noun(&mut stack);
+        let bad_entry = T(&mut stack, &[key, key]);
+        let left = T(&mut stack, &[bad_entry, D(0), D(0)]);
+        let right = T(&mut stack, &[D(7), D(0), D(0)]);
+        let entry = T(&mut stack, &[key, D(1)]);
+        let root = T(&mut stack, &[entry, left, right]);
+        let space = stack.noun_space();
+        let expected = MPMega::try_from(root, &space)
+            .err()
+            .expect("bad coefficient");
+        let actual = MPMegaSlice::try_from(root, &space)
+            .err()
+            .expect("bad coefficient");
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
 
     #[test]
     fn composition_uses_dense_indices_and_rejects_missing_dependencies() {

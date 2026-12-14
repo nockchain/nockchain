@@ -2,8 +2,8 @@ use nockvm::jets::util::BAIL_FAIL;
 use nockvm::jets::JetErr;
 use num_traits::Pow;
 
-use crate::form::belt::Belt;
-use crate::form::felt::{fadd_, finv_, fmul_, fpow_, fsub_, Felt};
+use crate::form::belt::{based_check, Belt};
+use crate::form::felt::{fadd_, finv_, fmul_, fpow_, fscal_, fsub_, Felt};
 use crate::form::math::prover::ProcessedDegrees;
 use crate::form::poly::{BPolySlice, FPolySlice};
 use crate::form::proof::{CountMap, MPMegaSlice, MPUltraSlice};
@@ -15,6 +15,21 @@ pub fn bpeval_lift_(bpoly: &[Belt], x: &Felt) -> Felt {
         res = fadd_(&Felt::lift(*coeff), &fmul_(&res, x));
     }
     res
+}
+
+#[inline]
+fn felt_is_based(value: &Felt) -> bool {
+    value.0.iter().all(|limb| based_check(limb.0))
+}
+
+#[inline]
+fn felt_power(value: &Felt, exponent: u64) -> Felt {
+    match exponent {
+        // fpow_ multiplies by one, which is not a no-op on raw, non-based limbs.
+        1 if felt_is_based(value) => *value,
+        2 => *value * *value,
+        _ => fpow_(value, exponent),
+    }
 }
 
 #[inline(always)]
@@ -32,19 +47,50 @@ fn mpeval_mega_felt(
         if coefficient.is_zero() {
             continue;
         }
-        let mut acc_inner = Felt::one();
+        // Keep the coefficient, challenges and dynamics in the base field.
+        // The first extension factor initializes the product without a multiply.
+        let mut scalar = coefficient;
+        let mut product: Option<Felt> = None;
         for encoded in megas {
             let mega = crate::form::proof::Mega::try_from(encoded).map_err(|_| BAIL_FAIL)?;
-            let value = match mega.typ {
-                VAR => *args.get(mega.idx).ok_or(BAIL_FAIL)?,
-                RND => Felt::lift(*chals.get(mega.idx).ok_or(BAIL_FAIL)?),
-                DYN => Felt::lift(*dyns.get(mega.idx).ok_or(BAIL_FAIL)?),
+            let exp = mega.exp as usize;
+            // Even a zeroth power must validate its index.
+            match mega.typ {
                 CON => continue,
-                COM => *deps.get(mega.idx).ok_or(BAIL_FAIL)?,
-            };
-            acc_inner = acc_inner * value.pow(mega.exp as usize);
+                RND | DYN => {
+                    let inputs = if mega.typ == RND { chals } else { dyns };
+                    let value = *inputs.get(mega.idx).ok_or(BAIL_FAIL)?;
+                    let power = match exp {
+                        0 => continue,
+                        1 => value,
+                        2 => value * value,
+                        _ => value.pow(exp),
+                    };
+                    scalar = if scalar.is_one() {
+                        power
+                    } else {
+                        scalar * power
+                    };
+                }
+                VAR | COM => {
+                    let inputs = if mega.typ == VAR { args } else { deps };
+                    let value = inputs.get(mega.idx).ok_or(BAIL_FAIL)?;
+                    if exp == 0 {
+                        continue;
+                    }
+                    let power = felt_power(value, exp as u64);
+                    product = Some(product.map_or(power, |prior| prior * power));
+                }
+            }
         }
-        acc = acc + (Felt::lift(coefficient) * acc_inner);
+        let term = match product {
+            Some(value) if scalar.is_one() => value,
+            Some(value) => fscal_(&scalar, &value),
+            None if based_check(scalar.0) => Felt::lift(scalar),
+            // A raw constant still needs the original product's reduction.
+            None => Felt::lift(scalar * Belt::one()),
+        };
+        acc = acc + term;
     }
     Ok(acc)
 }
@@ -163,18 +209,19 @@ fn evaluate_constraints(
     for constraint in constraints {
         let evaled = mpeval_ultra_felt(constraint.poly, evals, challenges, dyns.0)?;
         for (deg, eval) in constraint.degrees.iter().zip(evaled.iter()) {
-            let alpha = Felt::lift(*weights.get(2 * idx).ok_or(BAIL_FAIL)?);
-            let beta = Felt::lift(*weights.get(2 * idx + 1).ok_or(BAIL_FAIL)?);
+            let alpha = *weights.get(2 * idx).ok_or(BAIL_FAIL)?;
+            let beta = *weights.get(2 * idx + 1).ok_or(BAIL_FAIL)?;
 
             let degree_factor = match previous_power {
                 Some((previous, factor)) if previous == *deg => factor,
                 _ => {
-                    let factor = fpow_(deep_challenge, fri_degree_bound - deg);
+                    let factor = felt_power(deep_challenge, fri_degree_bound - deg);
                     previous_power = Some((*deg, factor));
                     factor
                 }
             };
-            let weight_factor = fadd_(&beta, &fmul_(&alpha, &degree_factor));
+            let mut weight_factor = fscal_(&alpha, &degree_factor);
+            weight_factor[0] = beta + weight_factor[0];
 
             acc = fadd_(&acc, &fmul_(eval, &weight_factor));
             idx += 1;
@@ -338,21 +385,28 @@ fn process_belt(
     acc_start: &Felt,
 ) -> Result<(Felt, usize), JetErr> {
     let mut acc = *acc_start;
+    let mut numerator = Felt::zero();
+    let can_factor = felt_is_based(acc_start);
     let mut num = start_num;
     let denom_inv = finv_(denom);
 
     for elem in elems.iter().take(width) {
-        let elem_val = Felt::lift(*elem);
-        let eval_val = *evals.get(num).ok_or(BAIL_FAIL)?;
-        let weight_val = *weights.get(num).ok_or(BAIL_FAIL)?;
-
-        let diff = fsub_(&elem_val, &eval_val);
-        let term = fmul_(&fmul_(&diff, &denom_inv), &weight_val);
-        acc = fadd_(&acc, &term);
+        let eval = evals.get(num).ok_or(BAIL_FAIL)?;
+        let weight = weights.get(num).ok_or(BAIL_FAIL)?;
+        let diff = Felt::lift(*elem) - *eval;
+        if can_factor && felt_is_based(&diff) && felt_is_based(weight) {
+            numerator = numerator + diff * *weight;
+        } else {
+            // Reassociation is only a field identity for based operands.
+            acc = acc + (diff * denom_inv) * *weight;
+        }
 
         num += 1;
     }
 
+    if !numerator.is_zero() {
+        acc = acc + numerator * denom_inv;
+    }
     Ok((acc, num))
 }
 
@@ -362,13 +416,150 @@ mod tests {
 
     use super::*;
     use crate::form::poly::{Poly, PolyVec};
+    use crate::form::proof::{ConstraintMegaTyp, MPMega};
+
+    fn term(typ: ConstraintMegaTyp, idx: u64, exp: u64) -> Belt {
+        Belt((exp << 13) | (idx << 3) | typ as u64)
+    }
+
+    fn assert_bail_fail<T>(result: Result<T, JetErr>) {
+        use nockvm::interpreter::{Error, Mote};
+
+        assert!(matches!(
+            result,
+            Err(JetErr::Fail(Error::NonDeterministic(Mote::Fail, _)))
+        ));
+    }
+
+    fn check_mega_products(coeff: Belt, arg: Felt, chal: Belt, dynamic: Belt, dep: Felt) {
+        use ConstraintMegaTyp::*;
+
+        for exp in [0, 1, 2, 3, 17, u64::MAX >> 13] {
+            let factors = [
+                (term(VAR, 0, exp), arg, exp),
+                (term(RND, 0, exp), Felt::lift(chal), exp),
+                (term(DYN, 0, exp), Felt::lift(dynamic), exp),
+                (term(COM, 0, exp), dep, exp),
+                (term(CON, 1023, 5), Felt::one(), 0),
+                (term(VAR, 0, 1), arg, 1),
+                (term(DYN, 0, 3), Felt::lift(dynamic), 3),
+            ];
+            for inputs in [
+                &factors[..0],
+                &factors[..1],
+                &factors[1..2],
+                &factors[2..3],
+                &factors[3..4],
+                &factors[..],
+            ] {
+                let key = PolyVec(inputs.iter().map(|&(encoded, _, _)| encoded).collect());
+                let poly = MPMega([(key, coeff)].into());
+                let actual =
+                    mpeval_mega_felt(&poly.to_slice(), &[arg], &[chal], &[dynamic], &[dep])
+                        .expect("valid monomial");
+                // Original evaluation: lift all factors, exponentiate and multiply in order.
+                let product = inputs.iter().fold(Felt::one(), |p, &(_, value, power)| {
+                    p * value.pow(power as usize)
+                });
+                assert_eq!(actual, Felt::lift(coeff) * product, "inputs: {inputs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_products_match_lifted_powers() {
+        use crate::form::belt::PRIME;
+
+        for coeff in [Belt::one(), Belt(7), Belt(PRIME - 1)] {
+            check_mega_products(
+                coeff,
+                Felt::from([2, 3, 5]),
+                Belt(PRIME - 2),
+                Belt(11),
+                Felt::from([13, 17, 19]),
+            );
+            check_mega_products(coeff, Felt::zero(), Belt(0), Belt(0), Felt::zero());
+        }
+    }
+
+    #[test]
+    fn zero_coefficient_skips_decoding_but_zero_factors_still_validate_indices() {
+        use ConstraintMegaTyp::*;
+
+        let zero = MPMega([(PolyVec(vec![Belt(7)]), Belt::zero())].into());
+        assert_eq!(
+            mpeval_mega_felt(&zero.to_slice(), &[], &[], &[], &[]).expect("zero coefficient"),
+            Felt::zero()
+        );
+        for bad in [Belt(7), term(VAR, 1, 0), term(RND, 0, 0), term(DYN, 0, 0), term(COM, 0, 0)] {
+            let key = PolyVec(vec![term(VAR, 0, 1), bad]);
+            let poly = MPMega([(key, Belt::one())].into());
+            assert_bail_fail(mpeval_mega_felt(
+                &poly.to_slice(),
+                &[Felt::zero()],
+                &[],
+                &[],
+                &[],
+            ));
+        }
+    }
+
+    fn check_belt_sum(elem: Belt, eval: Felt, weight: Felt) {
+        let elems = [Belt(13), elem, Belt(19)];
+        let evals = [Felt::zero(), Felt::from([1, 2, 3]), eval, Felt::one()];
+        let weights = [Felt::one(), Felt::from([5, 7, 11]), weight, Felt::from([2, 0, 1])];
+        let start = Felt::from([29, 31, 37]);
+        for denom in [Felt::zero(), Felt::one(), Felt::from([41, 43, 47])] {
+            let inv = finv_(&denom);
+            for width in [0, 1, 3, 4] {
+                let mut expected = start;
+                let mut next = 1;
+                for &elem in elems.iter().take(width) {
+                    let diff = Felt::lift(elem) - evals[next];
+                    expected = expected + (diff * inv) * weights[next];
+                    next += 1;
+                }
+                let actual = process_belt(&elems, &evals, &weights, width, 1, &denom, &start)
+                    .expect("valid opening");
+                assert_eq!(actual, (expected, next));
+            }
+        }
+    }
+
+    #[test]
+    fn deep_sum_scales_only_the_current_opening() {
+        check_belt_sum(Belt(17), Felt::from([7, 11, 13]), Felt::from([1, 2, 3]));
+    }
+
+    #[test]
+    fn deep_sum_checks_both_slices_even_with_zero_denominator() {
+        let elems = [Belt(1), Belt(2)];
+        let values = [Felt::one(); 3];
+        let zero = Felt::zero();
+        for (evals, weights) in [(&values[..2], &values[..]), (&values[..], &values[..2])] {
+            assert_bail_fail(process_belt(&elems, evals, weights, 2, 1, &zero, &zero));
+        }
+    }
+
+    // Base-field operators assert their input range in debug builds.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn raw_limbs_keep_the_original_reductions_and_multiplication_order() {
+        use crate::form::belt::PRIME;
+
+        let raw = Felt::from([PRIME - 2, PRIME + 1, u64::MAX]);
+        for coeff in [Belt::one(), Belt(PRIME), Belt(u64::MAX)] {
+            check_mega_products(coeff, raw, Belt(u64::MAX), Belt(PRIME), raw);
+        }
+        check_belt_sum(Belt(u64::MAX), raw, Felt::from([1, 2, 3]));
+        check_belt_sum(Belt(3), Felt::from([7, 11, 13]), raw);
+    }
 
     #[test]
     fn degree_runs_use_the_current_challenge_and_fresh_weights() {
         use nockchain_math::poly::PolySlice;
 
         use crate::form::math::prover::PolyWithDegreeFudges;
-        use crate::form::proof::MPMega;
 
         let one = MPMega([(PolyVec(vec![]), Belt(1))].into());
         let poly = MPUltraSlice::Mega(one.to_slice());
@@ -379,7 +570,13 @@ mod tests {
         let weights = [1, 0, 2, 1, 3, 2, 4, 3].map(Belt);
         for x in [2, 5] {
             let result = evaluate_constraints(
-                &constraints, &PolySlice(&[]), &[], &weights, &[], &4, &Felt::lift(Belt(x)),
+                &constraints,
+                &PolySlice(&[]),
+                &[],
+                &weights,
+                &[],
+                &4,
+                &Felt::lift(Belt(x)),
             )
             .unwrap();
             assert_eq!(result, Felt::lift(Belt(7 * x * x + 3 * x + 6)));
