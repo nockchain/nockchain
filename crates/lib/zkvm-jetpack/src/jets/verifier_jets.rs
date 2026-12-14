@@ -73,6 +73,51 @@ fn hoon_belt_list(noun: Noun, space: &NounSpace) -> Result<Vec<Belt>, JetErr> {
     Ok(hoon_u64_list(noun, space)?.into_iter().map(Belt).collect())
 }
 
+// The enclosing Hoon arm still chooses the order of the proofs. Accelerate
+// one path only, leaving wide axes and non-field encodings to Hoon.
+pub fn verify_merk_proof_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
+    let space = context.stack.noun_space();
+    let sample = slot(subject, 6, &space)?;
+    let verified = verify_path(sample, &space).map_err(|_| JetErr::Punt)?;
+    Ok(nockvm::noun::D(u64::from(!verified)))
+}
+
+fn verify_path(sample: Noun, space: &NounSpace) -> Result<bool, JetErr> {
+    fn digest(noun: Noun, space: &NounSpace) -> Result<[u64; 5], JetErr> {
+        let mut words = [0; 5];
+        for (word, limb) in words.iter_mut().zip(noun.uncell::<5>(space)?) {
+            *word = limb.in_space(space).as_atom()?.as_u64()?;
+            if !crate::form::belt::based_check(*word) {
+                return Err(JetErr::Punt);
+            }
+        }
+        Ok(words)
+    }
+
+    let [leaf, axis, root, mut path] = sample.uncell(space)?;
+    let axis = axis.in_space(space).as_atom()?.as_u64()?;
+    if axis == 0 {
+        return Ok(false);
+    }
+    // Each sibling consumes one axis bit below the leading one.
+    let mut siblings = [[0; 5]; u64::BITS as usize - 1];
+    let used = &mut siblings[..axis.ilog2() as usize];
+    for sibling in used.iter_mut() {
+        let cell = path.in_space(space).as_cell()?;
+        *sibling = digest(cell.head().noun(), space)?;
+        path = cell.tail().noun();
+    }
+    if path.in_space(space).as_atom()?.as_u64()? != 0 {
+        return Err(JetErr::Punt);
+    }
+    Ok(crate::form::merk::verify_merk_proof(
+        digest(leaf, space)?,
+        axis,
+        digest(root, space)?,
+        used,
+    ))
+}
+
 pub fn evaluate_deep_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
@@ -322,6 +367,37 @@ mod tests {
     use crate::form::belt::Belt;
     use crate::form::handle::{finalize_poly, new_handle_mut_slice};
     use crate::form::proof::ProofMap;
+
+    #[test]
+    fn merkle_path_obeys_axis_order_and_exact_depth() {
+        use nockchain_math::tip5::hash::hash_ten_cell;
+
+        use super::verify_path;
+        use crate::jets::tip5_jets::digest_to_noundigest;
+
+        let mut stack = NockStack::new(1 << 20, 0);
+        let left = digest_to_noundigest(&mut stack, [1, 2, 3, 4, 5]);
+        let right = digest_to_noundigest(&mut stack, [6, 7, 8, 9, 10]);
+        let parent = hash_ten_cell([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let root = digest_to_noundigest(&mut stack, parent);
+        let l = T(&mut stack, &[left, D(0)]);
+        let r = T(&mut stack, &[right, D(0)]);
+        for (leaf, axis, expected, path, valid) in [
+            (left, 0, left, D(0), false),
+            (left, 1, left, D(0), true),
+            (left, 1, right, D(0), false),
+            (left, 2, root, r, true),
+            (right, 3, root, l, true),
+            (right, 2, root, l, false),
+        ] {
+            let sample = T(&mut stack, &[leaf, D(axis), expected, path]);
+            assert_eq!(verify_path(sample, &stack.noun_space()).unwrap(), valid);
+        }
+        for (axis, path) in [(1, r), (2, D(0)), (2, D(3))] {
+            let sample = T(&mut stack, &[left, D(axis), root, path]);
+            assert!(verify_path(sample, &stack.noun_space()).is_err());
+        }
+    }
 
     #[test]
     fn malformed_map_slots_return_errors() {
