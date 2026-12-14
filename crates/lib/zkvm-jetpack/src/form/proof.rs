@@ -329,22 +329,32 @@ pub struct Mega {
 }
 
 #[derive(Clone)]
-pub struct MPMegaSlice<'a>(pub ProofMap<&'a [Belt], Belt>);
+pub struct MPMegaSlice<'a>(Vec<(&'a [Belt], Belt)>);
 pub struct MPMega(pub ProofMap<BPolyVec, Belt>);
 
 impl MPMega {
     pub fn to_slice(&self) -> MPMegaSlice<'_> {
-        MPMegaSlice::new(self.0.iter().map(|(k, v)| (&k.0[..], *v)).collect())
+        MPMegaSlice(self.0.iter().map(|(k, v)| (&k.0[..], *v)).collect())
     }
 }
 
-impl MPMegaSlice<'_> {
-    pub fn new<'a>(proof_map: ProofMap<&'a [Belt], Belt>) -> MPMegaSlice<'a> {
-        MPMegaSlice(proof_map)
+impl<'a> MPMegaSlice<'a> {
+    fn from_terms(mut terms: Vec<(&'a [Belt], Belt)>) -> Self {
+        // The evaluator only scans terms. Preserve sorted map order and the
+        // last coefficient for each key in the original traversal order.
+        terms.sort_by_key(|&(key, _)| key);
+        terms.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            earlier.1 = later.1;
+            true
+        });
+        Self(terms)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[Belt], Belt)> {
-        self.0.iter().map(|(k, v)| (*k, *v))
+        self.0.iter().copied()
     }
 }
 
@@ -759,7 +769,7 @@ impl<'a> MPMegaSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let noun_handle = noun.in_space(space);
         let hoon_map = HoonMapIter::new(&noun_handle);
-        let mut mega_map = ProofMap::<&[Belt], Belt>::new();
+        let mut terms = Vec::new();
         for term_noun in hoon_map.into_iter() {
             let (k, v): (&[Belt], Belt) = {
                 let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
@@ -784,10 +794,46 @@ impl<'a> MPMegaSlice<'a> {
                     Belt(term_cell.tail().as_atom()?.as_u64()?),
                 )
             };
-            mega_map.insert(k, v);
+            terms.push((k, v));
         }
 
-        Ok(MPMegaSlice(mega_map))
+        Ok(Self::from_terms(terms))
+    }
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+    use crate::form::verifier_math::mpeval_ultra_felt;
+
+    #[test]
+    fn composition_uses_dense_indices_and_rejects_missing_dependencies() {
+        let one = [Belt((1 << (TYP_LEN + IDX_LEN)) | (1 << TYP_LEN) | 4)];
+        let composition = |count| {
+            let deps = (0..count)
+                .map(|n| MPMegaSlice::from_terms(vec![(&[], Belt(n + 7))]))
+                .collect();
+            MPUltraSlice::Comp(MPCompSlice {
+                dep: deps,
+                com: vec![MPMegaSlice::from_terms(vec![(&one, Belt(3))])],
+            })
+        };
+        let result = mpeval_ultra_felt(&composition(2), &[], &[], &[]).unwrap();
+        assert_eq!(result, [Felt::lift(Belt(24))]);
+        assert!(mpeval_ultra_felt(&composition(1), &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn scan_matches_ordered_map_with_repeated_and_prefix_keys() {
+        let keys = [Belt(7), Belt(2), Belt(4)];
+        for n in [0, 1, 3, 32, 513] {
+            let terms: Vec<_> = (0..n)
+                .map(|i| (&keys[..(i * 7 % 4) as usize], Belt(i)))
+                .collect();
+            let expected: ProofMap<_, _> = terms.iter().copied().collect();
+            let got = MPMegaSlice::from_terms(terms);
+            assert!(got.iter().eq(expected));
+        }
     }
 }
 

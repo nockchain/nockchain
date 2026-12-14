@@ -6,7 +6,7 @@ use crate::form::belt::Belt;
 use crate::form::felt::{fadd_, finv_, fmul_, fpow_, fsub_, Felt};
 use crate::form::math::prover::ProcessedDegrees;
 use crate::form::poly::{BPolySlice, FPolySlice};
-use crate::form::proof::{CountMap, MPUltraSlice, ProofMap};
+use crate::form::proof::{CountMap, MPMegaSlice, MPUltraSlice};
 
 #[inline(always)]
 pub fn bpeval_lift_(bpoly: &[Belt], x: &Felt) -> Felt {
@@ -19,34 +19,32 @@ pub fn bpeval_lift_(bpoly: &[Belt], x: &Felt) -> Felt {
 
 #[inline(always)]
 fn mpeval_mega_felt(
-    mp_mega: &ProofMap<&[Belt], Belt>,
+    mp_mega: &MPMegaSlice,
     args: &[Felt],
     chals: &[Belt],
     dyns: &[Belt],
-    com_map: Option<&ProofMap<usize, Felt>>,
+    deps: &[Felt],
 ) -> Result<Felt, JetErr> {
     use crate::form::proof::ConstraintMegaTyp::*;
 
     let mut acc = Felt::zero();
-    for (megas, coefficient) in mp_mega {
+    for (megas, coefficient) in mp_mega.iter() {
         if coefficient.is_zero() {
             continue;
         }
         let mut acc_inner = Felt::one();
-        for encoded in (*megas).iter() {
+        for encoded in megas {
             let mega = crate::form::proof::Mega::try_from(encoded).map_err(|_| BAIL_FAIL)?;
             let value = match mega.typ {
                 VAR => *args.get(mega.idx).ok_or(BAIL_FAIL)?,
                 RND => Felt::lift(*chals.get(mega.idx).ok_or(BAIL_FAIL)?),
                 DYN => Felt::lift(*dyns.get(mega.idx).ok_or(BAIL_FAIL)?),
                 CON => continue,
-                COM => *com_map
-                    .and_then(|map| map.get(&mega.idx))
-                    .ok_or(BAIL_FAIL)?,
+                COM => *deps.get(mega.idx).ok_or(BAIL_FAIL)?,
             };
             acc_inner = acc_inner * value.pow(mega.exp as usize);
         }
-        acc = acc + (Felt::lift(*coefficient) * acc_inner);
+        acc = acc + (Felt::lift(coefficient) * acc_inner);
     }
     Ok(acc)
 }
@@ -160,6 +158,7 @@ fn evaluate_constraints(
 ) -> Result<Felt, JetErr> {
     let mut acc = Felt::zero();
     let mut idx = 0;
+    let mut previous_power = None;
 
     for constraint in constraints {
         let evaled = mpeval_ultra_felt(constraint.poly, evals, challenges, dyns.0)?;
@@ -167,7 +166,14 @@ fn evaluate_constraints(
             let alpha = Felt::lift(*weights.get(2 * idx).ok_or(BAIL_FAIL)?);
             let beta = Felt::lift(*weights.get(2 * idx + 1).ok_or(BAIL_FAIL)?);
 
-            let degree_factor = fpow_(deep_challenge, fri_degree_bound - deg);
+            let degree_factor = match previous_power {
+                Some((previous, factor)) if previous == *deg => factor,
+                _ => {
+                    let factor = fpow_(deep_challenge, fri_degree_bound - deg);
+                    previous_power = Some((*deg, factor));
+                    factor
+                }
+            };
             let weight_factor = fadd_(&beta, &fmul_(&alpha, &degree_factor));
 
             acc = fadd_(&acc, &fmul_(eval, &weight_factor));
@@ -185,20 +191,17 @@ pub fn mpeval_ultra_felt(
     dyns: &[Belt],
 ) -> Result<Vec<Felt>, JetErr> {
     match mp {
-        MPUltraSlice::Mega(mp_mega) => {
-            Ok(vec![mpeval_mega_felt(&mp_mega.0, args, chals, dyns, None)?])
-        }
+        MPUltraSlice::Mega(mp_mega) => Ok(vec![mpeval_mega_felt(mp_mega, args, chals, dyns, &[])?]),
         MPUltraSlice::Comp(mp_comp) => {
-            let mut deps: ProofMap<usize, Felt> = ProofMap::new();
-            for (i, dep) in mp_comp.dep.iter().enumerate() {
-                let res = mpeval_mega_felt(&dep.0, args, chals, dyns, None)?;
-                deps.insert(i, res);
+            let mut deps = Vec::with_capacity(mp_comp.dep.len());
+            for dep in &mp_comp.dep {
+                deps.push(mpeval_mega_felt(dep, args, chals, dyns, &[])?);
             }
 
             mp_comp
                 .com
                 .iter()
-                .map(|com| mpeval_mega_felt(&com.0, args, chals, dyns, Some(&deps)))
+                .map(|com| mpeval_mega_felt(com, args, chals, dyns, &deps))
                 .collect()
         }
     }
@@ -359,6 +362,29 @@ mod tests {
 
     use super::*;
     use crate::form::poly::{Poly, PolyVec};
+
+    #[test]
+    fn degree_runs_use_the_current_challenge_and_fresh_weights() {
+        use nockchain_math::poly::PolySlice;
+
+        use crate::form::math::prover::PolyWithDegreeFudges;
+        use crate::form::proof::MPMega;
+
+        let one = MPMega([(PolyVec(vec![]), Belt(1))].into());
+        let poly = MPUltraSlice::Mega(one.to_slice());
+        let constraints = [2, 2, 3, 2].map(|deg| PolyWithDegreeFudges {
+            poly: &poly,
+            degrees: vec![deg],
+        });
+        let weights = [1, 0, 2, 1, 3, 2, 4, 3].map(Belt);
+        for x in [2, 5] {
+            let result = evaluate_constraints(
+                &constraints, &PolySlice(&[]), &[], &weights, &[], &4, &Felt::lift(Belt(x)),
+            )
+            .unwrap();
+            assert_eq!(result, Felt::lift(Belt(7 * x * x + 3 * x + 6)));
+        }
+    }
 
     #[test]
     fn normalized_trace_term_exposes_zerofier_degree() {
