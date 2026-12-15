@@ -1099,7 +1099,9 @@ pub fn make_libp2p_driver(
                 driver_state.clone(),
             ));
             loop {
-                if let Some(swarm_action) = actions.pop_ready(&gossip) {
+                if let Some(swarm_action) =
+                    actions.pop_ready(&gossip, |peer| swarm.is_connected(peer))
+                {
                     process_swarm_action(
                         swarm_action, &mut swarm, &swarm_tx, &mut join_set, &driver_state,
                         &metrics, &peer_exclusions, &mut equix_builder, &mut gossip,
@@ -1121,7 +1123,9 @@ pub fn make_libp2p_driver(
                         return Err(NockAppError::OtherError("Deferred block worker stopped".into()));
                     }
                     Some(prepared) = gossip.next() => {
-                        prepared?.send(&mut swarm, &driver_state, &metrics).await;
+                        let prepared = prepared?;
+                        gossip.start_next(|peer| swarm.is_connected(peer));
+                        prepared.send(&mut swarm, &driver_state, &metrics).await;
                     }
                     guard = timer_fut => {
                         join_set.spawn("timer".to_string(), send_timer_poke(guard, traffic_cop.clone(), metrics.clone()))
@@ -2349,7 +2353,7 @@ async fn handle_effect_with_dispatcher(
                 }
                 let candidate_peer_count = candidate_peers.len();
                 let selected_peers = state_guard
-                    .select_block_height_request_peer(candidate_peers, &peer_exclusions)
+                    .select_block_height_request_peer(height, candidate_peers, &peer_exclusions)
                     .into_iter()
                     .collect::<Vec<_>>();
                 if !selected_peers.is_empty() {

@@ -35,6 +35,7 @@ pub(super) async fn handle_outbound_response(
     driver_state: Arc<Mutex<P2PState>>,
     peer_exclusions: PeerExclusions,
 ) -> Result<(), NockAppError> {
+    let received_at = Instant::now();
     let request_context = {
         let state_guard = driver_state.lock().await;
         state_guard.outbound_request_context(request_id).cloned()
@@ -78,7 +79,6 @@ pub(super) async fn handle_outbound_response(
     }
 
     let mut useful_response = false;
-    let mut exhausted_height_error_at = None;
     let response_result: Result<u64, NockAppError> = async {
                 let mut semantic_failure_count = 0u64;
                 if let Err(err) = response.validate() {
@@ -186,6 +186,21 @@ pub(super) async fn handle_outbound_response(
                             );
                             return Ok(response_failure_count.saturating_add(semantic_failure_count));
                         };
+
+                        // A full response queue can stop routing before we reach an
+                        // error item. Rank the peer once, at receipt, not after a poke.
+                        if request_context.as_ref().is_some_and(|ctx| {
+                            ctx.retry_count >= GEN2_RETRY_MAX_ATTEMPTS
+                        }) && results.iter().any(|result| {
+                            result.status == BatchResultStatus::Error
+                                && result.error == Some(BatchErrorClass::Internal)
+                                && block_height_batch_item(request_context.as_ref(), result.item_id)
+                                    .is_some()
+                        }) {
+                            driver_state.lock().await.record_exhausted_height_response(
+                                request_id, peer, received_at,
+                            );
+                        }
 
                         let mut retry_item_ids = BTreeSet::new();
                         let mut observed_item_ids = BTreeSet::new();
@@ -456,8 +471,11 @@ pub(super) async fn handle_outbound_response(
                                             retry_item_ids.insert(result.item_id);
                                             for tail in result_iter {
                                                 if expected_item_ids.contains(&tail.item_id) {
-                                                    semantic_failure_count =
-                                                        semantic_failure_count.saturating_add(1);
+                                                    observed_item_ids.insert(tail.item_id);
+                                                    if tail.status != BatchResultStatus::Error {
+                                                        semantic_failure_count =
+                                                            semantic_failure_count.saturating_add(1);
+                                                    }
                                                     retry_item_ids.insert(tail.item_id);
                                                 }
                                             }
@@ -532,18 +550,6 @@ pub(super) async fn handle_outbound_response(
                                     }
                                 }
                                 BatchResultStatus::Error => {
-                                    // Exhausting height retries says nothing about this peer's
-                                    // ability to supply a transaction or answer other requests.
-                                    if exhausted_height_error_at.is_none()
-                                        && result.error == Some(BatchErrorClass::Internal)
-                                        && request_context.as_ref().is_some_and(|ctx| {
-                                            ctx.retry_count >= GEN2_RETRY_MAX_ATTEMPTS
-                                        })
-                                        && block_height_batch_item(request_context.as_ref(), result.item_id)
-                                            .is_some()
-                                    {
-                                        exhausted_height_error_at = Some(Instant::now());
-                                    }
                                     if retryable_batch_error_class(result.error) {
                                         retry_item_ids.insert(result.item_id);
                                     }
@@ -640,36 +646,26 @@ pub(super) async fn handle_outbound_response(
                 Ok(response_failure_count.saturating_add(semantic_failure_count))
             }
             .await;
-    let recorded_failure_count = match response_result.as_ref() {
-        Ok(failure_count) => *failure_count,
-        Err(_) => response_failure_count,
-    };
-    if response_result.is_ok() {
-        if useful_response {
-            peer_exclusions.record_peer_request_success(&peer);
-        }
-        if let Some(request_context) = request_context.as_ref() {
-            let mut state_guard = driver_state.lock().await;
+    let mut state_guard = driver_state.lock().await;
+    if let (Ok(failure_count), Some(request_context)) = (&response_result, request_context.as_ref())
+    {
+        if state_guard
+            .current_outbound_request(request_id, peer)
+            .is_some()
+        {
             if useful_response {
+                peer_exclusions.record_peer_request_success(&peer);
                 state_guard.record_request_success(peer);
-            }
-            if let Some(at) = exhausted_height_error_at {
-                state_guard.record_exhausted_height_error(peer, at);
             }
             state_guard.record_outbound_response(
                 request_context,
                 response_bytes,
                 request_context.started_at.elapsed(),
-                recorded_failure_count,
+                *failure_count,
             );
-        } else if useful_response {
-            driver_state.lock().await.record_request_success(peer);
         }
     }
-    driver_state
-        .lock()
-        .await
-        .remove_outbound_request(request_id);
+    state_guard.remove_outbound_request(request_id);
     response_result?;
 
     Ok(())

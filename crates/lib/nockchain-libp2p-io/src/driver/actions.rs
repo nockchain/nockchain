@@ -63,13 +63,26 @@ pub(super) struct ActionBuffers {
 }
 
 impl ActionBuffers {
-    pub(super) fn pop_ready(&mut self, gossip: &GossipProofs) -> Option<SwarmAction> {
-        match self.effect.front() {
-            Some(SwarmAction::SendGossip { message, .. }) if !gossip.has_room(message) => {
-                self.network.pop_front()
+    pub(super) fn pop_ready(
+        &mut self,
+        gossip: &GossipProofs,
+        is_connected: impl Fn(&PeerId) -> bool,
+    ) -> Option<SwarmAction> {
+        // An effect can outlive its peer snapshot while waiting for queue space.
+        while let Some(SwarmAction::SendGossip {
+            peer_id, message, ..
+        }) = self.effect.front()
+        {
+            if !is_connected(peer_id) {
+                self.effect.pop_front();
+                continue;
             }
-            _ => self.effect.pop_front().or_else(|| self.network.pop_front()),
+            if !gossip.has_room(message) {
+                return self.network.pop_front();
+            }
+            break;
         }
+        self.effect.pop_front().or_else(|| self.network.pop_front())
     }
 }
 
@@ -198,12 +211,17 @@ impl GossipProofs {
 
     // join_next is cancellation-safe: the swarm may select another event.
     pub(super) async fn next(&mut self) -> Option<Result<PreparedGossip, NockAppError>> {
-        let prepared = match self.active.join_next().await? {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(error)) => return Some(Err(error)),
-            Err(error) => return Some(Err(error.into())),
-        };
-        if let Some(job) = self.pending.pop_front() {
+        Some(match self.active.join_next().await? {
+            Ok(result) => result,
+            Err(error) => Err(error.into()),
+        })
+    }
+
+    // Check the live swarm after select releases its borrow. Retire skipped
+    // jobs exactly like dispatched jobs, including the last one in each run.
+    pub(super) fn start_next(&mut self, is_connected: impl Fn(&PeerId) -> bool) {
+        debug_assert!(self.active.is_empty());
+        while let Some(job) = self.pending.pop_front() {
             if self
                 .pending
                 .front()
@@ -212,16 +230,18 @@ impl GossipProofs {
                 self.payload_bytes -= job.message.len();
                 self.pending_fanouts -= 1;
             }
-            self.start(job);
+            if is_connected(&job.peer) {
+                self.start(job);
+                break;
+            }
         }
-        Some(Ok(prepared))
     }
 
     pub(super) fn has_room(&self, message: &bytes::Bytes) -> bool {
         // Even a payload too large to queue can run alone, never wedging
         // admission behind a nonexistent active proof.
         if self.active.is_empty() {
-            return true;
+            return self.pending.is_empty();
         }
         if self.pending.len() == self.pending.capacity() {
             return false;
@@ -388,6 +408,7 @@ mod tests {
             blocker.await.expect("worker").expect("release");
             for (i, peer) in peers.into_iter().enumerate() {
                 let prepared = proofs.next().await.expect("queued").expect("proof");
+                proofs.start_next(|_| true);
                 assert_eq!(prepared.context.peer_id, peer);
                 let request = prepared.context.request;
                 request.verify_pow(&mut equix::EquiXBuilder::new(), &peer, &local).expect("bound proof");
@@ -421,6 +442,7 @@ mod tests {
                 .enumerate()
         {
             let prepared = proofs.next().await.expect("pending job").expect("proof");
+            proofs.start_next(|_| true);
             assert_eq!(prepared.context.peer_id, peer);
             let request = prepared.context.request;
             request
@@ -441,6 +463,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gossip_churn_skips_departed_recipients_in_fifo_order() {
+        let active = PeerId::random();
+        let departed = PeerId::random();
+        let first_live = PeerId::random();
+        let leaves_later = PeerId::random();
+        let last_live = PeerId::random();
+        let first = bytes::Bytes::from_static(b"first");
+        let second = bytes::Bytes::from_static(b"second");
+        let third = bytes::Bytes::from_static(b"third");
+        let mut proofs = GossipProofs::new(
+            PeerId::random(),
+            equix::EquiXBuilder::new(),
+            4,
+            6 * 8 * std::mem::size_of::<GossipJob>(),
+        );
+        for (peer, message) in [
+            (active, &first),
+            (departed, &first),
+            (first_live, &first),
+            (leaves_later, &first),
+            (departed, &second),
+            (leaves_later, &second),
+            (last_live, &third),
+        ] {
+            proofs.push(peer, message.clone(), tracing::Span::none());
+        }
+
+        let prepared = proofs.next().await.expect("active").expect("proof");
+        assert_eq!(prepared.context.peer_id, active);
+        proofs.start_next(|peer| *peer != departed);
+        // The first jam still has a queued recipient.
+        assert_eq!(proofs.pending_fanouts, 3);
+        assert_eq!(
+            proofs.payload_bytes,
+            first.len() + second.len() + third.len()
+        );
+
+        let prepared = proofs.next().await.expect("first live").expect("proof");
+        assert_eq!(prepared.context.peer_id, first_live);
+        proofs.start_next(|peer| *peer != departed && *peer != leaves_later);
+        // The rest of the first run and the entire second run have departed.
+        assert_eq!(proofs.pending_fanouts, 0);
+        assert_eq!(proofs.payload_bytes, 0);
+        let prepared = proofs.next().await.expect("last live").expect("proof");
+        assert_eq!(prepared.context.peer_id, last_live);
+        assert!(proofs.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn gossip_all_departed_releases_budgets_and_resumes_blocked_effect() {
+        let a = PeerId::random();
+        let b = PeerId::random();
+        let live = PeerId::random();
+        let first = bytes::Bytes::from_static(b"first");
+        let second = bytes::Bytes::from_static(b"second");
+        let mut proofs = GossipProofs::new(
+            PeerId::random(),
+            equix::EquiXBuilder::new(),
+            3,
+            3 * 8 * std::mem::size_of::<GossipJob>(),
+        );
+        for (peer, message) in [(a, &first), (b, &first), (a, &second), (b, &second)] {
+            proofs.push(peer, message.clone(), tracing::Span::none());
+        }
+
+        let mut actions = ActionBuffers::default();
+        let action = |peer_id| SwarmAction::SendGossip {
+            peer_id,
+            message: bytes::Bytes::from_static(b"next"),
+            span: tracing::Span::none(),
+        };
+        actions.effect.push_back(action(a));
+        assert!(actions.pop_ready(&proofs, |_| false).is_none());
+        assert!(actions.effect.is_empty(), "next effect can be polled");
+
+        let connected = |peer: &PeerId| *peer == live;
+        actions.effect.push_back(action(live));
+        assert!(actions.pop_ready(&proofs, connected).is_none());
+        let prepared = proofs.next().await.expect("in flight").expect("proof");
+        assert_eq!(prepared.context.peer_id, a);
+        proofs.start_next(connected);
+        assert!(matches!(proofs.next().now_or_never(), Some(None)));
+        assert_eq!(proofs.pending_fanouts, 0);
+        assert_eq!(proofs.payload_bytes, 0);
+
+        let Some(SwarmAction::SendGossip {
+            peer_id,
+            message,
+            span,
+        }) = actions.pop_ready(&proofs, connected)
+        else {
+            panic!("live effect must resume without another proof completion");
+        };
+        proofs.push(peer_id, message, span);
+        assert!(proofs.has_room(&bytes::Bytes::from(vec![0; proofs.max_payload_bytes])));
+        let prepared = proofs.next().await.expect("resumed").expect("proof");
+        assert_eq!(prepared.context.peer_id, live);
+    }
+
+    #[tokio::test]
     async fn gossip_queue_counts_distinct_allocations_and_runs_oversize_alone() {
         let local = PeerId::random();
         let peer = PeerId::random();
@@ -453,6 +575,7 @@ mod tests {
         assert!(proofs.has_room(&message));
         assert!(!proofs.has_room(&other), "fanout slots exhausted");
         proofs.next().await.expect("active").expect("proof");
+        proofs.start_next(|_| true);
         assert!(proofs.has_room(&other));
         // Popping the last queued job releases its jam, not the backing array.
         let remaining = budget - proofs.pending.capacity() * std::mem::size_of::<GossipJob>();

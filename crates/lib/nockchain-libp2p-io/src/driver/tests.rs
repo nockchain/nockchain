@@ -9422,6 +9422,7 @@ fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
         // A catch-up burst followed by demand for a missing body. Hold the
         // only proof worker throughout: no recipient can finish a proof.
         let peers: [PeerId; 31] = std::array::from_fn(|_| PeerId::random());
+        let connected = |peer: &PeerId| peers.contains(peer);
         let burst = (0..108u8).flat_map(|seed| {
             let message = bytes::Bytes::from(vec![seed; 64 * 1024]);
             peers
@@ -9442,7 +9443,7 @@ fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
         for action in burst.chain([demand]) {
             actions.effect.push_back(action);
             let action = actions
-                .pop_ready(&proofs)
+                .pop_ready(&proofs, connected)
                 .expect("burst fits before the raw-tx request");
             process_swarm_action(
                 action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
@@ -9467,7 +9468,7 @@ fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
                 span: tracing::Span::none(),
             });
         }
-        assert!(actions.pop_ready(&proofs).is_none());
+        assert!(actions.pop_ready(&proofs, connected).is_none());
         tx.try_send(SwarmAction::QueueKernelRequest {
             peer_id: peers[1],
             request_message: block_by_height_message(500),
@@ -9478,7 +9479,9 @@ fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
             _ = proofs.next() => panic!("proof worker must still be blocked"),
             Some(action) = rx.recv() => actions.network.push_back(action),
         }
-        let action = actions.pop_ready(&proofs).expect("network action ready");
+        let action = actions
+            .pop_ready(&proofs, connected)
+            .expect("network action ready");
         process_swarm_action(
             action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
             &mut proofs, &mut batches, limits,
@@ -9495,7 +9498,7 @@ fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
         let mut interval = new_gen2_batch_flush_interval(window);
         for should_flush in [false, true] {
             tokio::time::advance(window + Duration::from_millis(1)).await;
-            assert!(actions.pop_ready(&proofs).is_none());
+            assert!(actions.pop_ready(&proofs, connected).is_none());
             tokio::select! {
                 biased;
                 _ = proofs.next() => panic!("proof worker must still be blocked"),
@@ -9622,7 +9625,9 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         message,
         span: tracing::Span::none(),
     });
-    assert!(actions.pop_ready(&proofs).is_none());
+    assert!(actions
+        .pop_ready(&proofs, |peer| requester.is_connected(peer))
+        .is_none());
     proofs
         .next()
         .await
@@ -9631,7 +9636,9 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         .send(&mut requester, &driver_state, &metrics)
         .await;
     process_swarm_action(
-        actions.pop_ready(&proofs).expect("live recipient resumed"),
+        actions
+            .pop_ready(&proofs, |peer| requester.is_connected(peer))
+            .expect("live recipient resumed"),
         &mut requester,
         &tx,
         &mut TrackedJoinSet::new(),
@@ -11338,9 +11345,15 @@ async fn block_height_source_preference_direct_selection_precedes_broadcast_and_
         );
         assert!(!guard.has_ready_deferred_heard_blocks());
         assert!(!guard.has_kernel_block_height_request(1));
-        for _ in 0..2 {
+        let exclusions = PeerExclusions::default();
+        for expected in peers {
             assert_eq!(
-                guard.select_block_height_request_peer(peers.to_vec(), &PeerExclusions::default()),
+                guard.select_block_height_request_peer(0, peers.to_vec(), &exclusions),
+                Some(expected),
+                "credit for genesis cannot pin a replay even before %seen"
+            );
+            assert_eq!(
+                guard.select_block_height_request_peer(1, peers.to_vec(), &exclusions),
                 Some(supplier),
             );
         }
@@ -11493,6 +11506,103 @@ async fn block_height_source_preference_accepted_supplier_follows_frontier_not_g
         }
         assert!(actions.is_empty());
     }
+}
+
+#[tokio::test]
+async fn block_height_source_preference_revisits_a_fork_after_an_old_tip_duplicate() {
+    let metrics = isolated_test_metrics();
+    let mut state = P2PState::new(metrics.clone(), 100);
+    let mut peers = [PeerId::random(), PeerId::random()];
+    peers.sort_unstable();
+    let [supplier, configured] = peers;
+    seed_connected_peer(&mut state, supplier, 800);
+    let address: Multiaddr = "/ip4/203.0.113.9/udp/3000/quic-v1".parse().unwrap();
+    state.track_connection(
+        ConnectionId::new_unchecked(801),
+        configured,
+        &address,
+        libp2p::core::ConnectedPoint::Dialer {
+            address: address.clone(),
+            role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        },
+    );
+    state.set_configured_recovery_peers(Arc::from([address]), Arc::default());
+    state.first_negative = 42;
+    let selection = Arc::new(std::sync::OnceLock::new());
+    state.watch_direct_block_selection(
+        supplier,
+        &base58_for_tip5_seed(10_042),
+        42,
+        selection.clone(),
+    );
+    selection.set(Instant::now()).unwrap();
+    let state = Arc::new(Mutex::new(state));
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let effect = async |slab| {
+        handle_effect(
+            slab,
+            tx.clone(),
+            peers.to_vec(),
+            false,
+            state.clone(),
+            metrics.clone(),
+        )
+        .await
+        .unwrap();
+    };
+    let retry = async || {
+        assert!(queue_block_height_retry_to_alternate_peer(
+            &tx,
+            &state,
+            &PeerExclusions::default(),
+            42,
+            block_by_height_message(42),
+        )
+        .await
+        .unwrap());
+    };
+    let mut expect_request = |height, expected| {
+        let SwarmAction::QueueKernelRequest {
+            peer_id,
+            request_message,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a singleton height request");
+        };
+        assert_eq!(peer_id, expected);
+        assert_eq!(request_message, block_by_height_message(height));
+        assert!(rx.try_recv().is_err());
+    };
+    effect(seen_block_effect_slab(10_042, 42)).await;
+
+    // The configured peer's branch shares the old tip's parent at 41.
+    let elders = heard_elders_fact(
+        41,
+        &[base58_for_tip5_seed(30_042), base58_for_tip5_seed(20_042)],
+    );
+    route_response_fact(configured, elders, &traffic.traffic, &metrics, &state, &tx)
+        .await
+        .unwrap();
+    effect(request_slab_from_message(&block_by_height_message(42)).unwrap()).await;
+    expect_request(42, configured);
+
+    // With the configured peer already attempted, the old supplier remains
+    // eligible. Reobserving its tip must not pin the next retry to it.
+    retry().await;
+    expect_request(42, supplier);
+    let (old_tip, _) = heard_block_fact_with_tx_ids(42, &[]);
+    route_response_fact(supplier, old_tip, &traffic.traffic, &metrics, &state, &tx)
+        .await
+        .unwrap();
+    assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 2);
+    effect(seen_block_effect_slab(10_042, 42)).await;
+    retry().await;
+    expect_request(42, configured);
+
+    effect(request_slab_from_message(&block_by_height_message(43)).unwrap()).await;
+    expect_request(43, supplier);
 }
 
 #[tokio::test]
@@ -20256,7 +20366,7 @@ async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_t
         assert_eq!(guard.request_score(&source), 0);
         for _ in 0..2 {
             assert_eq!(
-                guard.select_block_height_request_peer(peers.to_vec(), &exclusions),
+                guard.select_block_height_request_peer(13, peers.to_vec(), &exclusions),
                 Some(expected_height_peer)
             );
         }
@@ -20277,7 +20387,7 @@ async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_t
         vec![source]
     );
     assert_eq!(
-        state.select_block_height_request_peer(vec![source], &exclusions),
+        state.select_block_height_request_peer(13, vec![source], &exclusions),
         Some(source)
     );
 
@@ -20285,9 +20395,204 @@ async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_t
     state.validate_and_untrack_block_sources("later".to_owned());
     state.record_accepted_chain_progress("later", 13);
     assert_eq!(
-        state.select_block_height_request_peer(peers.to_vec(), &exclusions),
+        state.select_block_height_request_peer(14, peers.to_vec(), &exclusions),
         Some(source)
     );
+}
+
+fn mixed_final_height_response(
+    state: &mut P2PState,
+    peer: PeerId,
+    connection: ConnectionId,
+) -> request_response::Message<NockchainRequest, crate::behaviour::TransportResponse> {
+    let mut items = tx_request_items(&[44]);
+    items.push(BatchRequestItem {
+        item_id: 2,
+        message: block_by_height_message(12),
+    });
+    let request_id = fresh_outbound_request_id();
+    state.record_outbound_request(
+        request_id,
+        OutboundRequestContext::with_attempt(
+            peer,
+            NockchainRequest::BatchRequest {
+                pow: [0; 16],
+                nonce: 1,
+                items,
+            },
+            GEN2_RETRY_MAX_ATTEMPTS,
+        ),
+    );
+    let mut results = tx_result_items_from_seeds(&[44], 16);
+    results.push(batch_error_result(2, BatchErrorClass::Internal));
+    let response = measured_test_response(NockchainResponse::BatchResult { results });
+    state
+        .charge_received_response(
+            request_id,
+            peer,
+            connection,
+            None,
+            response.received_bytes.unwrap(),
+        )
+        .unwrap();
+    request_response::Message::Response {
+        request_id,
+        response,
+    }
+}
+
+#[tokio::test]
+async fn exhausted_internal_height_error_does_not_follow_a_reconnected_peer() {
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    for reconnect_before_consumption in [true, false] {
+        let metrics = isolated_test_metrics();
+        let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+        let peers = [PeerId::random(), PeerId::random()];
+        let [source, other] = peers;
+        seed_connected_peer(&mut state, source, 400);
+        seed_connected_peer(&mut state, other, 401);
+        let connection = ConnectionId::new_unchecked(400);
+        let message = mixed_final_height_response(&mut state, source, connection);
+        let reconnect = |state: &mut P2PState| {
+            state.lost_connection(connection);
+            seed_connected_peer(state, source, 402);
+        };
+        if reconnect_before_consumption {
+            reconnect(&mut state);
+        }
+        let state = Arc::new(Mutex::new(state));
+        let exclusions = PeerExclusions::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut builder = equix::EquiXBuilder::new();
+        let consume = handle_request_response(
+            source,
+            connection,
+            message,
+            tx,
+            &mut builder,
+            PeerId::random(),
+            traffic.traffic.clone(),
+            metrics,
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        );
+        tokio::pin!(consume);
+        // The current-thread executor cannot complete the transaction poke
+        // until we yield. Reconnect with a consumer holding the old context.
+        assert!(futures::poll!(&mut consume).is_pending());
+        if !reconnect_before_consumption {
+            reconnect(&mut *state.lock().await);
+        }
+        consume.await.unwrap();
+        let state = state.lock().await;
+        assert_eq!(state.request_score(&source), 0);
+        assert_eq!(state.total_outbound_request_count(), 0);
+        let select = || state.select_block_height_request_peer(13, peers.to_vec(), &exclusions);
+        assert_ne!(
+            select().expect("first peer"),
+            select().expect("second peer"),
+            "both peers should rotate after reconnect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exhausted_internal_height_error_precedes_mixed_batch_dispatch() {
+    use futures::FutureExt;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Schedule {
+        ProgressBeforeConsumption,
+        ProgressDuringPoke,
+        FullQueue,
+    }
+
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    for schedule in [
+        Schedule::ProgressBeforeConsumption,
+        Schedule::ProgressDuringPoke,
+        Schedule::FullQueue,
+    ] {
+        let metrics = isolated_test_metrics();
+        let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+        let peers = [PeerId::random(), PeerId::random()];
+        let [source, other] = peers;
+        seed_connected_peer(&mut state, source, 400);
+        seed_connected_peer(&mut state, other, 401);
+        seed_connected_peer(&mut state, source, 402);
+        let connection = ConnectionId::new_unchecked(400);
+        let message = mixed_final_height_response(&mut state, source, connection);
+        state.lost_connection(connection);
+        let progress = |state: &mut P2PState| {
+            state.track_block_id_str_and_peer("later".to_owned(), source);
+            state.validate_and_untrack_block_sources("later".to_owned());
+            state.record_accepted_chain_progress("later", 13);
+        };
+        if schedule == Schedule::ProgressBeforeConsumption {
+            progress(&mut state);
+        }
+        let exclusions = PeerExclusions::default();
+        let state = Arc::new(Mutex::new(state));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut builder = equix::EquiXBuilder::new();
+        let full_queue = schedule == Schedule::FullQueue;
+        if full_queue {
+            // Fill the real response lane without yielding to its receiver.
+            for _ in 0..1024 {
+                let queued = traffic.traffic.poke_high_priority(
+                    traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(source)),
+                    NounSlab::new(),
+                    Box::pin(async { false }),
+                    None,
+                );
+                if let Some(result) = queued.now_or_never() {
+                    assert!(matches!(result, Err(NockAppError::MPSCFullError(_))));
+                    break;
+                }
+            }
+        }
+        let consume = handle_request_response(
+            source,
+            connection,
+            message,
+            tx,
+            &mut builder,
+            PeerId::random(),
+            traffic.traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        );
+        tokio::pin!(consume);
+        if schedule == Schedule::ProgressDuringPoke {
+            assert!(futures::poll!(&mut consume).is_pending());
+            let mut guard = state.lock().await;
+            for _ in 0..2 {
+                assert_eq!(
+                    guard.select_block_height_request_peer(13, peers.to_vec(), &exclusions),
+                    Some(other)
+                );
+            }
+            progress(&mut guard);
+        }
+        consume.await.unwrap();
+        let guard = state.lock().await;
+        assert_eq!(
+            metrics.responses_dropped.fetch_add(0),
+            if full_queue { 1 } else { 0 }
+        );
+        assert_eq!(metrics.gen2_batch_item_error_internal.fetch_add(0), 1);
+        assert!(rx.try_recv().is_err());
+        let next_height = if full_queue { 13 } else { 14 };
+        for _ in 0..2 {
+            assert_eq!(
+                guard.select_block_height_request_peer(next_height, peers.to_vec(), &exclusions),
+                Some(if full_queue { other } else { source })
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -22669,10 +22974,11 @@ async fn frontier_reconcile_does_not_create_prefetch_demand_or_peer_credit() {
         assert_eq!(guard.first_negative, 21);
         assert!(!guard.has_kernel_block_height_request(11));
         assert!(!guard.has_ready_deferred_heard_blocks());
+        let exclusions = PeerExclusions::default();
         let selected = (0..2)
             .map(|_| {
                 guard
-                    .select_block_height_request_peer(vec![peer, other], &PeerExclusions::default())
+                    .select_block_height_request_peer(21, vec![peer, other], &exclusions)
                     .unwrap()
             })
             .collect::<BTreeSet<_>>();

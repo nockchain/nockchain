@@ -537,7 +537,7 @@ pub(super) async fn queue_block_height_retry_to_alternate_peer_with_dispatcher(
 
         let candidate_peer_count = candidate_peers.len();
         let retry_peer =
-            state_guard.select_block_height_request_peer(candidate_peers, peer_exclusions);
+            state_guard.select_block_height_request_peer(height, candidate_peers, peer_exclusions);
         if let Some(peer) = retry_peer {
             state_guard.track_block_height_attempted_peers(height, [peer]);
         }
