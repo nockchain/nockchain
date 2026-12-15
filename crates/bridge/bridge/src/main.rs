@@ -958,6 +958,7 @@ async fn main() -> Result<(), BridgeError> {
 
     let ingress_signer = bridge_signer.clone();
     let ingress_cache = proposal_cache.clone();
+    let ingress_base_receipts = base_bridge.clone();
     let ingress_tui = bridge_status.clone();
     let ingress_addr_map = address_to_node_id.clone();
     let ingress_stop_controller = stop_controller.clone();
@@ -978,8 +979,8 @@ async fn main() -> Result<(), BridgeError> {
     let ingress_handle = tokio::spawn(async move {
         ingress::serve_ingress(
             ingress_addr, node_id, ingress_runtime, ingress_status_state, ingress_deposit_log,
-            ingress_nonce_epoch, ingress_signer, ingress_cache, ingress_tui, ingress_addr_map,
-            ingress_stop_controller, ingress_stop_handle, ingress_peers,
+            ingress_nonce_epoch, ingress_signer, ingress_cache, ingress_base_receipts, ingress_tui,
+            ingress_addr_map, ingress_stop_controller, ingress_stop_handle, ingress_peers,
             ingress_withdrawal_transport, ingress_withdrawal_tui_source,
         )
         .await

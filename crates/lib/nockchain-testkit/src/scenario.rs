@@ -27,7 +27,7 @@ pub struct Scenario {
 impl Scenario {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, TestkitError> {
         let contents = std::fs::read_to_string(path)?;
-        let scenario: Scenario = serde_yaml::from_str(&contents)?;
+        let scenario: Scenario = serde_saphyr::from_str(&contents)?;
         scenario.validate()?;
         Ok(scenario)
     }
@@ -325,7 +325,7 @@ pub enum ReqResGenerationExpectation {
 mod tests {
     #[test]
     fn heads_equal_timeout_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "wait_for_sync"
 asserts:
@@ -347,7 +347,7 @@ asserts:
 
     #[test]
     fn wait_for_heads_equal_action_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "wait_for_heads_equal_step"
 steps:
@@ -369,7 +369,7 @@ steps:
 
     #[test]
     fn set_node_env_action_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "set_node_env"
 steps:
@@ -393,7 +393,7 @@ steps:
 
     #[test]
     fn restart_peer_from_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "restart_peer_from"
 nodes:
@@ -416,7 +416,7 @@ nodes:
 
     #[test]
     fn wait_for_tx_in_block_and_assert_deserialize() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "tx_in_block"
 steps:
@@ -456,7 +456,7 @@ asserts:
 
     #[test]
     fn command_action_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "run_command"
 steps:
@@ -500,7 +500,7 @@ steps:
 
     #[test]
     fn req_res_generation_assert_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(
             r#"
 name: "req_res_generation"
 asserts:
@@ -534,7 +534,7 @@ asserts:
 
     #[test]
     fn nous_gen2_multi_sender_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_multi_sender.yaml"
         ))
         .expect("scenario should deserialize");
@@ -565,7 +565,7 @@ asserts:
             ),
         ] {
             let scenario: crate::scenario::Scenario =
-                serde_yaml::from_str(contents).expect("scenario should deserialize");
+                serde_saphyr::from_str(contents).expect("scenario should deserialize");
 
             assert!(
                 scenario.asserts.iter().any(|assertion| matches!(
@@ -579,7 +579,7 @@ asserts:
 
     #[test]
     fn nous_gen2_partition_reorg_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_partition_reorg.yaml"
         ))
         .expect("scenario should deserialize");
@@ -602,7 +602,7 @@ asserts:
 
     #[test]
     fn nous_gen2_soak_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_soak.yaml"
         ))
         .expect("scenario should deserialize");
@@ -630,7 +630,7 @@ asserts:
 
     #[test]
     fn nous_gen2_long_haul_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_long_haul.yaml"
         ))
         .expect("scenario should deserialize");
@@ -666,7 +666,7 @@ asserts:
 
     #[test]
     fn nous_gen2_double_spend_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_double_spend.yaml"
         ))
         .expect("scenario should deserialize");
@@ -685,7 +685,7 @@ asserts:
 
     #[test]
     fn nous_gen2_invalid_tx_scenario_deserializes() {
-        let scenario: crate::scenario::Scenario = serde_yaml::from_str(include_str!(
+        let scenario: crate::scenario::Scenario = serde_saphyr::from_str(include_str!(
             "../../../../tests/e2e/scenarios/nous_gen2_invalid_tx.yaml"
         ))
         .expect("scenario should deserialize");

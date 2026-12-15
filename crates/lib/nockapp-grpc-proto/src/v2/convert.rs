@@ -3,6 +3,7 @@ use nockapp::noun::NounEncodeJamExt;
 use nockapp::NounAllocator;
 use nockchain_math::belt::Belt;
 use nockchain_math::owned_based_noun::OwnedBasedNoun;
+use nockchain_math::zoon::zset::ZSet;
 use nockchain_types::tx_engine::common::Name;
 use nockchain_types::tx_engine::v1::{
     BalanceUpdate, Hax, HaxPreimage as V1HaxPreimage, LockMerkleProof, LockPrimitive, LockTim,
@@ -13,7 +14,9 @@ use nockchain_types::tx_engine::v1::{
 use nockchain_types::{v0, v1};
 use nockvm_macros::tas;
 
-use crate::common::{ConversionError, Required};
+use crate::common::{
+    require_based, ConversionError, Required, TransactionBudget, TransactionLimits,
+};
 use crate::pb::common::v1::{
     BlockHeight as PbBlockHeight, Hash as PbHash, Name as PbName, Nicks as PbNicks,
     NoteVersion as PbNoteVersion, PageResponse as PbPageResponse, SchnorrPubkey as PbSchnorrPubkey,
@@ -35,6 +38,7 @@ use crate::pb::common::v2::{
 use crate::pb::public::v2::{
     wallet_get_balance_response, WalletGetBalanceResponse as PbWalletGetBalanceResponse,
 };
+use crate::v1::convert::checked_seed_gift;
 
 impl From<NoteDataEntry> for PbNoteDataEntry {
     fn from(entry: NoteDataEntry) -> Self {
@@ -355,13 +359,7 @@ impl From<V1RawTx> for PbRawTransaction {
 impl TryFrom<PbSeed> for V1Seed {
     type Error = ConversionError;
     fn try_from(seed: PbSeed) -> Result<Self, Self::Error> {
-        Ok(V1Seed {
-            output_source: seed.output_source.map(|s| s.try_into()).transpose()?,
-            lock_root: v1::Hash::try_from(seed.lock_root.required("Seed", "lock_root")?)?,
-            note_data: NoteData::try_from(seed.note_data.required("Seed", "note_data")?)?,
-            gift: seed.gift.required("Seed", "gift")?.into(),
-            parent_hash: v1::Hash::try_from(seed.parent_hash.required("Seed", "parent_hash")?)?,
-        })
+        TxDecoder::default().seed(seed)
     }
 }
 
@@ -397,16 +395,7 @@ impl TryFrom<PbPkhSignature> for PkhSignature {
 impl TryFrom<PbHaxPreimage> for V1HaxPreimage {
     type Error = ConversionError;
     fn try_from(preimage: PbHaxPreimage) -> Result<Self, Self::Error> {
-        let mut slab: NounSlab<NockJammer> = NounSlab::new();
-        let value_noun = slab
-            .cue_into(preimage.value.into())
-            .map_err(|_| ConversionError::Invalid("HaxPreimage.value"))?;
-        let space = slab.noun_space();
-        Ok(V1HaxPreimage {
-            hash: v1::Hash::try_from(preimage.hash.required("HaxPreimage", "hash")?)?,
-            value: OwnedBasedNoun::from_noun(value_noun, &space)
-                .map_err(|_| ConversionError::Invalid("HaxPreimage.value"))?,
-        })
+        TxDecoder::default().preimage(preimage)
     }
 }
 
@@ -434,7 +423,11 @@ impl TryFrom<PbLockPrimitive> for LockPrimitive {
                     .into_iter()
                     .map(v1::Hash::try_from)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(LockPrimitive::Pkh(Pkh::new(pkh.m, hashes)))
+                Ok(LockPrimitive::Pkh(Pkh {
+                    m: pkh.m,
+                    hashes: ZSet::try_from_items(hashes)
+                        .map_err(|_| ConversionError::Invalid("PkhLock.hashes"))?,
+                }))
             }
             lock_primitive::Primitive::Tim(tim) => Ok(LockPrimitive::Tim(LockTim {
                 rel: tim.rel.required("LockTim", "rel")?.into(),
@@ -446,7 +439,10 @@ impl TryFrom<PbLockPrimitive> for LockPrimitive {
                     .into_iter()
                     .map(v1::Hash::try_from)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(LockPrimitive::Hax(Hax::new(hashes)))
+                Ok(LockPrimitive::Hax(Hax(ZSet::try_from_items(hashes)
+                    .map_err(|_| {
+                        ConversionError::Invalid("HaxLock.hashes")
+                    })?)))
             }
             lock_primitive::Primitive::Burn(_) => Ok(LockPrimitive::Burn),
         }
@@ -495,99 +491,266 @@ impl TryFrom<PbLockMerkleProof> for LockMerkleProof {
 impl TryFrom<PbWitness> for V1Witness {
     type Error = ConversionError;
     fn try_from(witness: PbWitness) -> Result<Self, Self::Error> {
-        Ok(V1Witness {
-            lock_merkle_proof: LockMerkleProof::try_from(
-                witness
-                    .lock_merkle_proof
-                    .required("Witness", "lock_merkle_proof")?,
-            )?,
-            pkh_signature: PkhSignature::try_from(
-                witness.pkh_signature.required("Witness", "pkh_signature")?,
-            )?,
-            hax: witness
-                .hax
-                .into_iter()
-                .map(V1HaxPreimage::try_from)
-                .collect::<Result<Vec<_>, _>>()?,
-            tim: 0,
-        })
+        TxDecoder::default().witness(witness)
     }
 }
 
 impl TryFrom<PbLegacySpend> for Spend0 {
     type Error = ConversionError;
     fn try_from(spend: PbLegacySpend) -> Result<Self, Self::Error> {
-        let seeds = spend
-            .seeds
-            .into_iter()
-            .map(V1Seed::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Spend0 {
-            signature: spend
-                .signature
-                .required("LegacySpend", "signature")?
-                .try_into()?,
-            seeds: nockchain_types::tx_engine::v1::Seeds(seeds),
-            fee: spend.fee.required("LegacySpend", "fee")?.into(),
-        })
+        TxDecoder::default().legacy_spend(spend)
     }
 }
 
 impl TryFrom<PbWitnessSpend> for Spend1 {
     type Error = ConversionError;
     fn try_from(spend: PbWitnessSpend) -> Result<Self, Self::Error> {
-        let seeds = spend
-            .seeds
-            .into_iter()
-            .map(V1Seed::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Spend1 {
-            witness: V1Witness::try_from(spend.witness.required("WitnessSpend", "witness")?)?,
-            seeds: nockchain_types::tx_engine::v1::Seeds(seeds),
-            fee: spend.fee.required("WitnessSpend", "fee")?.into(),
-        })
+        TxDecoder::default().witness_spend(spend)
     }
 }
 
 impl TryFrom<PbSpend> for V1Spend {
     type Error = ConversionError;
     fn try_from(spend: PbSpend) -> Result<Self, Self::Error> {
-        match spend.spend_kind.required("Spend", "spend_kind")? {
-            spend::SpendKind::Legacy(legacy) => Ok(V1Spend::Legacy(Spend0::try_from(legacy)?)),
-            spend::SpendKind::Witness(witness) => Ok(V1Spend::Witness(Spend1::try_from(witness)?)),
-        }
+        TxDecoder::default().spend(spend)
     }
 }
 
 impl TryFrom<PbSpendEntry> for (Name, V1Spend) {
     type Error = ConversionError;
     fn try_from(entry: PbSpendEntry) -> Result<Self, Self::Error> {
-        Ok((
-            v0::Name::try_from(entry.name.required("SpendEntry", "name")?)?,
-            V1Spend::try_from(entry.spend.required("SpendEntry", "spend")?)?,
-        ))
+        TxDecoder::default().spend_entry(entry)
     }
 }
 
 impl TryFrom<PbRawTransaction> for V1RawTx {
     type Error = ConversionError;
     fn try_from(tx: PbRawTransaction) -> Result<Self, Self::Error> {
+        TxDecoder::default().raw_transaction(tx)
+    }
+}
+
+/// Decode a public send body with an aggregate budget for structured fields
+/// and both kinds of jammed values.
+pub fn decode_raw_transaction(
+    tx: PbRawTransaction,
+    limits: TransactionLimits,
+) -> Result<V1RawTx, ConversionError> {
+    let mut budget = TransactionBudget::new(limits);
+    budget.collection(tx.spends.len())?;
+    for entry in &tx.spends {
+        let Some(kind) = entry.spend.as_ref().and_then(|s| s.spend_kind.as_ref()) else {
+            continue;
+        };
+        let seeds = match kind {
+            spend::SpendKind::Legacy(spend) => {
+                if let Some(signature) = &spend.signature {
+                    budget.collection(signature.entries.len())?;
+                }
+                &spend.seeds
+            }
+            spend::SpendKind::Witness(spend) => {
+                if let Some(witness) = &spend.witness {
+                    bound_witness(witness, &mut budget)?;
+                }
+                &spend.seeds
+            }
+        };
+        budget.collection(seeds.len())?;
+        for seed in seeds {
+            if let Some(data) = &seed.note_data {
+                budget.collection(data.entries.len())?;
+                for entry in &data.entries {
+                    budget.blob_bytes(entry.blob.len())?;
+                }
+            }
+        }
+    }
+
+    TxDecoder {
+        budget: Some(&mut budget),
+    }
+    .raw_transaction(tx)
+}
+
+fn bound_witness(
+    witness: &PbWitness,
+    budget: &mut TransactionBudget,
+) -> Result<(), ConversionError> {
+    if let Some(signature) = &witness.pkh_signature {
+        budget.collection(signature.entries.len())?;
+    }
+    budget.collection(witness.hax.len())?;
+    for entry in &witness.hax {
+        budget.blob_bytes(entry.value.len())?;
+    }
+    if let Some(proof) = &witness.lock_merkle_proof {
+        if let Some(merkle) = &proof.proof {
+            budget.collection(merkle.path.len())?;
+        }
+        if let Some(condition) = &proof.spend_condition {
+            budget.collection(condition.primitives.len())?;
+            for primitive in &condition.primitives {
+                match &primitive.primitive {
+                    Some(lock_primitive::Primitive::Pkh(pkh)) => {
+                        budget.collection(pkh.hashes.len())?;
+                    }
+                    Some(lock_primitive::Primitive::Hax(hax)) => {
+                        budget.collection(hax.hashes.len())?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct TxDecoder<'a> {
+    // Only public transaction ingress imposes this request budget.
+    budget: Option<&'a mut TransactionBudget>,
+}
+
+impl TxDecoder<'_> {
+    fn note_data(&mut self, data: PbNoteData) -> Result<NoteData, ConversionError> {
+        let Some(budget) = self.budget.as_deref_mut() else {
+            return data.try_into();
+        };
+        let entries = data
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let bytes = entry.key.as_bytes();
+                if bytes.len() > 8 || bytes.last() == Some(&0) {
+                    return Err(ConversionError::Invalid("NoteDataEntry.key"));
+                }
+                let mut key = [0; 8];
+                key[..bytes.len()].copy_from_slice(bytes);
+                require_based(u64::from_le_bytes(key), "NoteDataEntry.key")?;
+
+                let mut slab = NounSlab::new();
+                let value = budget.cue_blob(&mut slab, entry.blob, "NoteDataEntry.blob")?;
+                NoteDataEntry::from_cued_blob(entry.key, value, &slab.noun_space())
+                    .map_err(|_| ConversionError::Invalid("NoteDataEntry.blob"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(NoteData(entries))
+    }
+
+    fn seed(&mut self, seed: PbSeed) -> Result<V1Seed, ConversionError> {
+        Ok(V1Seed {
+            output_source: seed.output_source.map(TryInto::try_into).transpose()?,
+            lock_root: seed.lock_root.required("Seed", "lock_root")?.try_into()?,
+            gift: checked_seed_gift(seed.gift.required("Seed", "gift")?)?,
+            parent_hash: seed
+                .parent_hash
+                .required("Seed", "parent_hash")?
+                .try_into()?,
+            note_data: self.note_data(seed.note_data.required("Seed", "note_data")?)?,
+        })
+    }
+
+    fn preimage(&mut self, preimage: PbHaxPreimage) -> Result<V1HaxPreimage, ConversionError> {
+        let hash = preimage.hash.required("HaxPreimage", "hash")?.try_into()?;
+        let mut slab: NounSlab<NockJammer> = NounSlab::new();
+        let value = match self.budget.as_deref_mut() {
+            Some(budget) => budget.cue_blob(&mut slab, preimage.value, "HaxPreimage.value")?,
+            None => {
+                const DEFAULT_PREIMAGE_MAX_NODES: usize = 1 << 20;
+                const DEFAULT_PREIMAGE_MAX_DEPTH: usize = 2_048;
+                let mut remaining_nodes = DEFAULT_PREIMAGE_MAX_NODES;
+                slab.cue_into_with_node_and_logical_budget(
+                    &preimage.value, &mut remaining_nodes, DEFAULT_PREIMAGE_MAX_DEPTH,
+                    DEFAULT_PREIMAGE_MAX_NODES,
+                )
+                .map_err(|_| ConversionError::Invalid("HaxPreimage.value"))?
+            }
+        };
+        Ok(V1HaxPreimage {
+            hash,
+            value: OwnedBasedNoun::from_noun(value, &slab.noun_space())
+                .map_err(|_| ConversionError::Invalid("HaxPreimage.value"))?,
+        })
+    }
+
+    fn witness(&mut self, witness: PbWitness) -> Result<V1Witness, ConversionError> {
+        Ok(V1Witness::new(
+            witness
+                .lock_merkle_proof
+                .required("Witness", "lock_merkle_proof")?
+                .try_into()?,
+            witness
+                .pkh_signature
+                .required("Witness", "pkh_signature")?
+                .try_into()?,
+            witness
+                .hax
+                .into_iter()
+                .map(|preimage| self.preimage(preimage))
+                .collect::<Result<Vec<_>, _>>()?,
+        ))
+    }
+
+    fn seeds(&mut self, seeds: Vec<PbSeed>) -> Result<v1::Seeds, ConversionError> {
+        seeds
+            .into_iter()
+            .map(|seed| self.seed(seed))
+            .collect::<Result<Vec<_>, _>>()
+            .map(v1::Seeds)
+    }
+
+    fn legacy_spend(&mut self, spend: PbLegacySpend) -> Result<Spend0, ConversionError> {
+        Ok(Spend0 {
+            signature: spend
+                .signature
+                .required("LegacySpend", "signature")?
+                .try_into()?,
+            fee: spend.fee.required("LegacySpend", "fee")?.into(),
+            seeds: self.seeds(spend.seeds)?,
+        })
+    }
+
+    fn witness_spend(&mut self, spend: PbWitnessSpend) -> Result<Spend1, ConversionError> {
+        Ok(Spend1 {
+            witness: self.witness(spend.witness.required("WitnessSpend", "witness")?)?,
+            fee: spend.fee.required("WitnessSpend", "fee")?.into(),
+            seeds: self.seeds(spend.seeds)?,
+        })
+    }
+
+    fn spend(&mut self, spend: PbSpend) -> Result<V1Spend, ConversionError> {
+        match spend.spend_kind.required("Spend", "spend_kind")? {
+            spend::SpendKind::Legacy(legacy) => self.legacy_spend(legacy).map(V1Spend::Legacy),
+            spend::SpendKind::Witness(witness) => self.witness_spend(witness).map(V1Spend::Witness),
+        }
+    }
+
+    fn spend_entry(&mut self, entry: PbSpendEntry) -> Result<(Name, V1Spend), ConversionError> {
+        Ok((
+            entry.name.required("SpendEntry", "name")?.try_into()?,
+            self.spend(entry.spend.required("SpendEntry", "spend")?)?,
+        ))
+    }
+
+    fn raw_transaction(&mut self, tx: PbRawTransaction) -> Result<V1RawTx, ConversionError> {
         let version_value = tx.version.required("RawTransaction", "version")?.value;
 
         let version = match version_value {
             1 => v1::Version::V1,
             _ => return Err(ConversionError::Invalid("invalid version")),
         };
+        let id = tx.id.required("RawTransaction", "id")?.try_into()?;
 
         let spends = tx
             .spends
             .into_iter()
-            .map(<(Name, V1Spend)>::try_from)
+            .map(|entry| self.spend_entry(entry))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(V1RawTx {
             version,
-            id: v0::Hash::try_from(tx.id.required("RawTransaction", "id")?)?,
+            id,
             spends: nockchain_types::tx_engine::v1::Spends(spends),
         })
     }
@@ -870,5 +1033,78 @@ mod tests {
 
         let decoded = V1RawTx::try_from(pb).expect("decode raw transaction");
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn public_tx_budget_counts_note_and_preimage_blobs_together() {
+        let value =
+            OwnedBasedNoun::cell(OwnedBasedNoun::atom(Belt(1)), OwnedBasedNoun::atom(Belt(2)));
+        let blob_bytes = value.jam_bytes().len();
+        let hash = sample_hash(10);
+        let expected = V1RawTx {
+            version: Version::V1,
+            id: sample_hash(20),
+            spends: v1::Spends(vec![(
+                Name::new(sample_hash(30), sample_hash(40)),
+                V1Spend::Witness(Spend1 {
+                    witness: V1Witness::new(
+                        LockMerkleProof::new_stub(
+                            SpendCondition::new(vec![LockPrimitive::Hax(Hax::new([hash.clone()]))]),
+                            1,
+                            sample_merkle_proof(),
+                        ),
+                        PkhSignature(Vec::new()),
+                        vec![V1HaxPreimage {
+                            hash,
+                            value: value.clone(),
+                        }],
+                    ),
+                    seeds: v1::Seeds(vec![V1Seed {
+                        output_source: None,
+                        lock_root: sample_hash(50),
+                        note_data: NoteData(vec![NoteDataEntry::new("memo".to_string(), value)]),
+                        gift: Nicks(10),
+                        parent_hash: sample_hash(60),
+                    }]),
+                    fee: Nicks(7),
+                }),
+            )]),
+        };
+        let pb = PbRawTransaction::from(expected.clone());
+        let limits = TransactionLimits {
+            collection_items: 1,
+            total_items: 7,
+            jam_bytes: 2 * blob_bytes,
+            jam_nodes: 6,
+            jam_depth: 1,
+        };
+        assert_eq!(
+            decode_raw_transaction(pb.clone(), limits).unwrap(),
+            expected
+        );
+
+        for smaller in [
+            TransactionLimits {
+                total_items: limits.total_items - 1,
+                ..limits
+            },
+            TransactionLimits {
+                jam_bytes: limits.jam_bytes - 1,
+                ..limits
+            },
+            TransactionLimits {
+                jam_nodes: limits.jam_nodes - 1,
+                ..limits
+            },
+            TransactionLimits {
+                jam_depth: limits.jam_depth - 1,
+                ..limits
+            },
+        ] {
+            assert!(matches!(
+                decode_raw_transaction(pb.clone(), smaller),
+                Err(ConversionError::ResourceLimit(_)),
+            ));
+        }
     }
 }

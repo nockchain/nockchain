@@ -4,9 +4,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem::size_of;
 
-use bytes::Bytes;
 use libp2p::PeerId;
-use nockapp::noun::slab::NounSlab;
+use nockapp::noun::slab::{CueError, NounSlab};
 use nockapp::utils::make_tas;
 use nockapp::NockAppError;
 use nockvm::noun::{Atom, Noun, NounAllocator, NounHandle, NounSpace, D, T};
@@ -31,6 +30,30 @@ const HEARD_ELDERS_MAX_IDS: usize = 24;
 /// amplification before the decoder allocates an attacker-selected number of
 /// nodes.
 pub(crate) const NETWORK_CUE_MAX_NODES: usize = 1_000_000;
+// Depth is measured after resolving shared subtrees, before a kernel poke.
+// Sized well above valid consensus blocks and transactions (including deep
+// witness.hax preimages and 2,048-leaf note-data) so transport cueing cannot
+// reject a valid block and split the chain, while linear ztree clamming and
+// NETWORK_CUE_MAX_LOGICAL_NODES bound adversarial work.
+const NETWORK_CUE_MAX_DEPTH: usize = 65_536;
+// Caps expanded logical node count across shared back-references so a compact
+// diamond DAG cannot freeze kernel type validation.
+const NETWORK_CUE_MAX_LOGICAL_NODES: usize = 16_000_000;
+// Inbound request items are small fixed structures (<= 17 nodes, depth <= 8).
+const REQUEST_ITEM_CUE_MAX_NODES: usize = 128;
+const REQUEST_ITEM_CUE_MAX_DEPTH: usize = 32;
+const REQUEST_ITEM_CUE_MAX_LOGICAL_NODES: usize = 128;
+
+pub(crate) fn is_local_cue_limit(error: &NockAppError) -> bool {
+    // Only treat exhaustion of the shared multi-item/range cue pool as a
+    // local-limit fallback; single-fact depth, logical-node, or full-budget
+    // overflows are malformed/oversized peer responses.
+    matches!(
+        error,
+        NockAppError::CueError(CueError::NodeLimitExceeded { max_nodes })
+            if *max_nodes < NETWORK_CUE_MAX_NODES
+    )
+}
 
 /// Additional heap budget for decoded container elements. Byte strings and
 /// string contents remain bounded by the codec's 10 MB wire limit; this budget
@@ -230,20 +253,26 @@ impl NockchainFact {
         } else if head.eq_bytes(b"heard-elders") {
             let elders_dat = root.as_cell()?.tail();
             let oldest = elders_dat.as_cell()?.head().as_atom()?.as_u64()?;
-            let elder_ids = elders_dat.as_cell()?.tail();
-            let elder_count = elder_ids.list_iter().take(HEARD_ELDERS_MAX_IDS + 1).count();
-            if elder_count > HEARD_ELDERS_MAX_IDS {
-                return Err(NockAppError::OtherError(format!(
-                    "heard-elders exceeded ancestor limit {HEARD_ELDERS_MAX_IDS}",
+            let mut cur = elders_dat.as_cell()?.tail();
+            let mut elder_id_nouns = Vec::new();
+            while cur.is_cell() {
+                if elder_id_nouns.len() >= HEARD_ELDERS_MAX_IDS {
+                    return Err(NockAppError::OtherError(format!(
+                        "heard-elders exceeded ancestor limit {HEARD_ELDERS_MAX_IDS}",
+                    )));
+                }
+                let cell = cur.as_cell()?;
+                elder_id_nouns.push(cell.head().noun());
+                cur = cell.tail();
+            }
+            if !cur.is_atom() || cur.as_atom()?.as_u64()? != 0 {
+                return Err(NockAppError::OtherError(String::from(
+                    "heard-elders ancestor list must be null-terminated",
                 )));
             }
-            let mut elder_id_strings = Vec::with_capacity(elder_count);
-            for id_noun in elder_ids.list_iter() {
-                elder_id_strings.push(tip5_hash_to_base58_stack(
-                    &mut slab,
-                    id_noun.noun(),
-                    &space,
-                )?);
+            let mut elder_id_strings = Vec::with_capacity(elder_id_nouns.len());
+            for id_noun in elder_id_nouns {
+                elder_id_strings.push(tip5_hash_to_base58_stack(&mut slab, id_noun, &space)?);
             }
             slab.modify(|response_noun| {
                 vec![D(tas!(b"fact")), D(FACT_POKE_VERSION), response_noun]
@@ -257,10 +286,22 @@ impl NockchainFact {
     }
 
     pub fn from_message_bytes(message: &[u8]) -> Result<Self, NockAppError> {
+        let mut remaining_nodes = NETWORK_CUE_MAX_NODES;
+        Self::from_message_bytes_with_budget(message, &mut remaining_nodes)
+    }
+
+    pub(crate) fn from_message_bytes_with_budget(
+        message: &[u8],
+        remaining_nodes: &mut usize,
+    ) -> Result<Self, NockAppError> {
         let mut slab = NounSlab::new();
-        let noun =
-            slab.cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
-        slab.set_root(noun);
+        let max_nodes = NETWORK_CUE_MAX_NODES.min(*remaining_nodes);
+        let mut fact_budget = max_nodes;
+        let decoded = slab.cue_into_with_node_and_logical_budget(
+            message, &mut fact_budget, NETWORK_CUE_MAX_DEPTH, NETWORK_CUE_MAX_LOGICAL_NODES,
+        );
+        *remaining_nodes -= max_nodes - fact_budget;
+        decoded?;
         Self::from_rooted_message_slab(slab)
     }
 
@@ -525,18 +566,22 @@ pub fn block_range_with_txs_request_message(
 pub(crate) fn decode_request_item_message(
     message: &[u8],
 ) -> Result<NockchainDataRequest, NockAppError> {
-    let mut request_slab: NounSlab = NounSlab::new();
-    let request_noun = request_slab
-        .cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
+    let mut request_slab = NounSlab::new();
+    let mut remaining_nodes = REQUEST_ITEM_CUE_MAX_NODES;
+    request_slab.cue_into_with_node_and_logical_budget(
+        message, &mut remaining_nodes, REQUEST_ITEM_CUE_MAX_DEPTH,
+        REQUEST_ITEM_CUE_MAX_LOGICAL_NODES,
+    )?;
     let space = request_slab.noun_space();
-    NockchainDataRequest::from_noun(request_noun, &space)
+    NockchainDataRequest::from_noun(unsafe { *request_slab.root() }, &space)
 }
 
 pub(crate) fn request_slab_from_message(message: &[u8]) -> Result<NounSlab, NockAppError> {
     let mut request_slab = NounSlab::new();
-    let request_noun = request_slab
-        .cue_into_with_max_nodes(Bytes::copy_from_slice(message), NETWORK_CUE_MAX_NODES)?;
-    request_slab.set_root(request_noun);
+    let mut remaining_nodes = NETWORK_CUE_MAX_NODES;
+    request_slab.cue_into_with_node_and_logical_budget(
+        message, &mut remaining_nodes, NETWORK_CUE_MAX_DEPTH, NETWORK_CUE_MAX_LOGICAL_NODES,
+    )?;
     Ok(request_slab)
 }
 
@@ -804,7 +849,7 @@ impl ResponseEnvelope {
                 let mut seen_tx_ids = BTreeSet::new();
                 for bundled in tx_envelopes {
                     Self::validate_id("heard-block-with-txs bundled tx_id", &bundled.tx_id)?;
-                    if !seen_tx_ids.insert(bundled.tx_id.clone()) {
+                    if !seen_tx_ids.insert(bundled.tx_id.as_str()) {
                         return Err(NockAppError::OtherError(format!(
                             "heard-block-with-txs duplicate bundled tx_id {}",
                             bundled.tx_id
@@ -814,9 +859,9 @@ impl ResponseEnvelope {
                 if let Some(remainder) = self.unincluded_tx_ids.as_ref() {
                     for tx_id in remainder {
                         Self::validate_id("heard-block-with-txs unincluded tx_id", tx_id)?;
-                        if seen_tx_ids.contains(tx_id) {
+                        if !seen_tx_ids.insert(tx_id.as_str()) {
                             return Err(NockAppError::OtherError(format!(
-                                "heard-block-with-txs tx_id {} is both bundled and unincluded",
+                                "heard-block-with-txs duplicate or overlapping unincluded tx_id {}",
                                 tx_id
                             )));
                         }
@@ -859,7 +904,7 @@ impl ResponseEnvelope {
                     Self::validate_id(
                         "heard-block-range-with-txs bundled block_id", &block.block_id,
                     )?;
-                    if !seen_block_ids.insert(block.block_id.clone()) {
+                    if !seen_block_ids.insert(block.block_id.as_str()) {
                         return Err(NockAppError::OtherError(format!(
                             "heard-block-range-with-txs duplicate block_id {}",
                             block.block_id
@@ -875,7 +920,7 @@ impl ResponseEnvelope {
                         Self::validate_id(
                             "heard-block-range-with-txs bundled tx_id", &bundled.tx_id,
                         )?;
-                        if !seen_tx_ids.insert(bundled.tx_id.clone()) {
+                        if !seen_tx_ids.insert(bundled.tx_id.as_str()) {
                             return Err(NockAppError::OtherError(format!(
                                 "heard-block-range-with-txs duplicate bundled tx_id {} in block {}",
                                 bundled.tx_id, block.block_id
@@ -884,9 +929,9 @@ impl ResponseEnvelope {
                     }
                     for tx_id in &block.unincluded_tx_ids {
                         Self::validate_id("heard-block-range-with-txs unincluded tx_id", tx_id)?;
-                        if seen_tx_ids.contains(tx_id) {
+                        if !seen_tx_ids.insert(tx_id.as_str()) {
                             return Err(NockAppError::OtherError(format!(
-                                "heard-block-range-with-txs tx_id {} is both bundled and unincluded in block {}",
+                                "heard-block-range-with-txs duplicate or overlapping unincluded tx_id {} in block {}",
                                 tx_id, block.block_id
                             )));
                         }
@@ -1612,16 +1657,19 @@ mod tests {
             height: u64,
         }
 
-        let encoded = serde_cbor::to_vec(&EnvelopeWithHeight {
-            kind: EnvelopeKind::HeardBlock,
-            block_id: Some(String::from("block-id")),
-            tx_id: None,
-            message: ByteBuf::from(vec![1, 2, 3]),
-            height: 42,
-        })
+        let encoded = cbor4ii::serde::to_vec(
+            Vec::new(),
+            &EnvelopeWithHeight {
+                kind: EnvelopeKind::HeardBlock,
+                block_id: Some(String::from("block-id")),
+                tx_id: None,
+                message: ByteBuf::from(vec![1, 2, 3]),
+                height: 42,
+            },
+        )
         .expect("test envelope should serialize");
 
-        let decoded: Result<ResponseEnvelope, _> = serde_cbor::from_slice(&encoded);
+        let decoded: Result<ResponseEnvelope, _> = cbor4ii::serde::from_slice(&encoded);
         assert!(decoded.is_err());
     }
 
@@ -1675,9 +1723,10 @@ mod tests {
             .validate()
             .expect("freshly constructed bundle envelope should validate");
 
-        let encoded = serde_cbor::to_vec(&envelope).expect("bundle envelope should serialize");
+        let encoded = cbor4ii::serde::to_vec(Vec::new(), &envelope)
+            .expect("bundle envelope should serialize");
         let decoded: ResponseEnvelope =
-            serde_cbor::from_slice(&encoded).expect("bundle envelope should deserialize");
+            cbor4ii::serde::from_slice(&encoded).expect("bundle envelope should deserialize");
         assert_eq!(decoded.kind, EnvelopeKind::HeardBlockWithTxs);
         assert_eq!(decoded.block_id.as_deref(), Some("bundle-block"));
         assert!(decoded.tx_id.is_none());
@@ -1898,9 +1947,10 @@ mod tests {
             .validate()
             .expect("freshly constructed range envelope should validate");
 
-        let encoded = serde_cbor::to_vec(&envelope).expect("range envelope should serialize");
+        let encoded =
+            cbor4ii::serde::to_vec(Vec::new(), &envelope).expect("range envelope should serialize");
         let decoded: ResponseEnvelope =
-            serde_cbor::from_slice(&encoded).expect("range envelope should deserialize");
+            cbor4ii::serde::from_slice(&encoded).expect("range envelope should deserialize");
         assert_eq!(decoded.kind, EnvelopeKind::HeardBlockRangeWithTxs);
         let decoded_blocks = decoded
             .range_blocks
@@ -1941,5 +1991,114 @@ mod tests {
     fn test_heard_block_range_envelope_rejects_empty_blocks() {
         let empty = ResponseEnvelope::heard_block_range_with_txs(Vec::new());
         assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn test_heard_elders_improper_list_returns_err_instead_of_panicking() {
+        let mut slab: NounSlab = NounSlab::new();
+        let tag = super::make_tas(&mut slab, "heard-elders").as_noun();
+        let payload = T(&mut slab, &[tag, D(0), D(1)]);
+        slab.set_root(payload);
+        let jammed = slab.jam();
+        let err = NockchainFact::from_message_bytes(jammed.as_ref())
+            .expect_err("improper heard-elders list must return Err");
+        assert!(err.to_string().contains("null-terminated"));
+    }
+
+    #[test]
+    fn test_duplicate_unincluded_tx_ids_rejected() {
+        let env = ResponseEnvelope::heard_block_with_txs(
+            String::from("blk1"),
+            vec![1],
+            vec![],
+            vec![String::from("tx1"), String::from("tx1")],
+        );
+        assert!(env.validate().is_err());
+
+        let range = ResponseEnvelope::heard_block_range_with_txs(vec![BundledBlockWithTxs {
+            block_id: String::from("blk1"),
+            block_message: ByteBuf::from(vec![1]),
+            tx_envelopes: vec![],
+            unincluded_tx_ids: vec![String::from("tx1"), String::from("tx1")],
+        }]);
+        assert!(range.validate().is_err());
+    }
+
+    #[test]
+    fn test_from_message_bytes_rejects_diamond_dag_bomb() {
+        let mut slab: NounSlab = NounSlab::new();
+        let mut node = D(0);
+        for _ in 0..40 {
+            node = nockvm::noun::Cell::new(&mut slab, node, node).as_noun();
+        }
+        slab.set_root(node);
+        let jammed = slab.jam();
+        let err = NockchainFact::from_message_bytes(jammed.as_ref())
+            .expect_err("diamond DAG bomb must be rejected before kernel poke");
+        assert!(matches!(
+            err,
+            super::NockAppError::CueError(super::CueError::LogicalNodeLimitExceeded { .. })
+        ));
+        assert!(!super::is_local_cue_limit(&err));
+    }
+
+    #[test]
+    fn test_decode_request_item_rejects_oversized_node_payload() {
+        let mut slab: NounSlab = NounSlab::new();
+        let mut list = D(0);
+        for i in 0..200u64 {
+            list = nockvm::noun::Cell::new(&mut slab, D(i), list).as_noun();
+        }
+        slab.set_root(list);
+        let jammed = slab.jam();
+        let err = decode_request_item_message(jammed.as_ref())
+            .expect_err("oversized request item must hit tight request cue cap");
+        assert!(matches!(
+            err,
+            super::NockAppError::CueError(
+                super::CueError::NodeLimitExceeded { .. }
+                    | super::CueError::DepthLimitExceeded { .. }
+            )
+        ));
+    }
+
+    #[test]
+    fn test_from_message_bytes_allows_deep_valid_payload_and_caps_extreme_depth() {
+        // Depth 5,000 exceeds the previous 4,096 cap (e.g., deep valid witness.hax
+        // preimages) and must decode without triggering DepthLimitExceeded.
+        let mut ok_slab: NounSlab = NounSlab::new();
+        let mut payload = D(0);
+        for _ in 0..5_000 {
+            payload = nockvm::noun::Cell::new(&mut ok_slab, D(0), payload).as_noun();
+        }
+        let tx_id = T(&mut ok_slab, &[D(1), D(2), D(3), D(4), D(5)]);
+        let raw_tx = T(&mut ok_slab, &[D(1), tx_id, payload]);
+        let ok_tag = super::make_tas(&mut ok_slab, "heard-tx").as_noun();
+        let heard_tx = T(&mut ok_slab, &[ok_tag, raw_tx]);
+        ok_slab.set_root(heard_tx);
+        let ok_jammed = ok_slab.jam();
+        let decoded = NockchainFact::from_message_bytes(ok_jammed.as_ref())
+            .expect("depth-5000 valid heard-tx payload must not be rejected");
+        assert!(matches!(decoded, NockchainFact::HeardTx(_, _)));
+
+        // Depth strictly above NETWORK_CUE_MAX_DEPTH must still fail closed.
+        let mut bad_slab: NounSlab = NounSlab::new();
+        let mut deep = D(0);
+        for _ in 0..=super::NETWORK_CUE_MAX_DEPTH {
+            deep = nockvm::noun::Cell::new(&mut bad_slab, D(0), deep).as_noun();
+        }
+        let bad_tag = super::make_tas(&mut bad_slab, "heard-tx").as_noun();
+        let bad_tx = T(&mut bad_slab, &[bad_tag, deep]);
+        bad_slab.set_root(bad_tx);
+        let bad_jammed = bad_slab.jam();
+        let err = NockchainFact::from_message_bytes(bad_jammed.as_ref())
+            .expect_err("payload exceeding NETWORK_CUE_MAX_DEPTH must be rejected");
+        assert!(matches!(
+            err,
+            super::NockAppError::CueError(super::CueError::DepthLimitExceeded {
+                max_depth: super::NETWORK_CUE_MAX_DEPTH
+            })
+        ));
+        assert!(!super::is_local_cue_limit(&err));
     }
 }

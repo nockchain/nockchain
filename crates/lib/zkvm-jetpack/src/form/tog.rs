@@ -1,10 +1,11 @@
-use nockchain_math::belt::Belt;
+use nockchain_math::belt::{based_check, Belt};
 use nockchain_math::mary::MarySlice;
 use nockchain_math::tip5::hash::{
     absorb as tip5_absorb, hash_belts_slice, hash_ten_cell as tip5_hash_ten_cell,
     squeeze as tip5_squeeze,
 };
 use nockchain_math::tip5::{DIGEST_LENGTH, RATE, STATE_SIZE};
+use nockvm::jets::util::BAIL_EXIT;
 use nockvm::jets::JetErr;
 
 use crate::based;
@@ -58,6 +59,107 @@ pub fn absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) {
     tip5_absorb(sponge, input);
 }
 
+/// Fallible wrapper around Tip5 sponge absorption that rejects non-based words
+/// before entering `tip5_absorb`.
+pub fn try_absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) -> Result<(), JetErr> {
+    if !sponge.iter().copied().all(based_check) || !input.iter().copied().all(based_check) {
+        return Err(BAIL_EXIT);
+    }
+    tip5_absorb(sponge, input);
+    Ok(())
+}
+
+fn proof_data_is_based(data: &ProofData) -> bool {
+    match data {
+        ProofData::MRoot { p } => p.iter().copied().all(based_check),
+        ProofData::Puzzle {
+            com,
+            nonce,
+            len,
+            leaf,
+            dyck,
+        } => {
+            com.iter().copied().all(based_check)
+                && nonce.iter().copied().all(based_check)
+                && based_check(*len)
+                && leaf.iter().copied().all(based_check)
+                && dyck.iter().copied().all(based_check)
+                && leaf
+                    .len()
+                    .checked_add(dyck.len())
+                    .and_then(|n| n.checked_add(1))
+                    .is_some()
+                && based_check(leaf.len() as u64)
+        }
+        ProofData::CompM { p, num } => p.iter().copied().all(based_check) && based_check(*num),
+        ProofData::Heights(heights) => {
+            heights.iter().copied().all(based_check)
+                && heights
+                    .len()
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_add(2))
+                    .is_some()
+                && (heights.len() as u64)
+                    .checked_add(1)
+                    .is_some_and(based_check)
+        }
+        ProofData::Codeword(fpoly) | ProofData::Evals(fpoly) => {
+            u32::try_from(fpoly.0.len()).is_ok()
+                && fpoly
+                    .as_slice()
+                    .iter()
+                    .all(|f| f.0.iter().all(|b| based_check(b.0)))
+        }
+        ProofData::Terms(bpoly) | ProofData::Poly(bpoly) => {
+            u32::try_from(bpoly.0.len()).is_ok()
+                && bpoly.as_slice().iter().all(|b| based_check(b.0))
+        }
+        ProofData::MPathBf(pp) => {
+            u32::try_from(pp.leaf.0.len()).is_ok()
+                && pp.leaf.as_slice().iter().all(|b| based_check(b.0))
+                && pp.path.iter().all(|h| h.iter().copied().all(based_check))
+                && pp
+                    .path
+                    .len()
+                    .checked_mul(16)
+                    .and_then(|n| n.checked_add(2))
+                    .is_some()
+                && (pp.path.len() as u64)
+                    .checked_mul(5)
+                    .and_then(|n| n.checked_add(1))
+                    .is_some_and(based_check)
+        }
+        ProofData::MPath(pp) => {
+            u32::try_from(pp.leaf.0.len()).is_ok()
+                && pp
+                    .leaf
+                    .as_slice()
+                    .iter()
+                    .all(|f| f.0.iter().all(|b| based_check(b.0)))
+                && pp.path.iter().all(|h| h.iter().copied().all(based_check))
+                && pp
+                    .path
+                    .len()
+                    .checked_mul(16)
+                    .and_then(|n| n.checked_add(2))
+                    .is_some()
+                && (pp.path.len() as u64)
+                    .checked_mul(5)
+                    .and_then(|n| n.checked_add(1))
+                    .is_some_and(based_check)
+        }
+    }
+}
+
+/// Validates all base-field elements and vector length arithmetic in `data`
+/// before computing its Tip5 transcript digest.
+pub fn try_hash_proof_data(data: &ProofData) -> Result<[u64; 5], JetErr> {
+    if !proof_data_is_based(data) {
+        return Err(BAIL_EXIT);
+    }
+    Ok(hash_proof_data(data))
+}
+
 fn squeeze(sponge: &mut [u64; STATE_SIZE]) -> [u64; RATE] {
     tip5_squeeze(sponge)
 }
@@ -85,14 +187,20 @@ pub fn absorb_proof_objects(objs: &[ProofData], hashes: &[[u64; 5]]) -> Result<T
     let objs = &objs[cached_hashes..];
     let hashes = &hashes[..cached_hashes];
 
-    let new_hashes = objs.iter().map(hash_proof_data).collect::<Vec<_>>();
+    if !hashes.iter().all(|h| h.iter().copied().all(based_check)) {
+        return Err(BAIL_EXIT);
+    }
+    let new_hashes = objs
+        .iter()
+        .map(try_hash_proof_data)
+        .collect::<Result<Vec<_>, JetErr>>()?;
 
     let mut sponge = [0; STATE_SIZE];
     for hash in hashes {
-        absorb(&mut sponge, &hash[..]);
+        try_absorb(&mut sponge, &hash[..])?;
     }
     for hash in new_hashes {
-        absorb(&mut sponge, &hash[..]);
+        try_absorb(&mut sponge, &hash[..])?;
     }
     Ok(Tog { sponge })
 }

@@ -9,7 +9,6 @@ use libp2p::swarm::ConnectionId;
 use libp2p::PeerId;
 use nockapp::driver::PokeResult;
 use nockapp::NockAppError;
-use nockvm::noun::NounAllocator;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, trace, warn};
 
@@ -20,8 +19,8 @@ use crate::driver::{
 };
 use crate::ip_block::PeerExclusions;
 use crate::messages::{
-    request_slab_from_message, BatchErrorClass, BatchResultStatus, NockchainFact, NockchainRequest,
-    NockchainResponse,
+    decode_request_item_message, request_slab_from_message, BatchErrorClass, BatchResultStatus,
+    NockchainDataRequest, NockchainFact, NockchainRequest, NockchainResponse,
 };
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{
@@ -100,38 +99,109 @@ pub(super) async fn handle_inbound_request(
         }
     }
 
-    if matches!(&request, NockchainRequest::BatchRequest { .. }) {
-        let admission = driver_state.lock().await.admit_request_from_connection(
-            connection_id, req_res_limits.ip_bucket_request_admission_limit,
-        );
-        if let IpBucketAdmission::Rejected {
-            bucket,
-            count,
-            limit,
-        } = admission
-        {
-            metrics.ip_bucket_request_rejected.increment();
-            metrics.requests_dropped.increment();
-            warn!(
-                peer = %peer,
-                bucket = %bucket,
-                count,
-                limit,
-                "Rejecting request because IP bucket request cap is exceeded"
+    match &request {
+        NockchainRequest::BatchRequest { .. } => {
+            let admission = driver_state.lock().await.admit_request_from_connection(
+                connection_id, req_res_limits.ip_bucket_request_admission_limit,
             );
-            record_local_peer_abuse(
-                &swarm_tx,
-                &driver_state,
-                &metrics,
-                &peer_exclusions,
-                peer,
-                LocalPeerAbuseAddress::Connection(connection_id),
-                LocalPeerAbuseKind::IpBucketRequestCap,
-                LocalPeerAbuseSeverity::Strong,
-                false,
-            )
-            .await?;
-            return Ok(());
+            match admission {
+                IpBucketAdmission::Rejected {
+                    bucket,
+                    count,
+                    limit,
+                } => {
+                    metrics.ip_bucket_request_rejected.increment();
+                    metrics.requests_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        bucket = %bucket,
+                        count,
+                        limit,
+                        "Rejecting request because IP bucket request cap is exceeded"
+                    );
+                    record_local_peer_abuse(
+                        &swarm_tx,
+                        &driver_state,
+                        &metrics,
+                        &peer_exclusions,
+                        peer,
+                        LocalPeerAbuseAddress::Connection(connection_id),
+                        LocalPeerAbuseKind::IpBucketRequestCap,
+                        LocalPeerAbuseSeverity::Strong,
+                        false,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                IpBucketAdmission::UnknownConnection => {
+                    metrics.requests_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        connection_id = ?connection_id,
+                        "Rejecting batch request from unknown connection before PoW verification"
+                    );
+                    return Ok(());
+                }
+                IpBucketAdmission::MissingIp => {
+                    metrics.requests_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        connection_id = ?connection_id,
+                        "Rejecting batch request from connection without canonical IP before PoW verification"
+                    );
+                    return Ok(());
+                }
+                IpBucketAdmission::Admitted { .. } => {}
+            }
+        }
+        NockchainRequest::AuthenticatedGossip { .. } => {
+            let admission = driver_state.lock().await.admit_gossip_from_connection(
+                connection_id, req_res_limits.gossip_bucket_capacity,
+                req_res_limits.gossip_bucket_refill_per_second,
+            );
+            match admission {
+                GossipBucketAdmission::Rejected { bucket } => {
+                    metrics.gossip_ip_bucket_rejected.increment();
+                    metrics.gossip_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        bucket = %bucket,
+                        "Rejecting gossip before PoW verification because IP bucket is over budget"
+                    );
+                    record_local_peer_abuse(
+                        &swarm_tx,
+                        &driver_state,
+                        &metrics,
+                        &peer_exclusions,
+                        peer,
+                        LocalPeerAbuseAddress::Connection(connection_id),
+                        LocalPeerAbuseKind::GossipBucketCap,
+                        LocalPeerAbuseSeverity::Strong,
+                        false,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                GossipBucketAdmission::UnknownConnection => {
+                    metrics.gossip_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        connection_id = ?connection_id,
+                        "Rejecting gossip from unknown connection before PoW verification"
+                    );
+                    return Ok(());
+                }
+                GossipBucketAdmission::MissingIp => {
+                    metrics.gossip_dropped.increment();
+                    warn!(
+                        peer = %peer,
+                        connection_id = ?connection_id,
+                        "Rejecting gossip from connection without canonical IP before PoW verification"
+                    );
+                    return Ok(());
+                }
+                GossipBucketAdmission::Admitted { .. } => {}
+            }
         }
     }
 
@@ -191,7 +261,12 @@ pub(super) async fn handle_inbound_request(
     if matches!(&request, NockchainRequest::AuthenticatedGossip { .. }) {
         metrics.authenticated_gossip_verified.increment();
     }
-    let addr = { driver_state.lock().await.connection_address(connection_id) };
+    let addr = {
+        driver_state
+            .lock()
+            .await
+            .connection_or_recent_address(connection_id)
+    };
     let endpoint = addr.as_ref().and_then(crate::p2p_util::quic_socket_addr);
     if let Some(addr) = addr {
         let addr_str = addr.to_string();
@@ -252,33 +327,6 @@ pub(super) async fn handle_inbound_request(
         match request {
             NockchainRequest::AuthenticatedGossip { message, .. } => {
                 trace!("handle_request_response: Gossip received");
-                let admission = driver_state.lock().await.admit_gossip_from_connection(
-                    connection_id,
-                    req_res_limits.gossip_bucket_capacity,
-                    req_res_limits.gossip_bucket_refill_per_second,
-                );
-                if let GossipBucketAdmission::Rejected { bucket } = admission {
-                    metrics.gossip_ip_bucket_rejected.increment();
-                    metrics.gossip_dropped.increment();
-                    warn!(
-                        peer = %peer,
-                        bucket = %bucket,
-                        "Rejecting gossip before jam decode because IP bucket is over budget"
-                    );
-                    record_local_peer_abuse(
-                        &swarm_tx,
-                        &driver_state,
-                        &metrics,
-                        &peer_exclusions,
-                        peer,
-                        LocalPeerAbuseAddress::Connection(connection_id),
-                        LocalPeerAbuseKind::GossipBucketCap,
-                        LocalPeerAbuseSeverity::Strong,
-                        false,
-                    )
-                    .await?;
-                    return Ok(());
-                }
                 let request_slab = request_slab_from_message(&message)?;
                 trace!("handle_request_response: Gossip noun parsed");
                 let driver_state_for_poke = driver_state.clone();
@@ -352,18 +400,11 @@ pub(super) async fn handle_inbound_request(
 
                     let wire = Libp2pWire::Gossip(peer);
 
-                    {
-                        let poke_slab = gossip.fact_poke();
-                        let space = poke_slab.noun_space();
-                        trace!(
-                            "Poking kernel with wire: {:?} noun: {:?}",
-                            wire,
-                            nockvm::noun::FullDebugCell {
-                                cell: unsafe { &poke_slab.root().as_cell()? },
-                                space: &space,
-                            }
-                        );
-                    }
+                    trace!(
+                        wire = ?wire,
+                        response = %response_fact_trace_summary(&gossip),
+                        "Poking kernel with gossip fact"
+                    );
 
                     if let Some((block_id, height)) = future_heard_block_details(&gossip)? {
                         let mut state_guard = track_state_arc.lock().await;
@@ -544,31 +585,100 @@ pub(super) async fn handle_inbound_request(
                     nonce,
                     "handle_request_response: BatchRequest received"
                 );
+                // Decode each BatchRequestItem once and hand the decoded
+                // request directly from estimation into execution.
+                let decoded_cache: Arc<
+                    std::sync::Mutex<Option<(u32, Result<NockchainDataRequest, BatchErrorClass>)>>,
+                > = Arc::new(std::sync::Mutex::new(None));
                 let results = execute_batch_request_items(
                     &items,
                     req_res_limits.gen2_batch_max_bytes,
                     |item| {
                         let driver_state = driver_state.clone();
-                        let item = item.clone();
+                        let decoded_cache = Arc::clone(&decoded_cache);
+                        let item_id = item.item_id;
+                        let decoded = if batch_request_item_too_large(item, req_res_limits) {
+                            warn!(
+                                peer = %peer,
+                                generation = "gen2",
+                                item_id,
+                                observed_bytes = item.message.len(),
+                                configured_cap = req_res_limits.gen2_item_max_bytes,
+                                "Batch request item exceeded per-item byte limit"
+                            );
+                            Err(BatchErrorClass::TooLarge)
+                        } else {
+                            match decode_request_item_message(&item.message) {
+                                Ok(req) => Ok(req),
+                                Err(err) => {
+                                    debug!(
+                                        peer = %peer,
+                                        item_id,
+                                        error = %err,
+                                        "Batch request item failed to decode"
+                                    );
+                                    Err(BatchErrorClass::Decode)
+                                }
+                            }
+                        };
                         async move {
-                            estimate_batch_request_item_response(
-                                &item,
-                                req_res_limits,
-                                &driver_state,
-                            )
-                            .await
+                            let (estimate, decoded) = match decoded {
+                                Ok(req) => {
+                                    let (est, req) = estimate_decoded_request_item_response(
+                                        req,
+                                        req_res_limits,
+                                        &driver_state,
+                                    )
+                                    .await?;
+                                    (Some(est), Ok(req))
+                                }
+                                Err(err) => (None, Err(err)),
+                            };
+                            *decoded_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some((item_id, decoded));
+                            Ok(estimate)
                         }
                     },
                     |item| {
                         let traffic = traffic.clone();
                         let metrics = metrics.clone();
                         let driver_state = driver_state.clone();
-                        let item = item.clone();
+                        let decoded_cache = Arc::clone(&decoded_cache);
+                        let item_id = item.item_id;
+                        let item_clone = item.clone();
                         async move {
-                            execute_batch_request_item(
-                                peer, &item, req_res_limits, &traffic, &metrics, &driver_state,
-                            )
-                            .await
+                            let cached = decoded_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take();
+                            let decoded = match cached {
+                                Some((cached_id, res)) if cached_id == item_id => res,
+                                _ => {
+                                    if batch_request_item_too_large(&item_clone, req_res_limits) {
+                                        Err(BatchErrorClass::TooLarge)
+                                    } else {
+                                        decode_request_item_message(&item_clone.message)
+                                            .map_err(|_| BatchErrorClass::Decode)
+                                    }
+                                }
+                            };
+                            match decoded {
+                                Ok(data_request) => {
+                                    execute_decoded_batch_request_item(
+                                        peer,
+                                        item_id,
+                                        data_request,
+                                        req_res_limits,
+                                        &traffic,
+                                        &metrics,
+                                        &driver_state,
+                                    )
+                                    .await
+                                }
+                                Err(err_class) => BatchItemExecutionOutcome::Failed(err_class),
+                            }
                         }
                     },
                 )

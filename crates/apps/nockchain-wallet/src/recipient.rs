@@ -249,6 +249,13 @@ impl RecipientSpecToken {
                         format_eth_addr_error(err)
                     )))
                 })?;
+                if parsed == EthAddress::ZERO {
+                    return Err(CrownError::Unknown(
+                        "Invalid EVM address: zero address (0x0000000000000000000000000000000000000000) is not allowed"
+                            .into(),
+                    )
+                    .into());
+                }
                 let parsed_root = resolve_bridge_lock_root(root.as_deref())?;
                 Ok(RecipientSpec::BridgeDeposit {
                     root: parsed_root,
@@ -397,7 +404,7 @@ fn lock_root(lock: &Lock) -> Result<Hash, NockAppError> {
         .map_err(|err| CrownError::Unknown(format!("unable to derive lock root: {err}")).into())
 }
 
-fn evm_address_to_based(evm_address: EthAddress) -> [u64; 3] {
+pub(super) fn evm_address_to_based(evm_address: EthAddress) -> [u64; 3] {
     let mut be = [0_u8; 32];
     be[12..].copy_from_slice(evm_address.as_slice());
     let limbs = Hash::from_be_bytes(&be).to_array();
@@ -812,6 +819,27 @@ mod tests {
             let decoded = RecipientSpec::from_noun(&noun, &space)
                 .expect("recipient spec should decode from noun");
             assert_eq!(decoded, spec);
+        }
+    }
+
+    #[test]
+    fn bridge_deposit_rejects_zero_evm_address() {
+        for zero in [
+            "0x0000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000",
+        ] {
+            let token = RecipientSpecToken::BridgeDeposit {
+                root: None,
+                evm_address: zero.to_string(),
+                amount: 100,
+            };
+            let err = token
+                .into_recipient_spec()
+                .expect_err("zero EVM address must be rejected");
+            assert!(
+                err.to_string().contains("zero address"),
+                "unexpected error for {zero}: {err}"
+            );
         }
     }
 }

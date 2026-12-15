@@ -589,7 +589,8 @@ mod tests {
         let mut manual = Vec::new();
         proof.encode_bincode1(&mut manual).expect("manual encode");
         let serde_shape = SerdePlainProof::from(&proof);
-        let bincode = bincode1::serialize(&serde_shape).expect("bincode1 serialize");
+        let bincode = bincode::serde::encode_to_vec(&serde_shape, bincode::config::legacy())
+            .expect("bincode legacy serialize");
 
         assert_eq!(
             manual, bincode,
@@ -653,8 +654,10 @@ mod tests {
 
         let mut encoded = Vec::new();
         proof.encode_bincode1(&mut encoded).unwrap();
-        let decoded: SerdePlainProof =
-            bincode1::deserialize(&encoded).expect("strict bincode-1 decode");
+        let (decoded, consumed): (SerdePlainProof, usize) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::legacy())
+                .expect("strict bincode-1 decode");
+        assert_eq!(consumed, encoded.len());
         assert_eq!(decoded, expected);
         assert!(decoded.moe.is_none());
         assert_eq!(*encoded.last().unwrap(), BINCODE_OPTION_NONE_TAG);
@@ -699,12 +702,19 @@ mod tests {
         };
         assert_eq!(manual[dense_len - 1], BINCODE_OPTION_SOME_TAG);
 
-        // Byte-exact vs the real bincode 1 oracle.
-        let oracle = bincode1::serialize(&SerdePlainProof::from(&proof)).unwrap();
+        // Byte-exact vs legacy bincode layout.
+        let oracle = bincode::serde::encode_to_vec(
+            &SerdePlainProof::from(&proof),
+            bincode::config::legacy(),
+        )
+        .unwrap();
         assert_eq!(manual, oracle, "MoE tail must match Pearl bincode layout");
 
         // Round-trips through strict bincode deserialize, moe present + equal.
-        let decoded: SerdePlainProof = bincode1::deserialize(&manual).expect("decode MoE share");
+        let (decoded, consumed): (SerdePlainProof, usize) =
+            bincode::serde::decode_from_slice(&manual, bincode::config::legacy())
+                .expect("decode MoE share");
+        assert_eq!(consumed, manual.len());
         assert_eq!(decoded, SerdePlainProof::from(&proof));
         assert!(decoded.moe.is_some());
     }

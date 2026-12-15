@@ -1,11 +1,11 @@
 use bs58;
 use ibig::UBig;
-use nockvm::jets::util::BAIL_FAIL;
+use nockvm::jets::util::BAIL_EXIT;
 use nockvm::jets::JetErr;
 use noun_serde::{NounDecode, NounEncode};
 use once_cell::sync::Lazy;
 
-use crate::belt::{bneg, Belt, PRIME};
+use crate::belt::{based_check, bneg, Belt, PRIME};
 use crate::bpoly::{bpegcd, bpscal};
 
 pub static G_ORDER: Lazy<UBig> = Lazy::new(|| {
@@ -70,6 +70,8 @@ pub struct CheetahPoint {
 impl CheetahPoint {
     ///  A pubkey consists of a leading 1 byte and 12 base field elements that are 8 bytes each. (12*8) + 1 = 97.
     const BYTES: usize = 97;
+    ///  Maximum base58 length for any 97-byte value (`ceil(97 * 8 / log2(58)) = 133`).
+    const MAX_BASE58_LEN: usize = 133;
     ///  The documented format/version prefix byte written by `into_base58`.
     const FORMAT_PREFIX: u8 = 0x1;
     pub fn into_base58(&self) -> Result<String, CheetahError> {
@@ -85,6 +87,13 @@ impl CheetahPoint {
         Ok(bs58::encode(bytes).into_string())
     }
     pub fn from_base58(b58: &str) -> Result<Self, CheetahError> {
+        // Bound input length before invoking bs58::decode (which is O(N^2)).
+        if b58.len() > Self::MAX_BASE58_LEN {
+            if b58.starts_with("zpub") {
+                return Err(CheetahError::ZPubUsed);
+            }
+            return Err(CheetahError::InvalidLength(b58.len()));
+        }
         let v = bs58::decode(b58).into_vec()?;
         if v.len() != Self::BYTES {
             if b58.starts_with("zpub") {
@@ -103,7 +112,11 @@ impl CheetahPoint {
             .chunks_exact(8)
             .map(|a| {
                 let arr = <[u8; 8]>::try_from(a).map_err(|_| CheetahError::ArrayConversion)?;
-                Ok(Belt(u64::from_be_bytes(arr)))
+                let word = u64::from_be_bytes(arr);
+                if !based_check(word) {
+                    return Err(CheetahError::NotOnCurve);
+                }
+                Ok(Belt(word))
             })
             .collect::<Result<Vec<Belt>, CheetahError>>()?;
 
@@ -122,12 +135,18 @@ impl CheetahPoint {
         }
     }
 
+    pub fn is_based(&self) -> bool {
+        self.x.0.iter().all(|b| based_check(b.0)) && self.y.0.iter().all(|b| based_check(b.0))
+    }
+
     pub fn in_curve(&self) -> bool {
         if *self == A_ID {
             return true;
         }
-        let scaled = ch_scal_big(&G_ORDER, self).expect("scalar multiplication should succeed");
-        scaled == A_ID
+        if self.inf || !self.is_based() {
+            return false;
+        }
+        ch_scal_big(&G_ORDER, self).is_ok_and(|scaled| scaled == A_ID)
     }
 }
 
@@ -182,7 +201,7 @@ pub fn f6_mul(f: &F6lt, g: &F6lt) -> F6lt {
 #[inline(always)]
 pub fn f6_inv(f: &F6lt) -> Result<F6lt, JetErr> {
     if f == &F6_ZERO {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
     let mut res = [Belt(0); 6];
     // length of d is at most min(6, 7) + 1
@@ -198,6 +217,9 @@ pub fn f6_inv(f: &F6lt) -> Result<F6lt, JetErr> {
         &mut u,
         &mut v,
     );
+    if d[0].0 == 0 {
+        return Err(BAIL_EXIT);
+    }
     let inv = d[0].inv();
     bpscal(inv, &u, &mut res);
     Ok(F6lt(res))
@@ -513,5 +535,44 @@ mod test {
 
         assert_eq!(res, exp_pt);
         Ok(())
+    }
+
+    #[test]
+    fn from_base58_and_in_curve_reject_non_based_limbs_without_panicking() {
+        let encoded = A_GEN.into_base58().expect("A_GEN should encode");
+        let mut raw = bs58::decode(encoded).into_vec().expect("valid base58");
+        raw[1..9].copy_from_slice(&PRIME.to_be_bytes());
+        let non_based_b58 = bs58::encode(raw).into_string();
+        assert!(CheetahPoint::from_base58(&non_based_b58).is_err());
+
+        let mut non_based_pt = A_GEN;
+        non_based_pt.y.0[0] = Belt(PRIME);
+        assert!(!non_based_pt.in_curve());
+
+        let non_canonical_inf = CheetahPoint {
+            x: F6_ONE,
+            y: F6_ONE,
+            inf: true,
+        };
+        assert!(!non_canonical_inf.in_curve());
+        assert!(A_ID.in_curve());
+    }
+
+    #[test]
+    fn from_base58_rejects_oversized_input_before_decoding() {
+        let max_97_bytes = bs58::encode([0xffu8; CheetahPoint::BYTES]).into_string();
+        assert_eq!(max_97_bytes.len(), CheetahPoint::MAX_BASE58_LEN);
+
+        let oversized = "z".repeat(65_536);
+        assert!(matches!(
+            CheetahPoint::from_base58(&oversized),
+            Err(CheetahError::InvalidLength(65_536))
+        ));
+
+        let oversized_zpub = format!("zpub{}", "1".repeat(200));
+        assert!(matches!(
+            CheetahPoint::from_base58(&oversized_zpub),
+            Err(CheetahError::ZPubUsed)
+        ));
     }
 }

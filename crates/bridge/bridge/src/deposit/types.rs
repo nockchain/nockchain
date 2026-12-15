@@ -114,13 +114,10 @@ const NOCK_BASE_UNIT: u128 = 10_000_000_000_000_000;
 /// 1 nick = 10^16 / 65,536 = 152,587,890,625 NOCK base units.
 const NOCK_BASE_PER_NICK: u128 = NOCK_BASE_UNIT / NICKS_PER_NOCK;
 
-/// Compute proposal hash:
-/// `keccak256(abi.encodePacked(txId[0..4], name_first[0..4], name_last[0..4], recipient, amount, blockHeight, asOf[0..4], nonce))`
-///
-/// NOTE: `amount` is in nicks (Nockchain internal units), but the hash is computed
-/// with the amount converted to NOCK base units to match the Solidity contract.
+/// Encode the deposit fields exactly as Solidity's packed hash payload. The
+/// amount is converted from nicks into NOCK base units here.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_proposal_hash(
+fn proposal_preimage(
     tx_id: &[u64; 5],
     name_first: &[u64; 5],
     name_last: &[u64; 5],
@@ -129,8 +126,8 @@ pub fn compute_proposal_hash(
     block_height: u64,
     as_of: &[u64; 5],
     nonce: u64,
-) -> [u8; 32] {
-    let mut encoded = Vec::new();
+) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(276);
 
     for limb in tx_id {
         encoded.extend_from_slice(&limb.to_be_bytes());
@@ -156,7 +153,35 @@ pub fn compute_proposal_hash(
     let nonce_u256 = U256::from(nonce);
     encoded.extend_from_slice(&nonce_u256.to_be_bytes::<32>());
 
-    keccak256(&encoded)
+    encoded
+}
+
+/// Compute the deposit proposal hash verified on-chain by deployed Base mainnet
+/// `MessageInbox.sol:_computeDepositHash`:
+/// `keccak256(abi.encodePacked(txId[0..4], name_first[0..4], name_last[0..4], recipient, amount, blockHeight, asOf[0..4], nonce))`
+///
+/// NOTE: `amount` is in nicks (Nockchain internal units), converted to NOCK
+/// base units (`NOCK_BASE_PER_NICK`) before hashing to match Solidity.
+///
+/// MAINNET CONTRACT COMPATIBILITY INVARIANT:
+/// This hash format is live on Base mainnet `MessageInbox.sol`. Do not alter
+/// the preimage, domain prefix, or field encoding without an explicit
+/// coordinated smart-contract upgrade ceremony, cutover/activation procedure,
+/// and explicit signoff from Nock Community Co.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_proposal_hash(
+    tx_id: &[u64; 5],
+    name_first: &[u64; 5],
+    name_last: &[u64; 5],
+    recipient: &[u8; 20],
+    amount: u64,
+    block_height: u64,
+    as_of: &[u64; 5],
+    nonce: u64,
+) -> [u8; 32] {
+    keccak256(&proposal_preimage(
+        tx_id, name_first, name_last, recipient, amount, block_height, as_of, nonce,
+    ))
 }
 
 /// ProposedBaseCallData contains the list of eth signature requests
@@ -170,9 +195,7 @@ pub struct ProposedBaseCallData {
 /// Nock deposit request data matching Hoon `nock-deposit-request`:
 /// `[tx-id=tx-id:t name=nname:t recipient=base-addr amount=@ block-height=@ as-of=nock-hash nonce=@]`
 ///
-/// This structure contains all fields needed to compute the keccak256 hash
-/// that will be signed. The hash is computed over the ABI-encoded tuple of
-/// these fields: `keccak256(abi.encode(txId, name.first, name.last, recipient, amount, blockHeight, asOf, nonce))`
+/// The signature hash matches deployed `MessageInbox.sol:_computeDepositHash`.
 #[derive(Debug, Clone, NounEncode, NounDecode)]
 pub struct NockDepositRequestData {
     pub tx_id: Tip5Hash,
@@ -256,4 +279,35 @@ pub struct DepositSettlementData {
 pub struct DepositSettlementFee {
     pub address: AtomBytes,
     pub amount: u64,
+}
+
+#[cfg(test)]
+mod proposal_hash_tests {
+    use super::*;
+
+    #[test]
+    fn deposit_hash_matches_deployed_message_inbox_packed_preimage() {
+        let tx_id = [1, 2, 3, 4, 5];
+        let name_first = [6, 7, 8, 9, 10];
+        let name_last = [11, 12, 13, 14, 15];
+        let as_of = [16, 17, 18, 19, 20];
+        let recipient = [0x42; 20];
+        let amount = 2;
+        let block_height = 42;
+        let nonce = 1;
+
+        let preimage = proposal_preimage(
+            &tx_id, &name_first, &name_last, &recipient, amount, block_height, &as_of, nonce,
+        );
+        // Deployed MessageInbox.sol:_computeDepositHash packs:
+        // txId (40) || nameFirst (40) || nameLast (40) || recipient (20) ||
+        // amount (32) || blockHeight (32) || asOf (40) || depositNonce (32) = 276 bytes.
+        assert_eq!(preimage.len(), 276);
+        assert_eq!(
+            compute_proposal_hash(
+                &tx_id, &name_first, &name_last, &recipient, amount, block_height, &as_of, nonce,
+            ),
+            keccak256(&preimage)
+        );
+    }
 }

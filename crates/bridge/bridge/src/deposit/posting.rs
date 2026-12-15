@@ -5,14 +5,18 @@ use crate::core::deposit::posting::{
     PostingCandidateDecision, PostingPlanner, PostingReadyProposal, PostingTickPlanInput,
 };
 use crate::core::loop_policy::PostingLoopPolicy;
-use crate::deposit::cache::{ProposalCache, ProposalState};
+use crate::deposit::cache::{ProposalCache, ProposalState, ProposalStatus as CacheProposalStatus};
 use crate::deposit::ports::BaseContractPort;
 use crate::deposit::types::{DepositId, DepositSubmission, SignatureSet};
 use crate::observability::metrics;
 use crate::observability::status::{BridgeStatus, BridgeStatusState, LastSubmittedDeposit};
+use crate::observability::tui::types::AlertSeverity;
+use crate::shared::ingress::proto::DepositConfirmationBroadcast;
 use crate::shared::types::NodeConfig;
 
 const SUBMIT_DEPOSIT_TIMEOUT_SECS: u64 = 60;
+const RECONCILE_POLL_INTERVAL_SECS: u64 = 10;
+const RECONCILE_MAX_BACKOFF_SECS: u64 = 60;
 
 fn system_time_secs(now: SystemTime) -> u64 {
     now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -164,6 +168,48 @@ fn spawn_deposit_confirmation_broadcast(
 #[derive(Clone, Debug, Default)]
 pub struct PostingTickState {
     pub ticks_executed: u64,
+    last_reported_gap: Option<u64>,
+    last_reconciled_at: Option<u64>,
+    last_reconciled_nonce: Option<u64>,
+    last_reconciled_hashes: Vec<[u8; 32]>,
+    reconcile_backoff_secs: u64,
+    consecutive_reconcile_errors: u32,
+    last_reconcile_unavailable: bool,
+    active_gap: Option<u64>,
+    last_cursor_gaps: usize,
+}
+
+impl PostingTickState {
+    fn reset_reconciliation_throttle(&mut self) {
+        self.last_reconciled_at = None;
+        self.last_reconciled_nonce = None;
+        self.last_reconciled_hashes.clear();
+        self.reconcile_backoff_secs = 0;
+        self.consecutive_reconcile_errors = 0;
+        self.last_reconcile_unavailable = false;
+        self.active_gap = None;
+        self.last_cursor_gaps = 0;
+    }
+
+    fn should_reconcile(
+        &self,
+        now_secs: u64,
+        last_chain_nonce: u64,
+        candidate_hashes: &[[u8; 32]],
+    ) -> bool {
+        let Some(last_at) = self.last_reconciled_at else {
+            return true;
+        };
+        if self.last_reconciled_nonce != Some(last_chain_nonce)
+            || self.last_reconciled_hashes.as_slice() != candidate_hashes
+        {
+            return true;
+        }
+        let interval = self
+            .reconcile_backoff_secs
+            .max(RECONCILE_POLL_INTERVAL_SECS);
+        now_secs.saturating_sub(last_at) >= interval
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,6 +221,10 @@ pub struct PostingTickInput {
 pub struct PostingTickOutcome {
     pub ready_proposals: usize,
     pub submitted: usize,
+    pub reconciled: usize,
+    pub not_confirmed: usize,
+    pub cursor_gaps: usize,
+    pub settlement_unavailable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +232,6 @@ enum PostingSubmissionExecutionResult {
     Submitted,
     ProposalNoLongerReady,
     SignatureFetchFailed,
-    MarkPostingFailed,
     SubmitFailed,
     SubmitTimedOut,
 }
@@ -290,18 +339,16 @@ impl<B: BaseContractPort> PostingTickContext<B> {
         proposal_hash: [u8; 32],
         proposal_id: &str,
         now: SystemTime,
-        now_secs: u64,
     ) -> PostingSubmissionExecutionResult {
         use serde_bytes::ByteBuf;
         use tracing::{error, info, warn};
 
-        use crate::observability::tui::types::{AlertSeverity, BatchStatus, ProposalStatus};
-        use crate::shared::ingress::proto::DepositConfirmationBroadcast;
+        use crate::observability::tui::types::{BatchStatus, ProposalStatus};
 
         let signatures = match self
             .ports
             .proposal_cache
-            .get_signatures_for_posting(deposit_id)
+            .begin_posting(deposit_id, &proposal_hash)
         {
             Ok(Some(sigs)) => sigs,
             Ok(None) => {
@@ -319,21 +366,9 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                     proposal_hash=%proposal_id,
                     "failed to get signatures for posting"
                 );
-                let _ = self.ports.proposal_cache.mark_failed(deposit_id);
                 return PostingSubmissionExecutionResult::SignatureFetchFailed;
             }
         };
-
-        if let Err(e) = self.ports.proposal_cache.mark_posting(deposit_id) {
-            error!(
-                target: "bridge.posting",
-                error=%e,
-                proposal_hash=%proposal_id,
-                "failed to mark proposal as posting"
-            );
-            return PostingSubmissionExecutionResult::MarkPostingFailed;
-        }
-
         self.control
             .bridge_status
             .update_batch_status(BatchStatus::Submitting {
@@ -386,7 +421,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                     proposal_hash=%proposal_id,
                     tx_hash=%result.tx_hash,
                     block_number=%result.block_number,
-                    "successfully posted deposit to BASE"
+                    "Base included the deposit transaction; waiting for exact confirmation"
                 );
 
                 self.control
@@ -396,29 +431,6 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                         base_tx_hash: result.tx_hash.clone(),
                         base_block_number: result.block_number,
                     });
-
-                let _ = self.ports.proposal_cache.mark_confirmed(deposit_id);
-
-                let confirmation_msg = DepositConfirmationBroadcast {
-                    deposit_id: deposit_id.to_bytes(),
-                    proposal_hash: proposal_hash.to_vec(),
-                    tx_hash: result.tx_hash.as_bytes().to_vec(),
-                    block_number: result.block_number,
-                    timestamp: now_secs,
-                };
-                spawn_deposit_confirmation_broadcast(
-                    self.node.peers.as_ref(),
-                    &confirmation_msg,
-                    proposal_id,
-                );
-
-                if let Some(mut proposal) = self.control.bridge_status.find_proposal(proposal_id) {
-                    proposal.status = ProposalStatus::Executed;
-                    proposal.tx_hash = Some(result.tx_hash);
-                    proposal.submitted_at_block = Some(result.block_number);
-                    proposal.executed_at_block = Some(result.block_number);
-                    self.control.bridge_status.update_proposal(proposal);
-                }
 
                 self.control
                     .bridge_status
@@ -433,21 +445,31 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                     "failed to post deposit to BASE"
                 );
 
-                let _ = self.ports.proposal_cache.mark_failed(deposit_id);
-
-                if let Some(mut proposal) = self.control.bridge_status.find_proposal(proposal_id) {
+                let marked_failed = self
+                    .ports
+                    .proposal_cache
+                    .mark_failed(deposit_id, &proposal_hash)
+                    .unwrap_or(false);
+                if let Some(mut proposal) = self
+                    .control
+                    .bridge_status
+                    .find_proposal(proposal_id)
+                    .filter(|_| marked_failed)
+                {
                     proposal.status = ProposalStatus::Failed {
                         reason: format!("BASE submission failed: {}", e),
                     };
                     self.control.bridge_status.update_proposal(proposal);
                 }
 
-                self.control.bridge_status.push_alert(
-                    AlertSeverity::Error,
-                    "Proposal Failed".to_string(),
-                    format!("Failed to post deposit {}: {}", proposal_id, e),
-                    "posting-loop".to_string(),
-                );
+                if marked_failed {
+                    self.control.bridge_status.push_alert(
+                        AlertSeverity::Error,
+                        "Proposal Failed".to_string(),
+                        format!("Failed to post deposit {}: {}", proposal_id, e),
+                        "posting-loop".to_string(),
+                    );
+                }
 
                 self.control
                     .bridge_status
@@ -462,9 +484,17 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                     "posting to BASE timed out"
                 );
 
-                let _ = self.ports.proposal_cache.mark_failed(deposit_id);
-
-                if let Some(mut proposal) = self.control.bridge_status.find_proposal(proposal_id) {
+                let marked_failed = self
+                    .ports
+                    .proposal_cache
+                    .mark_failed(deposit_id, &proposal_hash)
+                    .unwrap_or(false);
+                if let Some(mut proposal) = self
+                    .control
+                    .bridge_status
+                    .find_proposal(proposal_id)
+                    .filter(|_| marked_failed)
+                {
                     proposal.status = ProposalStatus::Failed {
                         reason: format!(
                             "BASE submission timed out after {}s",
@@ -474,15 +504,17 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                     self.control.bridge_status.update_proposal(proposal);
                 }
 
-                self.control.bridge_status.push_alert(
-                    AlertSeverity::Error,
-                    "Proposal Failed".to_string(),
-                    format!(
-                        "Failed to post deposit {}: timed out after {}s",
-                        proposal_id, SUBMIT_DEPOSIT_TIMEOUT_SECS
-                    ),
-                    "posting-loop".to_string(),
-                );
+                if marked_failed {
+                    self.control.bridge_status.push_alert(
+                        AlertSeverity::Error,
+                        "Proposal Failed".to_string(),
+                        format!(
+                            "Failed to post deposit {}: timed out after {}s",
+                            proposal_id, SUBMIT_DEPOSIT_TIMEOUT_SECS
+                        ),
+                        "posting-loop".to_string(),
+                    );
+                }
 
                 self.control
                     .bridge_status
@@ -504,43 +536,210 @@ impl<B: BaseContractPort> PostingTickContext<B> {
         state.ticks_executed = state.ticks_executed.saturating_add(1);
         let mut outcome = PostingTickOutcome::default();
 
-        let ready_proposals = match self.ports.proposal_cache.ready_proposals() {
-            Ok(proposals) => proposals,
-            Err(e) => {
-                error!(target: "bridge.posting", error=%e, "failed to fetch ready proposals");
+        match self.ports.proposal_cache.has_unconfirmed_deposits() {
+            Ok(true) => {}
+            Ok(false) => {
+                state.reset_reconciliation_throttle();
                 return outcome;
             }
-        };
-
-        if ready_proposals.is_empty() {
-            return outcome;
+            Err(err) => {
+                error!(target: "bridge.posting", error=%err, "failed to read cached deposits");
+                return outcome;
+            }
         }
-        outcome.ready_proposals = ready_proposals.len();
 
         let last_chain_nonce = match self.ports.base_bridge.get_last_deposit_nonce().await {
             Ok(n) => n,
             Err(e) => {
                 error!(target: "bridge.posting", error=%e, "failed to query lastDepositNonce from chain");
+                outcome.settlement_unavailable = true;
                 return outcome;
             }
         };
         self.control
             .bridge_status
             .update_last_deposit_nonce(last_chain_nonce);
-        let next_nonce = last_chain_nonce + 1;
-
-        debug!(
-            target: "bridge.posting",
-            last_chain_nonce=last_chain_nonce,
-            next_nonce=next_nonce,
-            "queried chain for deposit nonce"
-        );
-
         let now_secs = system_time_secs(input.now);
+        let candidates = match self
+            .ports
+            .proposal_cache
+            .settlement_candidates(last_chain_nonce)
+        {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                error!(target: "bridge.posting", error=%err, "failed to snapshot deposit settlement candidates");
+                return outcome;
+            }
+        };
+        let mut first_gap = None;
+        let candidate_hashes: Vec<[u8; 32]> = candidates
+            .iter()
+            .map(|candidate| candidate.proposal_hash)
+            .collect();
+        if candidates.is_empty() {
+            state.reset_reconciliation_throttle();
+        } else if !state.should_reconcile(now_secs, last_chain_nonce, &candidate_hashes) {
+            if state.last_reconcile_unavailable {
+                outcome.settlement_unavailable = true;
+                return outcome;
+            }
+            if let Some(gap_nonce) = state.active_gap {
+                first_gap = Some(gap_nonce);
+                outcome.cursor_gaps = state.last_cursor_gaps;
+            } else {
+                outcome.not_confirmed = candidates.len();
+            }
+        } else {
+            let mut reconciliation = match self
+                .ports
+                .base_bridge
+                .reconcile_deposits(&candidates)
+                .await
+            {
+                Ok(reconciliation) => reconciliation,
+                Err(err) => {
+                    outcome.settlement_unavailable = true;
+                    state.consecutive_reconcile_errors =
+                        state.consecutive_reconcile_errors.saturating_add(1);
+                    state.last_reconciled_at = Some(now_secs);
+                    state.last_reconciled_nonce = Some(last_chain_nonce);
+                    state.last_reconciled_hashes = candidate_hashes;
+                    state.reconcile_backoff_secs = RECONCILE_POLL_INTERVAL_SECS
+                        .saturating_mul(
+                            1u64 << state.consecutive_reconcile_errors.saturating_sub(1).min(3),
+                        )
+                        .min(RECONCILE_MAX_BACKOFF_SECS);
+                    state.last_reconcile_unavailable = true;
+                    error!(target: "bridge.posting", error=%err, "exact Base deposit settlement unavailable");
+                    return outcome;
+                }
+            };
+            state.consecutive_reconcile_errors = 0;
+            state.last_reconcile_unavailable = false;
+            if reconciliation.confirmed_nonce > last_chain_nonce {
+                outcome.settlement_unavailable = true;
+                debug!(target: "bridge.posting", "Base deposit cursor advanced during reconciliation");
+                return outcome;
+            }
+            let mut remaining_hashes = Vec::new();
+            for candidate in candidates {
+                let nonce = candidate.proposal.nonce;
+                let Some(receipt) = reconciliation.receipts.remove(&candidate.proposal_hash) else {
+                    remaining_hashes.push(candidate.proposal_hash);
+                    if nonce <= reconciliation.confirmed_nonce {
+                        outcome.cursor_gaps += 1;
+                        first_gap.get_or_insert(nonce);
+                    } else {
+                        outcome.not_confirmed += 1;
+                    }
+                    continue;
+                };
+                let previous = match self
+                    .ports
+                    .proposal_cache
+                    .mark_confirmed(&candidate.deposit_id, &candidate.proposal_hash, receipt)
+                {
+                    Ok(Some(previous)) => previous,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        error!(target: "bridge.posting", error=%err, nonce, "unable to cache verified Base deposit receipt");
+                        return outcome;
+                    }
+                };
+                if previous != CacheProposalStatus::Confirmed {
+                    outcome.reconciled += 1;
+                    let proposal_id = hex::encode(candidate.proposal_hash);
+                    self.control
+                        .bridge_status
+                        .confirm_deposit_proposal(&proposal_id, receipt);
+                    info!(
+                        target: "bridge.posting", nonce, tx_hash=%receipt.tx_hash,
+                        block_number=receipt.block_number, "confirmed exact Base deposit"
+                    );
+                    if previous == CacheProposalStatus::Posting {
+                        let confirmation = DepositConfirmationBroadcast {
+                            deposit_id: candidate.deposit_id.to_bytes(),
+                            proposal_hash: candidate.proposal_hash.to_vec(),
+                            // Preserve the existing hex-text form on the wire.
+                            tx_hash: receipt.tx_hash.to_string().into_bytes(),
+                            block_number: receipt.block_number,
+                            timestamp: now_secs,
+                        };
+                        spawn_deposit_confirmation_broadcast(
+                            self.node.peers.as_ref(),
+                            &confirmation,
+                            &proposal_id,
+                        );
+                    }
+                }
+            }
+            if first_gap.is_some() {
+                let next_backoff = if state.active_gap == first_gap {
+                    state
+                        .reconcile_backoff_secs
+                        .max(RECONCILE_POLL_INTERVAL_SECS)
+                        .saturating_mul(2)
+                        .min(RECONCILE_MAX_BACKOFF_SECS)
+                } else {
+                    RECONCILE_POLL_INTERVAL_SECS
+                };
+                state.last_reconciled_at = Some(now_secs);
+                state.last_reconciled_nonce = Some(last_chain_nonce);
+                state.last_reconciled_hashes = remaining_hashes;
+                state.reconcile_backoff_secs = next_backoff;
+                state.active_gap = first_gap;
+                state.last_cursor_gaps = outcome.cursor_gaps;
+            } else if outcome.not_confirmed > 0 {
+                state.last_reconciled_at = Some(now_secs);
+                state.last_reconciled_nonce = Some(last_chain_nonce);
+                state.last_reconciled_hashes = remaining_hashes;
+                state.reconcile_backoff_secs = RECONCILE_POLL_INTERVAL_SECS;
+                state.active_gap = None;
+                state.last_cursor_gaps = 0;
+            } else {
+                state.reset_reconciliation_throttle();
+            }
+        }
+        if first_gap != state.last_reported_gap {
+            if let Some(nonce) = first_gap {
+                error!(
+                    target: "bridge.posting", nonce, gaps=outcome.cursor_gaps,
+                    "confirmed Base cursor reached a deposit without an exact settlement"
+                );
+                self.control.bridge_status.push_alert(
+                    AlertSeverity::Error,
+                    "Unsettled Deposit Nonce Gap".to_string(),
+                    format!("Confirmed Base cursor reached deposit nonce {nonce} without a matching receipt; operator review required"),
+                    "deposit-nonce-gap".to_string(),
+                );
+            }
+            state.last_reported_gap = first_gap;
+        }
+        if first_gap.is_some() {
+            return outcome;
+        }
+
+        let Some(next_nonce) = last_chain_nonce.checked_add(1) else {
+            return outcome;
+        };
+        let ready_proposals = match self.ports.proposal_cache.ready_proposals() {
+            Ok(proposals) => proposals,
+            Err(err) => {
+                error!(target: "bridge.posting", error=%err, "failed to fetch ready proposals");
+                return outcome;
+            }
+        };
+        if ready_proposals.is_empty() {
+            return outcome;
+        }
+        outcome.ready_proposals = ready_proposals.len();
         let current_height = ready_proposals
-            .first()
-            .map(|(_, proposal_state)| proposal_state.proposal.block_height)
-            .unwrap_or(0);
+            .iter()
+            .find(|(_, proposal_state)| proposal_state.proposal.nonce == next_nonce)
+            .unwrap_or(&ready_proposals[0])
+            .1
+            .proposal
+            .block_height;
         let node_pkhs: Vec<_> = self
             .node
             .node_config
@@ -583,17 +782,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
             let proposal_id = hex::encode(proposal_hash);
 
             let is_proposer = match decision {
-                PostingCandidateDecision::MarkConfirmedOnChain => {
-                    debug!(
-                        target: "bridge.posting",
-                        proposal_hash=%proposal_id,
-                        nonce=proposal_state.proposal.nonce,
-                        last_chain_nonce=last_chain_nonce,
-                        "proposal already confirmed on chain, marking confirmed"
-                    );
-                    let _ = self.ports.proposal_cache.mark_confirmed(&deposit_id);
-                    continue;
-                }
+                PostingCandidateDecision::BehindCursor => continue,
                 PostingCandidateDecision::WaitForEarlierNonce => {
                     debug!(
                         target: "bridge.posting",
@@ -630,7 +819,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
 
             if matches!(
                 self.execute_submission(
-                    &deposit_id, &proposal_state, proposal_hash, &proposal_id, input.now, now_secs,
+                    &deposit_id, &proposal_state, proposal_hash, &proposal_id, input.now,
                 )
                 .await,
                 PostingSubmissionExecutionResult::Submitted

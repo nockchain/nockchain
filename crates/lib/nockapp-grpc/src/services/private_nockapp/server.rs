@@ -31,6 +31,29 @@ pub const PRIVATE_GRPC_ALLOW_UNAUTHENTICATED_ENV: &str =
     "NOCKCHAIN_ALLOW_UNAUTHENTICATED_PRIVATE_GRPC";
 pub const PRIVATE_GRPC_AUTH_HEADER: &str = "x-nockchain-private-token";
 const PRIVATE_GRPC_MIN_TOKEN_LEN: usize = 32;
+// Bounded JAM cue budgets for the restricted Miner role so a compromised miner
+// token cannot submit a compact DAG bomb that exhausts node memory or CPU
+// before payload authorization runs. Sized to match network block/proof limits.
+const PRIVATE_MINER_CUE_MAX_NODES: usize = 1_000_000;
+const PRIVATE_MINER_CUE_MAX_DEPTH: usize = 65_536;
+const PRIVATE_MINER_CUE_MAX_LOGICAL_NODES: usize = 16_000_000;
+
+fn decode_poke_payload(
+    role: PrivateRole,
+    payload: Vec<u8>,
+) -> std::result::Result<NounSlab, nockapp::noun::slab::CueError> {
+    let mut payload_slab = NounSlab::new();
+    let _payload_noun = if role == PrivateRole::Miner {
+        let mut remaining_nodes = PRIVATE_MINER_CUE_MAX_NODES;
+        payload_slab.cue_into_with_node_and_logical_budget(
+            &payload, &mut remaining_nodes, PRIVATE_MINER_CUE_MAX_DEPTH,
+            PRIVATE_MINER_CUE_MAX_LOGICAL_NODES,
+        )?
+    } else {
+        payload_slab.cue_into(bytes::Bytes::from(payload))?
+    };
+    Ok(payload_slab)
+}
 
 /// Validated startup snapshot. Credentials are intentionally not `Debug` and
 /// cannot change between node initialization and the server task starting.
@@ -519,10 +542,20 @@ impl PrivateNockApp for PrivateNockAppGrpcServer {
             }
         };
 
+        // Never let an external gRPC caller spoof the internal libp2p driver
+        // wire (e.g. to trigger `%liar-peer` / fail2ban bans against arbitrary
+        // peers). Strip trailing NULs as defense-in-depth alongside
+        // `grpc_wire_to_nockapp`'s NUL rejection because Nock cords drop
+        // trailing zero bytes.
+        if wire.source.trim_end_matches('\0') == "libp2p" {
+            return Err(Status::permission_denied(
+                "private gRPC cannot spoof internal libp2p driver wire",
+            ));
+        }
+
         // Decode JAM payload
-        let mut payload_slab = NounSlab::new();
-        let _payload_noun = match payload_slab.cue_into(bytes::Bytes::from(req.payload)) {
-            Ok(noun) => noun,
+        let payload_slab = match decode_poke_payload(role, req.payload) {
+            Ok(slab) => slab,
             Err(e) => {
                 warn!("Failed to decode JAM payload: {:?}", e);
                 let response = PokeResponse {
@@ -575,9 +608,9 @@ mod auth_tests {
     use nockvm_macros::tas;
 
     use super::{
-        allow_unauthenticated_flag_enabled, miner_payload_allowed, miner_role_tokens_valid,
-        miner_wire_allowed, role_for_token, token_matches, validate_private_server_config,
-        PrivateGrpcServerConfig, PrivateRole,
+        allow_unauthenticated_flag_enabled, decode_poke_payload, miner_payload_allowed,
+        miner_role_tokens_valid, miner_wire_allowed, role_for_token, token_matches,
+        validate_private_server_config, PrivateGrpcServerConfig, PrivateRole,
     };
     use crate::pb::common::v1::{wire_tag, Wire, WireTag};
 
@@ -823,5 +856,23 @@ mod auth_tests {
         let operator_command = T(&mut slab, &[D(tas!(b"command")), D(tas!(b"admin")), D(0)]);
         slab.set_root(operator_command);
         assert!(!miner_payload_allowed(&slab, "ai-pow-miner"));
+    }
+
+    #[test]
+    fn miner_poke_payload_decode_rejects_dag_bomb_before_policy_check() {
+        // Build a compact diamond DAG of depth 30 (2^31 - 1 > 2e9 logical nodes).
+        let mut dag_slab: NounSlab = NounSlab::new();
+        let mut node = D(0);
+        for _ in 0..30 {
+            node = T(&mut dag_slab, &[node, node]);
+        }
+        dag_slab.set_root(node);
+        let bomb_jam = dag_slab.jam().to_vec();
+        assert!(bomb_jam.len() < 1024, "diamond DAG jam should be compact");
+
+        assert!(
+            decode_poke_payload(PrivateRole::Miner, bomb_jam).is_err(),
+            "Miner role must reject exponential DAG bombs during JAM cue"
+        );
     }
 }

@@ -9,20 +9,42 @@ use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, T};
 use nockvm_macros::tas;
 
-use crate::form::belt::{based_check, mont_reduction, montify, montiply, Belt};
+use crate::form::belt::{based_check, mont_reduction, montify, montiply, Belt, PRIME_128};
 use crate::form::felt::Felt;
 use crate::form::handle::{finalize_mary, new_handle_mut_mary};
 use crate::form::mary::{MarySlice, MarySliceMut};
 use crate::form::math::tip5;
-use crate::form::merk::{build_merk_heap, merk_heap_size};
+use crate::form::merk::{merk_heap_size, try_build_merk_heap};
 use crate::form::noun_ext::{AtomMathExt, NounMathExt};
 use crate::form::structs::HoonList;
 use crate::jets::bp_jets::bpoly_to_list;
 use crate::jets::mary_jets::{change_step, get_mary_fields};
 use crate::utils::{
-    belt_as_noun, bitslice_to_u128, fits_in_u128, hoon_list_to_vecbelt, hoon_list_to_vecnoun,
-    is_hoon_list_end, vec_to_hoon_list, vecnoun_to_hoon_list,
+    belt_as_noun, bitslice_to_u128, fits_in_u128, hoon_list_to_vecnoun, is_hoon_list_end,
+    vec_to_hoon_list, vecnoun_to_hoon_list,
 };
+
+const MONT_RP: u128 = PRIME_128 << 64;
+
+fn checked_hoon_list_to_vecbelt(list: Noun, space: &NounSpace) -> Result<Vec<Belt>, JetErr> {
+    let mut current = list;
+    let mut out = Vec::new();
+    while !is_hoon_list_end(&current) {
+        let cell = current.in_space(space).as_cell().map_err(|_| BAIL_EXIT)?;
+        let value = cell
+            .head()
+            .as_atom()
+            .map_err(|_| BAIL_EXIT)?
+            .as_u64()
+            .map_err(|_| BAIL_EXIT)?;
+        if !based_check(value) {
+            return Err(BAIL_EXIT);
+        }
+        out.push(Belt(value));
+        current = cell.tail().noun();
+    }
+    Ok(out)
+}
 
 /// The `tip5` door is parameterized by `num-rounds` (default 7). Production
 /// always uses the default, but the door also supports a 5-round variant
@@ -127,7 +149,16 @@ pub fn hoon_list_to_sponge(
             return Err(BAIL_EXIT);
         }
         let cell = current.in_space(space).as_cell()?;
-        sponge[i] = cell.head().as_atom()?.as_u64()?;
+        let value = cell
+            .head()
+            .as_atom()
+            .map_err(|_| BAIL_EXIT)?
+            .as_u64()
+            .map_err(|_| BAIL_EXIT)?;
+        if !based_check(value) {
+            return Err(BAIL_EXIT);
+        }
+        sponge[i] = value;
         current = cell.tail().noun();
         i += 1;
     }
@@ -157,9 +188,9 @@ pub fn hash_varlen_jet(context: &mut Context, subject: Noun) -> Result<Noun, Jet
     require_default_num_rounds(subject, &space)?;
     let stack = &mut context.stack;
     let input = slot(subject, 6, &space)?;
-    let mut input_vec = hoon_list_to_vecbelt(input, &space)?;
+    let input_vec = checked_hoon_list_to_vecbelt(input, &space)?;
 
-    let digest = tip5::hash::hash_varlen(&mut input_vec);
+    let digest = tip5::hash::try_hash_varlen(&input_vec)?;
 
     Ok(vec_to_hoon_list(stack, &digest))
 }
@@ -169,6 +200,9 @@ pub fn montify_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr>
     let stack = &mut context.stack;
     let sam = slot(subject, 6, &space)?;
     let x = sam.in_space(&space).as_atom()?.as_u64()?;
+    if !based_check(x) {
+        return Err(BAIL_EXIT);
+    }
 
     let res = montify(x);
 
@@ -181,6 +215,9 @@ pub fn montiply_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr
     let sam_cell = sam.in_space(&space).as_cell()?;
     let a = sam_cell.head().as_atom()?.as_u64()?;
     let b = sam_cell.tail().as_atom()?.as_u64()?;
+    if !based_check(a) || !based_check(b) {
+        return Err(BAIL_EXIT);
+    }
     Ok(belt_as_noun(&mut context.stack, Belt(montiply(a, b))))
 }
 
@@ -191,13 +228,9 @@ pub fn mont_reduction_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
 
     let x_u128: u128 = if x_atom.is_indirect() {
         if x_atom.size() > 2 {
-            // mont_reduction asserts that x < RP, so u128 should be sufficient anyway??!!
             let x_bitslice = x_atom.as_bitslice();
-            // Atoms wider than u128 are out of mont_reduction's domain (Hoon
-            // asserts x < RP); return a jet error so the runtime falls back to
-            // the Hoon arm instead of panicking.
             if !fits_in_u128(x_bitslice) {
-                return Err(BAIL_FAIL);
+                return Err(BAIL_EXIT);
             }
             bitslice_to_u128(x_bitslice)
         } else if x_atom.size() == 2 {
@@ -209,6 +242,10 @@ pub fn mont_reduction_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
     } else {
         x_atom.as_u64()? as u128
     };
+    // Matches Hoon `?> (lth x rp)` in `+mont-reduction`.
+    if x_u128 >= MONT_RP {
+        return Err(BAIL_EXIT);
+    }
 
     Ok(belt_as_noun(
         &mut context.stack,
@@ -229,14 +266,13 @@ pub fn hash_belts_mary_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     require_default_num_rounds(subject, &space)?;
     let ma = slot(subject, 6, &space)?;
     let Ok(mary) = MarySlice::try_from(ma, &space) else {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     };
     if mary.step != 1 {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
 
-    let mut input: Vec<Belt> = mary.dat.iter().copied().map(Belt).collect();
-    let digest = tip5::hash::hash_varlen(&mut input);
+    let digest = tip5::hash::try_hash_belts_slice(mary.dat)?;
     Ok(digest_to_noundigest(&mut context.stack, digest))
 }
 
@@ -256,9 +292,9 @@ pub fn hash_10_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr>
     require_default_num_rounds(subject, &space)?;
     let stack = &mut context.stack;
     let input = slot(subject, 6, &space)?;
-    let mut input_vec = hoon_list_to_vecbelt(input, &space)?;
+    let input_vec = checked_hoon_list_to_vecbelt(input, &space)?;
 
-    let digest = tip5::hash::hash_10(&mut input_vec);
+    let digest = tip5::hash::try_hash_10(&input_vec)?;
 
     Ok(vec_to_hoon_list(stack, &digest))
 }
@@ -268,10 +304,10 @@ pub fn hash_felt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetEr
     require_default_num_rounds(subject, &space)?;
     let sam = slot(subject, 6, &space)?;
     let Ok(felt) = sam.as_felt(&space) else {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     };
 
-    let digest = hash_felt_digest(felt);
+    let digest = hash_felt_digest(felt)?;
     Ok(digest_to_noundigest(&mut context.stack, digest))
 }
 
@@ -279,21 +315,26 @@ pub fn hash_felts_list_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     let space = context.stack.noun_space();
     require_default_num_rounds(subject, &space)?;
     let felts = slot(subject, 6, &space)?;
-    let list = HoonList::try_from(felts, &space)?;
-    let len = list.count();
-    let mut mary_dat = vec![0; len * 3];
-
-    for (i, e) in list.into_iter().enumerate() {
-        let felt = e.as_felt(&space)?;
-        let n = 3 * i;
-        mary_dat[n] = felt[0].0;
-        mary_dat[n + 1] = felt[1].0;
-        mary_dat[n + 2] = felt[2].0;
+    let mut mary_dat = Vec::new();
+    let mut len = 0usize;
+    let mut cursor = felts;
+    while let Ok(cell) = cursor.in_space(&space).as_cell() {
+        let felt = cell.head().noun().as_felt(&space).map_err(|_| BAIL_EXIT)?;
+        len = len.checked_add(1).ok_or(BAIL_EXIT)?;
+        let _ = len.checked_mul(3).ok_or(BAIL_EXIT)?;
+        mary_dat.push(felt[0].0);
+        mary_dat.push(felt[1].0);
+        mary_dat.push(felt[2].0);
+        cursor = cell.tail().noun();
     }
+    if !unsafe { cursor.raw_equals(&D(0)) } {
+        return Err(BAIL_EXIT);
+    }
+    let len_u32 = u32::try_from(len).map_err(|_| BAIL_EXIT)?;
 
     let mary = MarySlice {
         step: 3,
-        len: len as u32,
+        len: len_u32,
         dat: &mary_dat,
     };
     let digest = hash_felts_mary_digest(&mary)?;
@@ -305,10 +346,10 @@ pub fn hash_felts_mary_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     require_default_num_rounds(subject, &space)?;
     let ma = slot(subject, 6, &space)?;
     let Ok(mary) = MarySlice::try_from(ma, &space) else {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     };
     if mary.step != 3 {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
 
     let digest = hash_felts_mary_digest(&mary)?;
@@ -319,21 +360,36 @@ pub fn build_merk_heap_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     let space = context.stack.noun_space();
     let ma = slot(subject, 6, &space)?;
     let Ok(mary) = MarySlice::try_from(ma, &space) else {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     };
-    let total_size = merk_heap_size(mary.len).map_err(|_| BAIL_FAIL)?;
+    if mary.step == 0 || !mary.step.is_multiple_of(3) {
+        return Err(BAIL_EXIT);
+    }
+    let total_size = merk_heap_size(mary.len).map_err(|_| BAIL_EXIT)?;
+    let _ = u32::try_from(tip5::DIGEST_LENGTH).map_err(|_| BAIL_EXIT)?;
+    let total_size_usize = usize::try_from(total_size).map_err(|_| BAIL_EXIT)?;
+    let total_words = tip5::DIGEST_LENGTH
+        .checked_mul(total_size_usize)
+        .and_then(|words| words.checked_add(1))
+        .ok_or(BAIL_EXIT)?;
+    if total_words > (isize::MAX as usize) / size_of::<u64>() {
+        return Err(BAIL_EXIT);
+    }
+    if !mary.dat.iter().copied().all(based_check) {
+        return Err(BAIL_EXIT);
+    }
 
     let (res, mut res_mary): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, tip5::DIGEST_LENGTH, total_size as usize);
-    build_merk_heap(&mary, &mut res_mary).map_err(|_| BAIL_FAIL)?;
+        new_handle_mut_mary(&mut context.stack, tip5::DIGEST_LENGTH, total_size_usize);
+    try_build_merk_heap(&mary, &mut res_mary)?;
 
     let root_digest: [u64; tip5::DIGEST_LENGTH] = res_mary.dat[0..tip5::DIGEST_LENGTH]
         .try_into()
-        .map_err(|_| BAIL_FAIL)?;
+        .map_err(|_| BAIL_EXIT)?;
     let heap_mary = finalize_mary(
         &mut context.stack,
         tip5::DIGEST_LENGTH,
-        total_size as usize,
+        total_size_usize,
         res,
     );
     let root_hash = digest_to_noundigest(&mut context.stack, root_digest);
@@ -345,34 +401,35 @@ pub fn build_merk_heap_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     ))
 }
 
-fn hash_felt_digest(input: &Felt) -> [u64; 5] {
+fn hash_felt_digest(input: &Felt) -> Result<[u64; 5], JetErr> {
     let mut leaf = [0; tip5::RATE];
     leaf[0] = input[0].0;
     leaf[1] = input[1].0;
     leaf[2] = input[2].0;
-    tip5::hash::hash_ten_cell(leaf)
+    tip5::hash::try_hash_ten_cell(leaf)
 }
 
 fn hash_ten_belts(input: &[u64]) -> Result<[u64; 5], JetErr> {
     if input.len() != tip5::RATE {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
-    let pair: [u64; tip5::RATE] = input.try_into().map_err(|_| BAIL_FAIL)?;
-    Ok(tip5::hash::hash_ten_cell(pair))
+    let pair: [u64; tip5::RATE] = input.try_into().map_err(|_| BAIL_EXIT)?;
+    tip5::hash::try_hash_ten_cell(pair)
 }
 
 fn hash_felts_mary_digest(mary: &MarySlice<'_>) -> Result<[u64; 5], JetErr> {
     if mary.step != 3 || mary.len == 0 {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
 
-    let mut curr = vec![0; mary.len as usize * 5];
+    let curr_words = (mary.len as usize).checked_mul(5).ok_or(BAIL_EXIT)?;
+    let mut curr = vec![0; curr_words];
     for (felt_words, out) in mary.dat.chunks_exact(3).zip(curr.chunks_mut(5)) {
         let digest = hash_felt_digest(&Felt::from([
             Belt(felt_words[0]),
             Belt(felt_words[1]),
             Belt(felt_words[2]),
-        ]));
+        ]))?;
         out.copy_from_slice(&digest);
     }
 
@@ -398,7 +455,7 @@ fn hash_felts_mary_digest(mary: &MarySlice<'_>) -> Result<[u64; 5], JetErr> {
         size = next_size;
     }
 
-    curr[0..5].try_into().map_err(|_| BAIL_FAIL)
+    curr[0..5].try_into().map_err(|_| BAIL_EXIT)
 }
 
 pub fn hash_pairs_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
@@ -418,7 +475,7 @@ pub fn hash_pairs(
     let lis = hoon_list_to_vecnoun(lis_noun, space)?;
     let lent_lis = lis.len();
     if lent_lis == 0 {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
 
     let mut res: Vec<Noun> = Vec::new();
@@ -428,11 +485,11 @@ pub fn hash_pairs(
         if (b + 1) == lent_lis {
             res.push(lis[b]);
         } else {
-            let b0 = hoon_list_to_vecbelt(lis[b], space)?;
-            let mut b1 = hoon_list_to_vecbelt(lis[b + 1], space)?;
+            let b0 = checked_hoon_list_to_vecbelt(lis[b], space)?;
+            let mut b1 = checked_hoon_list_to_vecbelt(lis[b + 1], space)?;
             let mut pair = b0;
             pair.append(&mut b1);
-            let digest = tip5::hash::hash_10(&mut pair);
+            let digest = tip5::hash::try_hash_10(&pair)?;
             let digest_noun = vec_to_hoon_list(stack, &digest);
             res.push(digest_noun);
         }
@@ -452,11 +509,14 @@ pub fn hash_ten_cell_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
 fn hash_ten_cell(stack: &mut NockStack, ten_cell: Noun, space: &NounSpace) -> Result<Noun, JetErr> {
     // leaf_sequence(ten-cell)
     let mut leaf: Vec<u64> = Vec::<u64>::new();
-    crate::form::shape::do_leaf_sequence(ten_cell, &mut leaf, space)?;
-    let leaf: [u64; tip5::RATE] = leaf.try_into().map_err(|_| BAIL_FAIL)?;
+    crate::form::shape::do_leaf_sequence(ten_cell, &mut leaf, space).map_err(|err| match err {
+        JetErr::Fail(nockvm::interpreter::Error::NonDeterministic(..)) => BAIL_FAIL,
+        _ => BAIL_EXIT,
+    })?;
+    let leaf: [u64; tip5::RATE] = leaf.try_into().map_err(|_| BAIL_EXIT)?;
 
     // list-to-tuple hash10
-    let digest = tip5::hash::hash_ten_cell(leaf);
+    let digest = tip5::hash::try_hash_ten_cell(leaf)?;
     Ok(digest_to_noundigest(stack, digest))
 }
 
@@ -485,74 +545,110 @@ pub fn hash_hashable(stack: &mut NockStack, h: Noun, space: &NounSpace) -> Resul
 
 fn hash_hashable_with_budget(
     stack: &mut NockStack,
-    h: Noun,
+    root: Noun,
     space: &NounSpace,
     remaining: &mut usize,
     cache: &mut std::collections::HashMap<usize, Noun>,
 ) -> Result<Noun, JetErr> {
-    if !h.is_cell() {
-        return Err(BAIL_FAIL);
+    enum Task {
+        Visit(Noun),
+        FinishList { key: usize, len: usize },
+        FinishPair { key: usize },
     }
 
-    let h_cell = h.in_space(space).as_cell()?;
-    let key = unsafe { h_cell.raw_pointer() } as usize;
-    if let Some(&digest) = cache.get(&key) {
-        return Ok(digest);
-    }
-    if *remaining == 0 {
-        return Err(BAIL_FAIL);
-    }
-    *remaining -= 1;
+    let mut work = vec![Task::Visit(root)];
+    let mut results: Vec<Noun> = Vec::new();
 
-    let h_head = h_cell.head().noun();
-    let h_tail = h_cell.tail().noun();
+    while let Some(task) = work.pop() {
+        match task {
+            Task::Visit(h) => {
+                if !h.is_cell() {
+                    return Err(BAIL_EXIT);
+                }
 
-    let digest = if h_head.is_direct() {
-        let tag = h_head.as_direct()?;
+                let Some(next_remaining) = remaining.checked_sub(1) else {
+                    return Err(BAIL_FAIL);
+                };
+                *remaining = next_remaining;
 
-        match tag.data() {
-            tas!(b"hash") => hash_hashable_hash(stack, h_tail),
-            tas!(b"leaf") => hash_hashable_leaf(stack, h_tail, space),
-            tas!(b"list") => hash_hashable_list(stack, h_tail, space, remaining, cache),
-            tas!(b"mary") => hash_hashable_mary(stack, h_tail, space, remaining, cache),
-            _ => hash_hashable_other(stack, h_head, h_tail, space, remaining, cache),
+                let h_cell = h.in_space(space).as_cell().map_err(|_| BAIL_EXIT)?;
+                let key = unsafe { h_cell.raw_pointer() } as usize;
+                if let Some(&digest) = cache.get(&key) {
+                    results.push(digest);
+                    continue;
+                }
+
+                let h_head = h_cell.head().noun();
+                let h_tail = h_cell.tail().noun();
+                let tag = h_head.as_direct().ok().map(|direct| direct.data());
+
+                match tag {
+                    Some(t) if t == tas!(b"hash") => {
+                        cache.insert(key, h_tail);
+                        results.push(h_tail);
+                    }
+                    Some(t) if t == tas!(b"leaf") => {
+                        let digest = tip5::hash::hash_noun_varlen(stack, h_tail, space)?;
+                        cache.insert(key, digest);
+                        results.push(digest);
+                    }
+                    Some(t) if t == tas!(b"list") => {
+                        let mut items = Vec::new();
+                        let mut cursor = h_tail;
+                        while let Ok(cell) = cursor.in_space(space).as_cell() {
+                            let Some(next_remaining) = remaining.checked_sub(1) else {
+                                return Err(BAIL_FAIL);
+                            };
+                            *remaining = next_remaining;
+                            items.push(cell.head().noun());
+                            cursor = cell.tail().noun();
+                        }
+                        if !unsafe { cursor.raw_equals(&D(0)) } {
+                            return Err(BAIL_EXIT);
+                        }
+                        work.push(Task::FinishList {
+                            key,
+                            len: items.len(),
+                        });
+                        for item in items.into_iter().rev() {
+                            work.push(Task::Visit(item));
+                        }
+                    }
+                    Some(t) if t == tas!(b"mary") => {
+                        let digest = hash_hashable_mary(stack, h_tail, space)?;
+                        cache.insert(key, digest);
+                        results.push(digest);
+                    }
+                    _ => {
+                        work.push(Task::FinishPair { key });
+                        work.push(Task::Visit(h_tail));
+                        work.push(Task::Visit(h_head));
+                    }
+                }
+            }
+            Task::FinishList { key, len } => {
+                let split_at = results.len().checked_sub(len).ok_or(BAIL_EXIT)?;
+                let turn = results.split_off(split_at);
+                let turn_list = vecnoun_to_hoon_list(stack, &turn, space);
+                let digest = tip5::hash::hash_noun_varlen(stack, turn_list, space)?;
+                cache.insert(key, digest);
+                results.push(digest);
+            }
+            Task::FinishPair { key } => {
+                let qh = results.pop().ok_or(BAIL_EXIT)?;
+                let ph = results.pop().ok_or(BAIL_EXIT)?;
+                let cell = T(stack, &[ph, qh]);
+                let digest = hash_ten_cell(stack, cell, space)?;
+                cache.insert(key, digest);
+                results.push(digest);
+            }
         }
-    } else {
-        hash_hashable_other(stack, h_head, h_tail, space, remaining, cache)
-    }?;
-    cache.insert(key, digest);
-    Ok(digest)
+    }
+
+    results.pop().ok_or(BAIL_EXIT)
 }
 
-fn hash_hashable_hash(_stack: &mut NockStack, p: Noun) -> Result<Noun, JetErr> {
-    Ok(p)
-}
-fn hash_hashable_leaf(stack: &mut NockStack, p: Noun, space: &NounSpace) -> Result<Noun, JetErr> {
-    tip5::hash::hash_noun_varlen(stack, p, space)
-}
-fn hash_hashable_list(
-    stack: &mut NockStack,
-    p: Noun,
-    space: &NounSpace,
-    remaining: &mut usize,
-    cache: &mut std::collections::HashMap<usize, Noun>,
-) -> Result<Noun, JetErr> {
-    // Propagate any per-element error as a jet error (falling back to Hoon)
-    // instead of panicking.
-    let turn: Vec<Noun> = HoonList::try_from(p, space)?
-        .into_iter()
-        .map(|x| hash_hashable_with_budget(stack, x, space, remaining, cache))
-        .collect::<Result<Vec<Noun>, JetErr>>()?;
-    let turn_list = vecnoun_to_hoon_list(stack, &turn, space);
-    tip5::hash::hash_noun_varlen(stack, turn_list, space)
-}
-fn hash_hashable_mary(
-    stack: &mut NockStack,
-    p: Noun,
-    space: &NounSpace,
-    remaining: &mut usize,
-    cache: &mut std::collections::HashMap<usize, Noun>,
-) -> Result<Noun, JetErr> {
+fn hash_hashable_mary(stack: &mut NockStack, p: Noun, space: &NounSpace) -> Result<Noun, JetErr> {
     let (ma_step, ma_array_len, _ma_array_dat) = get_mary_fields(p, space)?;
 
     let ma_changed = change_step(stack, p, D(1), space)?;
@@ -560,28 +656,12 @@ fn hash_hashable_mary(
     let bpoly_list = bpoly_to_list(stack, ma_changed_array, space)?;
     let hash_belts_list = tip5::hash::hash_belts_list(stack, bpoly_list, space)?;
 
-    let leaf_step = T(stack, &[D(tas!(b"leaf")), ma_step.as_noun()]);
-    let leaf_len = T(stack, &[D(tas!(b"leaf")), ma_array_len.as_noun()]);
-    let hash = T(stack, &[D(tas!(b"hash")), hash_belts_list]);
-    let arg = T(stack, &[leaf_step, leaf_len, hash]);
-
-    hash_hashable_with_budget(stack, arg, space, remaining, cache)
-}
-
-fn hash_hashable_other(
-    stack: &mut NockStack,
-    p: Noun,
-    q: Noun,
-    space: &NounSpace,
-    remaining: &mut usize,
-    cache: &mut std::collections::HashMap<usize, Noun>,
-) -> Result<Noun, JetErr> {
-    let ph = hash_hashable_with_budget(stack, p, space, remaining, cache)?;
-    let qh = hash_hashable_with_budget(stack, q, space, remaining, cache)?;
-
-    let cell = T(stack, &[ph, qh]);
-
-    hash_ten_cell(stack, cell, space)
+    let step_hash = tip5::hash::hash_noun_varlen(stack, ma_step.as_noun(), space)?;
+    let len_hash = tip5::hash::hash_noun_varlen(stack, ma_array_len.as_noun(), space)?;
+    let len_dat = T(stack, &[len_hash, hash_belts_list]);
+    let len_dat_hash = hash_ten_cell(stack, len_dat, space)?;
+    let top = T(stack, &[step_hash, len_dat_hash]);
+    hash_ten_cell(stack, top, space)
 }
 
 pub fn digest_to_atom_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
@@ -952,5 +1032,143 @@ mod tests {
                 "length {len}, terminator {tail:?}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn tip5_jets_exit_deterministically_on_prime_limb() {
+        let mut c = init_context();
+        let pay = T(&mut c.stack, &[D(0), D(7), D(0)]);
+        let prime_atom = Atom::new(&mut c.stack, crate::form::belt::PRIME).as_noun();
+
+        let varlen_sam = T(&mut c.stack, &[prime_atom, D(0)]);
+        let varlen_subj = T(&mut c.stack, &[D(0), varlen_sam, pay]);
+        assert!(matches!(
+            hash_varlen_jet(&mut c, varlen_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let noun_subj = T(&mut c.stack, &[D(0), prime_atom, pay]);
+        assert!(matches!(
+            hash_noun_varlen_jet(&mut c, noun_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let ten_list = T(
+            &mut c.stack,
+            &[D(0), D(0), D(0), D(0), D(0), D(0), D(0), D(0), D(0), prime_atom, D(0)],
+        );
+        let ten_subj = T(&mut c.stack, &[D(0), ten_list, pay]);
+        assert!(matches!(
+            hash_10_jet(&mut c, ten_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+    }
+
+    #[test]
+    fn mont_jets_exit_deterministically_out_of_domain() {
+        let mut c = init_context();
+        let prime_atom = Atom::new(&mut c.stack, crate::form::belt::PRIME).as_noun();
+
+        let montify_subj = T(&mut c.stack, &[D(0), prime_atom, D(0)]);
+        assert!(matches!(
+            montify_jet(&mut c, montify_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let montiply_sam = T(&mut c.stack, &[D(1), prime_atom]);
+        let montiply_subj = T(&mut c.stack, &[D(0), montiply_sam, D(0)]);
+        assert!(matches!(
+            montiply_jet(&mut c, montiply_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let rp_atom = u128_as_noun(&mut c.stack, MONT_RP);
+        let red_subj = T(&mut c.stack, &[D(0), rp_atom, D(0)]);
+        assert!(matches!(
+            mont_reduction_jet(&mut c, red_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let too_wide = A(&mut c.stack, &(ubig!(1) << 128));
+        let wide_subj = T(&mut c.stack, &[D(0), too_wide, D(0)]);
+        assert!(matches!(
+            mont_reduction_jet(&mut c, wide_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+    }
+
+    #[test]
+    fn hash_hashable_walks_deep_chain_iteratively() {
+        let depth = 40_000usize;
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut stack = NockStack::new(8 << 20, 0);
+                let leaf = T(&mut stack, &[D(tas!(b"leaf")), D(7)]);
+                let mut hashable = leaf;
+                for _ in 0..depth {
+                    hashable = T(&mut stack, &[leaf, hashable]);
+                }
+                let space = stack.noun_space();
+                assert!(hash_hashable(&mut stack, hashable, &space).is_ok());
+            })
+            .expect("spawn worker thread")
+            .join()
+            .expect("hash_hashable must not overflow the thread stack");
+    }
+
+    #[test]
+    fn hash_hashable_and_felts_list_reject_improper_terminators() {
+        let mut c = init_context();
+        let improper_empty = T(&mut c.stack, &[D(tas!(b"list")), D(42)]);
+        let leaf = T(&mut c.stack, &[D(tas!(b"leaf")), D(1)]);
+        let improper_tail_list = T(&mut c.stack, &[leaf, D(42)]);
+        let improper_nonempty = T(&mut c.stack, &[D(tas!(b"list")), improper_tail_list]);
+        let space = c.stack.noun_space();
+        assert!(matches!(
+            hash_hashable(&mut c.stack, improper_empty, &space),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        assert!(matches!(
+            hash_hashable(&mut c.stack, improper_nonempty, &space),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let pay = T(&mut c.stack, &[D(0), D(7), D(0)]);
+        let felts_subj = T(&mut c.stack, &[D(0), D(42), pay]);
+        assert!(matches!(
+            hash_felts_list_jet(&mut c, felts_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+    }
+
+    #[test]
+    fn hash_hashable_enforces_budget_on_shared_suffix_lists_and_dags() {
+        let mut stack = NockStack::new(16 << 20, 0);
+        let leaf = T(&mut stack, &[D(tas!(b"leaf")), D(1)]);
+        let mut suffix = D(0);
+        let mut outer_items = D(0);
+        for _ in 0..2_000 {
+            suffix = T(&mut stack, &[leaf, suffix]);
+            let list_node = T(&mut stack, &[D(tas!(b"list")), suffix]);
+            outer_items = T(&mut stack, &[list_node, outer_items]);
+        }
+        let outer = T(&mut stack, &[D(tas!(b"list")), outer_items]);
+        let space = stack.noun_space();
+        assert!(matches!(
+            hash_hashable(&mut stack, outer, &space),
+            Err(JetErr::Fail(Error::NonDeterministic(..)))
+        ));
+
+        let mut dag = leaf;
+        for _ in 0..25 {
+            dag = T(&mut stack, &[dag, dag]);
+        }
+        assert!(hash_hashable(&mut stack, dag, &space).is_ok());
+        let leaf_dag = T(&mut stack, &[D(tas!(b"leaf")), dag]);
+        assert!(matches!(
+            hash_hashable(&mut stack, leaf_dag, &space),
+            Err(JetErr::Fail(Error::NonDeterministic(..)))
+        ));
     }
 }

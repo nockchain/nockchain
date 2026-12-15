@@ -6,7 +6,7 @@ use nockchain_types::tx_engine::v1::tx::{LockPrimitive, LockTim, SpendCondition}
 use thiserror::Error;
 
 use crate::determinism::sort_candidates;
-use crate::fee::{compute_bridge_fee, compute_minimum_fee, FeeInputs};
+use crate::fee::{compute_bridge_fee, compute_minimum_fee, witness_divisor, FeeInputs};
 use crate::lock_resolver::{LockMatcher, LockResolutionSource, ResolveLockRequest};
 use crate::types::{
     CandidateNote, CandidateV0Note, CandidateVersionPolicy, ChainContext, CreateTxPlanningMode,
@@ -884,7 +884,12 @@ impl<'a, M> WithdrawalScenario<'a, M> {
                 tx_fee: final_fee,
             },
         )?;
-        if recipient_amount == 0 {
+        // Every selected input spend in tx-builder.hoon requires at least 1 nick
+        // of recipient gift so each spend emits a valid withdrawal recipient seed.
+        let min_recipient_amount = u64::try_from(self.state.selected.len())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if recipient_amount < min_recipient_amount {
             return Err(PlanError::WithdrawalBurnedAmountTooSmall {
                 burned_amount: self.request.burned_amount,
                 withdrawal_fee: self.withdrawal_fee,
@@ -920,10 +925,13 @@ impl<M: LockMatcher> PlanningScenario for WithdrawalScenario<'_, M> {
     type Output = WithdrawalPlanResult;
 
     fn ordered_candidates(&self) -> Result<Vec<CandidateNote>, PlanError> {
+        // Prefer largest vault notes first so low-value dust notes slightly above
+        // the marginal witness fee cannot bloat input count, inflate fees, or
+        // grief withdrawal planning.
         ordered_candidates(
             &SelectionMode::Auto,
             &self.request.candidates,
-            SelectionOrder::Ascending,
+            SelectionOrder::Descending,
         )
     }
 
@@ -956,6 +964,35 @@ impl<M: LockMatcher> PlanningScenario for WithdrawalScenario<'_, M> {
         else {
             return Ok(CandidateSelection::Skipped);
         };
+
+        let effective_base_fee = if (self.request.chain_context.height.0).0
+            < (self.request.chain_context.bythos_phase.0).0
+        {
+            u128::from(self.request.chain_context.base_fee).saturating_mul(2)
+        } else {
+            u128::from(self.request.chain_context.base_fee)
+        };
+        let divisor = u128::from(witness_divisor(
+            self.request.chain_context.height.clone(),
+            self.request.chain_context.bythos_phase.clone(),
+            self.request.chain_context.input_fee_divisor,
+        ));
+        let marginal_witness_fee = if divisor == 0 {
+            0
+        } else {
+            match u128::from(admitted.witness_words_for_input).checked_mul(effective_base_fee) {
+                Some(numerator) => u64::try_from(numerator.div_ceil(divisor)).unwrap_or(u64::MAX),
+                None => u64::MAX,
+            }
+        };
+        let dust_threshold = marginal_witness_fee.max(1);
+        if admitted.candidate_assets <= dust_threshold {
+            self.state.debug_trace.push(format!(
+                "skipped note {}/{} assets={}: uneconomic dust candidate (threshold={dust_threshold})",
+                admitted.first, admitted.last, admitted.candidate_assets
+            ));
+            return Ok(CandidateSelection::Skipped);
+        }
 
         self.state.record_selection(
             admitted.candidate, admitted.candidate_assets, admitted.witness_words_for_input,
@@ -996,7 +1033,10 @@ impl<M: LockMatcher> PlanningScenario for WithdrawalScenario<'_, M> {
                 withdrawal_fee: self.withdrawal_fee,
                 tx_fee: recompute.final_fee,
             })?;
-        if net_recipient_amount == 0 {
+        let min_recipient_amount = u64::try_from(self.state.selected.len())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if net_recipient_amount < min_recipient_amount {
             return Err(PlanError::WithdrawalBurnedAmountTooSmall {
                 burned_amount: self.request.burned_amount,
                 withdrawal_fee: self.withdrawal_fee,
@@ -2097,9 +2137,14 @@ mod tests {
 
     #[test]
     /// Verifies withdrawal planning solves a net payout whose fee is covered by
-    /// the gross burned amount.
+    /// the gross burned amount, and requires covering `spendable_amount` rather
+    /// than the larger gross `burned_amount`.
     fn withdrawal_planner_solves_net_amount_from_burned_amount() {
-        let request = base_withdrawal_request();
+        let mut request = base_withdrawal_request();
+        request.candidates = vec![
+            candidate_with_lock(1, 70_000, vec![simple_pkh_lock(hash(101))]),
+            candidate_with_lock(2, 61_000, vec![simple_pkh_lock(hash(102))]),
+        ];
         let result = plan_withdrawal_tx(&request, &AlwaysMatches).expect("plan withdrawal");
 
         assert_eq!(
@@ -2456,6 +2501,148 @@ mod tests {
             &tim,
             &origin,
             &BlockHeight(Belt(u64::MAX))
+        ));
+    }
+
+    #[test]
+    fn withdrawal_planner_skips_one_nick_and_sub_marginal_fee_dust_candidates() {
+        let mut request = base_withdrawal_request();
+        request.chain_context.base_fee = 4;
+        request.chain_context.input_fee_divisor = 4;
+        request.chain_context.min_fee = 1;
+        let lock = vec![simple_pkh_lock(hash(101))];
+        let one_nick = candidate_with_lock(1, 1, lock.clone());
+        let estimator = WordCountEstimator::new(&request.chain_context);
+        let witness_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
+            spend_condition: simple_pkh_lock(hash(101)),
+            input_origin_page: one_nick.identity().origin_page.clone(),
+            spend_condition_count: Some(1),
+        });
+        let marginal_witness_fee = compute_minimum_fee(FeeInputs {
+            seed_words: 0,
+            witness_words,
+            base_fee: request.chain_context.base_fee,
+            input_fee_divisor: request.chain_context.input_fee_divisor,
+            min_fee: 0,
+            height: request.chain_context.height.clone(),
+            bythos_phase: request.chain_context.bythos_phase.clone(),
+        })
+        .witness_fee;
+        assert!(marginal_witness_fee > 1);
+        let at_marginal_dust = candidate_with_lock(2, marginal_witness_fee, lock.clone());
+        let vault_note = candidate_with_lock(3, 500_000, lock);
+        let expected_identity = vault_note.identity().clone();
+        request.candidates = vec![one_nick, at_marginal_dust, vault_note];
+
+        let result = plan_withdrawal_tx(&request, &AlwaysMatches).expect("plan withdrawal");
+        assert_eq!(result.plan.selected, vec![expected_identity]);
+        assert_eq!(result.plan.selected_total, 500_000);
+    }
+
+    #[test]
+    fn withdrawal_planner_skips_one_nick_dust_when_base_fee_is_zero() {
+        let mut request = base_withdrawal_request();
+        let lock = vec![simple_pkh_lock(hash(101))];
+        let one_nick = candidate_with_lock(1, 1, lock.clone());
+        let vault_note = candidate_with_lock(2, 300_000, lock);
+        let expected_identity = vault_note.identity().clone();
+        request.candidates = vec![one_nick, vault_note];
+
+        let result = plan_withdrawal_tx(&request, &AlwaysMatches).expect("plan withdrawal");
+        assert_eq!(result.plan.selected, vec![expected_identity]);
+        assert_eq!(result.plan.selected_total, 300_000);
+    }
+
+    #[test]
+    fn withdrawal_planner_uses_ceiling_division_for_marginal_witness_fee() {
+        let mut request = base_withdrawal_request();
+        let lock = vec![simple_pkh_lock(hash(101))];
+        let probe = candidate_with_lock(1, 2, lock.clone());
+        let estimator = WordCountEstimator::new(&request.chain_context);
+        let witness_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
+            spend_condition: simple_pkh_lock(hash(101)),
+            input_origin_page: probe.identity().origin_page.clone(),
+            spend_condition_count: Some(1),
+        });
+        assert!(witness_words >= 2);
+        // base_fee = 1, divisor = witness_words - 1 => floor = 1, ceil = 2.
+        request.chain_context.base_fee = 1;
+        request.chain_context.input_fee_divisor = witness_words - 1;
+        request.chain_context.min_fee = 1;
+        let ceil_dust = candidate_with_lock(1, 2, lock.clone());
+        let vault_note = candidate_with_lock(2, 300_000, lock);
+        let expected_identity = vault_note.identity().clone();
+        request.candidates = vec![ceil_dust, vault_note];
+
+        let result = plan_withdrawal_tx(&request, &AlwaysMatches).expect("plan withdrawal");
+        assert_eq!(result.plan.selected, vec![expected_identity]);
+        assert_eq!(result.plan.selected_total, 300_000);
+    }
+
+    #[test]
+    fn withdrawal_planner_prefers_largest_notes_to_resist_f_plus_1_dust_griefing() {
+        let mut request = base_withdrawal_request();
+        request.chain_context.base_fee = 4;
+        request.chain_context.input_fee_divisor = 4;
+        request.chain_context.min_fee = 1;
+        let lock = vec![simple_pkh_lock(hash(101))];
+        let probe = candidate_with_lock(1, 2, lock.clone());
+        let estimator = WordCountEstimator::new(&request.chain_context);
+        let witness_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
+            spend_condition: simple_pkh_lock(hash(101)),
+            input_origin_page: probe.identity().origin_page.clone(),
+            spend_condition_count: Some(1),
+        });
+        let marginal_witness_fee = compute_minimum_fee(FeeInputs {
+            seed_words: 0,
+            witness_words,
+            base_fee: request.chain_context.base_fee,
+            input_fee_divisor: request.chain_context.input_fee_divisor,
+            min_fee: 0,
+            height: request.chain_context.height.clone(),
+            bythos_phase: request.chain_context.bythos_phase.clone(),
+        })
+        .witness_fee;
+
+        // Spray many notes valued at (marginal_witness_fee + 1) alongside one healthy vault note.
+        let mut candidates: Vec<CandidateNote> = (1..=200)
+            .map(|id| candidate_with_lock(id, marginal_witness_fee + 1, lock.clone()))
+            .collect();
+        let vault_note = candidate_with_lock(999, 500_000, lock);
+        let expected_identity = vault_note.identity().clone();
+        candidates.push(vault_note);
+        request.candidates = candidates;
+
+        let result = plan_withdrawal_tx(&request, &AlwaysMatches).expect("plan withdrawal");
+        assert_eq!(result.plan.selected, vec![expected_identity]);
+        assert_eq!(result.plan.selected_total, 500_000);
+    }
+
+    #[test]
+    fn withdrawal_planner_rejects_net_recipient_below_selected_input_count() {
+        let mut request = base_withdrawal_request();
+        request.chain_context.base_fee = 0;
+        request.chain_context.min_fee = 100;
+        request.nicks_fee_per_nock = 0;
+        // Three notes of 35 each (total 105) cover spendable_amount = 102,
+        // leaving net_recipient_amount = 102 - 100 = 2 < selected.len() (3).
+        let lock = vec![simple_pkh_lock(hash(101))];
+        request.burned_amount = 102;
+        request.candidates = vec![
+            candidate_with_lock(1, 35, lock.clone()),
+            candidate_with_lock(2, 35, lock.clone()),
+            candidate_with_lock(3, 35, lock),
+        ];
+
+        let err = plan_withdrawal_tx(&request, &AlwaysMatches)
+            .expect_err("net recipient amount below input count must be rejected");
+        assert!(matches!(
+            err,
+            PlanError::WithdrawalBurnedAmountTooSmall {
+                burned_amount: 102,
+                withdrawal_fee: 0,
+                tx_fee: 100,
+            }
         ));
     }
 }

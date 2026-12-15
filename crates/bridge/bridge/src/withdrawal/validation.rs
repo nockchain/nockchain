@@ -1587,18 +1587,18 @@ mod tests {
         );
 
         // Attack B: split recipient across two seeds while diverting bulk of payout into tx fee.
-        proposal.amount = 2_000;
+        proposal.amount = 200;
         {
             let Transaction::V1(tx) = &mut proposal.transaction;
             let (_, Spend::Witness(spend)) = tx.spends.0.first_mut().expect("spend") else {
                 panic!("expected witness spend");
             };
             let mut second_recipient = spend.seeds.0[0].clone();
-            spend.seeds.0[0].gift = Nicks(1_000);
-            second_recipient.gift = Nicks(1_000);
+            spend.seeds.0[0].gift = Nicks(100);
+            second_recipient.gift = Nicks(100);
             second_recipient.parent_hash = hash(610);
             spend.seeds.0.insert(1, second_recipient);
-            let diverted_fee = proposal.burned_amount - TEST_NICKS_FEE_PER_NOCK - 2_000;
+            let diverted_fee = proposal.burned_amount - TEST_NICKS_FEE_PER_NOCK - 200;
             spend.fee = Nicks(diverted_fee as usize);
         }
         pin_sample_outputs(&mut proposal);

@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::deposit::cache::ProposalCache;
+use crate::deposit::cache::{
+    ProposalCache, DEFAULT_PROPOSAL_CACHE_GC_INTERVAL_SECS, DEFAULT_PROPOSAL_CACHE_RETENTION_SECS,
+};
 use crate::deposit::log::{validate_deposit_log_against_chain_nonce_prefix, DepositLog};
 use crate::deposit::ports::BaseContractPort;
 use crate::deposit::posting::run_posting_loop;
@@ -79,6 +81,7 @@ pub struct DepositRuntimeContext<B> {
 pub struct DepositRuntimeHandles {
     pub signing_cursor: JoinHandle<()>,
     pub posting: JoinHandle<()>,
+    pub cache_gc: JoinHandle<()>,
 }
 
 pub async fn bootstrap_runtime<B: BaseContractPort>(
@@ -297,6 +300,35 @@ where
         .await;
     });
 
+    let gc_proposal_cache = proposal_cache.clone();
+    let cache_gc = tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(DEFAULT_PROPOSAL_CACHE_GC_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match gc_proposal_cache.gc(DEFAULT_PROPOSAL_CACHE_RETENTION_SECS) {
+                Ok(removed) if removed > 0 => {
+                    info!(
+                        target: "bridge.cache",
+                        removed,
+                        retention_secs = DEFAULT_PROPOSAL_CACHE_RETENTION_SECS,
+                        "garbage collected expired deposit proposal cache entries"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        target: "bridge.cache",
+                        error = %err,
+                        "failed to garbage collect deposit proposal cache"
+                    );
+                }
+            }
+        }
+    });
+
     let posting = tokio::spawn(async move {
         run_posting_loop(
             proposal_cache, base_bridge, node_config, bridge_status, stop, status_state,
@@ -307,6 +339,7 @@ where
     DepositRuntimeHandles {
         signing_cursor,
         posting,
+        cache_gc,
     }
 }
 

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use nockvm::noun::{Noun, NounAllocator, NounSpace};
 use noun_serde::{NounDecodeError, NounEncode};
 
@@ -48,7 +50,7 @@ pub fn owned_based_noun_decode_error(err: OwnedBasedNounError) -> NounDecodeErro
 ///
 /// By owning the tree in plain Rust boxes, callers can compute noun-structural
 /// properties without threading a `NounAllocator` through every operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Eq)]
 pub enum OwnedBasedNoun {
     /// Atom leaf storing a validated base-field element.
     Atom(Belt),
@@ -56,23 +58,98 @@ pub enum OwnedBasedNoun {
     Cell(Box<OwnedBasedNoun>, Box<OwnedBasedNoun>),
 }
 
+impl fmt::Debug for OwnedBasedNoun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Task<'a> {
+            Node(&'a OwnedBasedNoun),
+            Sep,
+            End,
+        }
+
+        let mut stack = vec![Task::Node(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Node(Self::Atom(belt)) => write!(f, "Atom({belt:?})")?,
+                Task::Node(Self::Cell(head, tail)) => {
+                    f.write_str("Cell(")?;
+                    stack.push(Task::End);
+                    stack.push(Task::Node(tail.as_ref()));
+                    stack.push(Task::Sep);
+                    stack.push(Task::Node(head.as_ref()));
+                }
+                Task::Sep => f.write_str(", ")?,
+                Task::End => f.write_str(")")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Clone for OwnedBasedNoun {
+    fn clone(&self) -> Self {
+        enum Task<'a> {
+            Visit(&'a OwnedBasedNoun),
+            BuildCell,
+        }
+
+        let mut stack = vec![Task::Visit(self)];
+        let mut results: Vec<Self> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(Self::Atom(belt)) => results.push(Self::Atom(*belt)),
+                Task::Visit(Self::Cell(head, tail)) => {
+                    stack.push(Task::BuildCell);
+                    stack.push(Task::Visit(tail.as_ref()));
+                    stack.push(Task::Visit(head.as_ref()));
+                }
+                Task::BuildCell => {
+                    let tail = results.pop().expect("cloned cell tail result is pending");
+                    let head = results.pop().expect("cloned cell head result is pending");
+                    results.push(Self::cell(head, tail));
+                }
+            }
+        }
+        results.pop().expect("clone produces exactly one root")
+    }
+}
+
+impl PartialEq for OwnedBasedNoun {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            match (left, right) {
+                (Self::Atom(a), Self::Atom(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Cell(lh, lt), Self::Cell(rh, rt)) => {
+                    stack.push((lt.as_ref(), rt.as_ref()));
+                    stack.push((lh.as_ref(), rh.as_ref()));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 impl Drop for OwnedBasedNoun {
     fn drop(&mut self) {
         // Box children drop recursively, so a deep spine (attacker-chosen
         // via wallet RPC nouns, or a long byte-tape note) would overflow
-        // the dropping thread's stack. Take children out of their boxes
-        // onto a worklist instead; every popped value is then either an
-        // atom (whose drop is a no-op) or a cell already flattened to
-        // trivial children, so no drop re-enters with work to do.
-        let mut worklist: Vec<Box<Self>> = Vec::new();
+        // the dropping thread's stack. Move children onto a worklist while
+        // replacing each node in place with a trivial atom so no drop
+        // re-enters with work to do or performs heap allocations.
+        let mut worklist: Vec<Self> = Vec::new();
         if let Self::Cell(head, tail) = self {
-            worklist.push(std::mem::replace(head, Box::new(Self::Atom(Belt(0)))));
-            worklist.push(std::mem::replace(tail, Box::new(Self::Atom(Belt(0)))));
+            worklist.push(std::mem::replace(head.as_mut(), Self::Atom(Belt(0))));
+            worklist.push(std::mem::replace(tail.as_mut(), Self::Atom(Belt(0))));
         }
-        while let Some(mut boxed) = worklist.pop() {
-            if let Self::Cell(head, tail) = &mut *boxed {
-                worklist.push(std::mem::replace(head, Box::new(Self::Atom(Belt(0)))));
-                worklist.push(std::mem::replace(tail, Box::new(Self::Atom(Belt(0)))));
+        while let Some(mut node) = worklist.pop() {
+            if let Self::Cell(head, tail) = &mut node {
+                worklist.push(std::mem::replace(head.as_mut(), Self::Atom(Belt(0))));
+                worklist.push(std::mem::replace(tail.as_mut(), Self::Atom(Belt(0))));
             }
         }
     }
@@ -94,17 +171,33 @@ impl OwnedBasedNoun {
         space: &NounSpace,
         max_nodes: usize,
     ) -> Result<Self, OwnedBasedNounError> {
+        let mut remaining = max_nodes;
+        Self::from_noun_with_remaining_budget(noun, space, &mut remaining)
+    }
+
+    /// Budget-bounded variant of [`OwnedBasedNoun::from_noun`] that deducts each
+    /// visited atom and cell from a caller-owned `remaining` counter so multiple
+    /// blobs can share one cumulative logical-node budget.
+    pub fn from_noun_with_remaining_budget(
+        noun: Noun,
+        space: &NounSpace,
+        remaining: &mut usize,
+    ) -> Result<Self, OwnedBasedNounError> {
         enum Task {
             Convert(Noun),
             FinishCell,
         }
 
+        let initial_remaining = *remaining;
         let mut stack = vec![Task::Convert(noun)];
         let mut results: Vec<Self> = Vec::new();
-        let mut count = 0usize;
         while let Some(task) = stack.pop() {
             match task {
                 Task::Convert(noun) => {
+                    let Some(next_remaining) = remaining.checked_sub(1) else {
+                        return Err(OwnedBasedNounError::TooLarge(initial_remaining));
+                    };
+                    *remaining = next_remaining;
                     if noun.is_atom() {
                         let atom = noun
                             .in_space(space)
@@ -115,10 +208,6 @@ impl OwnedBasedNoun {
                             .map_err(|_| OwnedBasedNounError::AtomTooLarge)?;
                         if !based_check(atom) {
                             return Err(OwnedBasedNounError::AtomNotBased(atom));
-                        }
-                        count += 1;
-                        if count > max_nodes {
-                            return Err(OwnedBasedNounError::TooLarge(max_nodes));
                         }
                         results.push(Self::Atom(Belt(atom)));
                     } else {
@@ -134,10 +223,6 @@ impl OwnedBasedNoun {
                 Task::FinishCell => {
                     let tail = results.pop().expect("cell tail result is pending");
                     let head = results.pop().expect("cell head result is pending");
-                    count += 1;
-                    if count > max_nodes {
-                        return Err(OwnedBasedNounError::TooLarge(max_nodes));
-                    }
                     results.push(Self::cell(head, tail));
                 }
             }
@@ -194,10 +279,18 @@ impl OwnedBasedNoun {
     /// Tip5 `hash-noun-varlen` starts the flattened leaf stream with this count,
     /// so we cache it by traversal when producing the input belt list.
     pub fn leaf_count(&self) -> usize {
-        match self {
-            Self::Atom(_) => 1,
-            Self::Cell(left, right) => left.leaf_count() + right.leaf_count(),
+        let mut stack = vec![self];
+        let mut count = 0usize;
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Atom(_) => count = count.saturating_add(1),
+                Self::Cell(left, right) => {
+                    stack.push(right.as_ref());
+                    stack.push(left.as_ref());
+                }
+            }
         }
+        count
     }
 
     /// Appends the noun's leaf-sequence encoding to `out`.
@@ -205,11 +298,14 @@ impl OwnedBasedNoun {
     /// This is the flattened left-to-right list of atom leaves used by
     /// `hash-noun-varlen`.
     pub fn push_leaf_sequence(&self, out: &mut Vec<Belt>) {
-        match self {
-            Self::Atom(atom) => out.push(*atom),
-            Self::Cell(left, right) => {
-                left.push_leaf_sequence(out);
-                right.push_leaf_sequence(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Atom(atom) => out.push(*atom),
+                Self::Cell(left, right) => {
+                    stack.push(right.as_ref());
+                    stack.push(left.as_ref());
+                }
             }
         }
     }
@@ -219,13 +315,22 @@ impl OwnedBasedNoun {
     /// Cells contribute `0` before the left subtree and `1` before the right
     /// subtree, while atoms contribute nothing.
     pub fn push_dyck(&self, out: &mut Vec<Belt>) {
-        match self {
-            Self::Atom(_) => {}
-            Self::Cell(left, right) => {
-                out.push(Belt(0));
-                left.push_dyck(out);
-                out.push(Belt(1));
-                right.push_dyck(out);
+        enum Task<'a> {
+            Walk(&'a OwnedBasedNoun),
+            CloseHead,
+        }
+
+        let mut stack = vec![Task::Walk(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Walk(Self::Atom(_)) => {}
+                Task::Walk(Self::Cell(left, right)) => {
+                    out.push(Belt(0));
+                    stack.push(Task::Walk(right.as_ref()));
+                    stack.push(Task::CloseHead);
+                    stack.push(Task::Walk(left.as_ref()));
+                }
+                Task::CloseHead => out.push(Belt(1)),
             }
         }
     }
@@ -247,25 +352,59 @@ impl OwnedBasedNoun {
     /// This currently returns raw limbs to avoid making `nockchain-math`
     /// depend on `nockchain-types`.
     pub fn hashable_noun_digest(&self) -> [u64; 5] {
-        match self {
-            Self::Atom(atom) => hash_leaf_belt(*atom),
-            Self::Cell(left, right) => {
-                hash_hashable_pair(left.hashable_noun_digest(), right.hashable_noun_digest())
+        enum Task<'a> {
+            Visit(&'a OwnedBasedNoun),
+            Combine,
+        }
+
+        let mut stack = vec![Task::Visit(self)];
+        let mut results: Vec<[u64; 5]> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(Self::Atom(atom)) => results.push(hash_leaf_belt(*atom)),
+                Task::Visit(Self::Cell(left, right)) => {
+                    stack.push(Task::Combine);
+                    stack.push(Task::Visit(right.as_ref()));
+                    stack.push(Task::Visit(left.as_ref()));
+                }
+                Task::Combine => {
+                    let right = results.pop().expect("right digest is pending");
+                    let left = results.pop().expect("left digest is pending");
+                    results.push(hash_hashable_pair(left, right));
+                }
             }
         }
+        results
+            .pop()
+            .expect("hashable_noun_digest produces exactly one root")
     }
 }
 
 impl NounEncode for OwnedBasedNoun {
     fn to_noun<A: NounAllocator>(&self, allocator: &mut A) -> Noun {
-        match self {
-            Self::Atom(atom) => atom.to_noun(allocator),
-            Self::Cell(left, right) => {
-                let left = left.to_noun(allocator);
-                let right = right.to_noun(allocator);
-                nockvm::noun::T(allocator, &[left, right])
+        enum Task<'a> {
+            Encode(&'a OwnedBasedNoun),
+            BuildCell,
+        }
+
+        let mut stack = vec![Task::Encode(self)];
+        let mut results: Vec<Noun> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Encode(Self::Atom(atom)) => results.push(atom.to_noun(allocator)),
+                Task::Encode(Self::Cell(left, right)) => {
+                    stack.push(Task::BuildCell);
+                    stack.push(Task::Encode(right.as_ref()));
+                    stack.push(Task::Encode(left.as_ref()));
+                }
+                Task::BuildCell => {
+                    let right = results.pop().expect("encoded cell tail is pending");
+                    let left = results.pop().expect("encoded cell head is pending");
+                    results.push(nockvm::noun::T(allocator, &[left, right]));
+                }
             }
         }
+        results.pop().expect("to_noun produces exactly one root")
     }
 }
 
@@ -274,8 +413,9 @@ impl NounEncode for OwnedBasedNoun {
 /// This mirrors the jet path's noun hashing, but operates on an allocator-free
 /// owned tree so higher-level code can hash noun structure directly.
 pub fn hash_owned_based_noun_varlen(noun: &OwnedBasedNoun) -> [u64; 5] {
-    let mut input = Vec::with_capacity(1 + noun.leaf_count() * 2);
-    input.push(Belt(noun.leaf_count() as u64));
+    let leaf_count = noun.leaf_count();
+    let mut input = Vec::with_capacity(leaf_count.saturating_mul(3));
+    input.push(Belt(leaf_count as u64));
     noun.push_leaf_sequence(&mut input);
     noun.push_dyck(&mut input);
     tip5::hash::hash_varlen(&mut input)
@@ -401,5 +541,80 @@ mod tests {
                 super::MAX_OWNED_BASED_NOUN_NODES
             ))
         );
+    }
+
+    #[test]
+    fn from_noun_with_remaining_budget_charges_cells_and_shares_budget() {
+        let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+        // [1 2] has 3 logical nodes (1 cell + 2 atoms).
+        let pair = nockvm::noun::T(&mut stack, &[nockvm::noun::D(1), nockvm::noun::D(2)]);
+        // Left-nested chain of 4 cells has 9 logical nodes; budget of 2 must bail on cells immediately.
+        let mut deep_left = nockvm::noun::D(0);
+        for _ in 0..4 {
+            deep_left = nockvm::noun::T(&mut stack, &[deep_left, nockvm::noun::D(1)]);
+        }
+        let space = stack.noun_space();
+
+        let mut tiny_budget = 2;
+        assert_eq!(
+            OwnedBasedNoun::from_noun_with_remaining_budget(deep_left, &space, &mut tiny_budget),
+            Err(OwnedBasedNounError::TooLarge(2))
+        );
+        assert_eq!(tiny_budget, 0);
+
+        let mut shared_budget = 5;
+        assert!(
+            OwnedBasedNoun::from_noun_with_remaining_budget(pair, &space, &mut shared_budget)
+                .is_ok()
+        );
+        assert_eq!(shared_budget, 2);
+        assert_eq!(
+            OwnedBasedNoun::from_noun_with_remaining_budget(pair, &space, &mut shared_budget),
+            Err(OwnedBasedNounError::TooLarge(2))
+        );
+    }
+
+    #[test]
+    fn deep_owned_based_noun_operations_and_dor_owned_are_iterative() {
+        use noun_serde::NounEncode;
+
+        let depth = 50_000usize;
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut left_chain = OwnedBasedNoun::atom(Belt(0));
+                let mut right_chain = OwnedBasedNoun::atom(Belt(1));
+                for i in 0..depth {
+                    let b = Belt((i % 17) as u64);
+                    left_chain = OwnedBasedNoun::cell(left_chain, OwnedBasedNoun::atom(b));
+                    right_chain = OwnedBasedNoun::cell(right_chain, OwnedBasedNoun::atom(b));
+                }
+                let cloned = left_chain.clone();
+                assert_eq!(cloned, left_chain);
+                assert_ne!(left_chain, right_chain);
+                assert_eq!(left_chain.leaf_count(), depth + 1);
+                assert!(crate::zoon::common::dor_owned(&left_chain, &right_chain));
+                assert!(!crate::zoon::common::dor_owned(&right_chain, &left_chain));
+                assert!(crate::zoon::common::dor_owned(&left_chain, &cloned));
+
+                let mut leaves = Vec::with_capacity(depth + 1);
+                left_chain.push_leaf_sequence(&mut leaves);
+                assert_eq!(leaves.len(), depth + 1);
+                assert_eq!(leaves[0], Belt(0));
+
+                let mut dyck = Vec::with_capacity(depth * 2);
+                left_chain.push_dyck(&mut dyck);
+                assert_eq!(dyck.len(), depth * 2);
+
+                let _digest = left_chain.hashable_noun_digest();
+                let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_SMALL, 0);
+                let _encoded = left_chain.to_noun(&mut stack);
+                drop(cloned);
+                drop(left_chain);
+                drop(right_chain);
+            })
+            .expect("spawn worker thread")
+            .join()
+            .expect("iterative operations must not overflow the stack");
     }
 }

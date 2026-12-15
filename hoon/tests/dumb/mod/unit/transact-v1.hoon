@@ -4196,4 +4196,439 @@
     (expect-eq !>(%.y) !>((fund-recovery-case 100 0 `100 0)))
     (expect-eq !>(%.y) !>((fund-recovery-case 100 0 `100 7)))
   ==
+::
+::  +test-v1-miner-preflight-skips-oversize-before-process: verify exact
+::  prospective block-size pre-check (1-bit boundary, size.candidate-acc parity
+::  with txs-size-by-set, and packing smaller sibling txs after skipping an
+::  oversize tx).
+++  test-v1-miner-preflight-skips-oversize-before-process
+  =/  con=consensus-state  initial-consensus-state:h
+  =^  par=page:t  con  (add-n-pages:h (add 3 v1-phase:t) con default-retain:h)
+  =/  make-v1-page
+    |=  [parent=page:t c=consensus-state]
+    ^-  [page:t consensus-state nnote:t]
+    =/  pg=page:t  (make-empty-page:h parent)
+    =/  cb=coinbase:t
+      ?^  -.pg
+        (new:v0:coinbase:t pg p:default-keys-1:h)
+      (new:coinbase:t pg (sig-to-pkh-hashes:v1:h p:default-keys-1:h))
+    =/  nd  (compute-digest:page:t pg)
+    =.  pg  ?^(-.pg pg(digest nd) pg(digest nd))
+    =/  r=(reason tx-acc:t)  (~(validate-page-with-txs dcon c der constants) pg)
+    ?>  ?=(%.y -.r)
+    =.  c  (~(accept-page dcon c der constants) pg +.r *@da)
+    =.  c  (~(update-heaviest dcon c der constants) pg)
+    [pg c cb]
+  =/  [p1=page:t con=consensus-state cb1=nnote:t]  (make-v1-page par con)
+  =/  [p2=page:t con=consensus-state cb2=nnote:t]  (make-v1-page p1 con)
+  =/  [p3=page:t con=consensus-state cb3=nnote:t]  (make-v1-page p2 con)
+  ?>  ?=(@ -.cb1)
+  ?>  ?=(@ -.cb2)
+  ?>  ?=(@ -.cb3)
+  =/  pk1=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-1:h))
+  =/  pk2=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-2:h))
+  =/  pk3=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-3:h))
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]  (make-coinbase-lock:v1:h 1 ~[pk1])
+  =/  [r2=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk2])
+  =/  [r3=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk3])
+  =/  fee=coins:t  100.000
+  =/  make-cb-spend
+    |=  [cb=nnote-1:v1:t dest=hash:t]
+    ^-  raw-tx:v1:t
+    =/  sed=seed:v1:t  (make-seed:v1:h dest (sub assets.cb fee) (hash:nnote:t cb))
+    =/  sp=spend-1:v1:t
+      %*  .  *spend-1:v1:t
+        seeds  (~(put z-in *seeds:v1:t) sed)
+        fee    fee
+      ==
+    =/  sh=hash:t  (sig-hash:spend-1:v1:t sp)
+    =/  wit=witness:t  (make-pkh-witness:v1:h in-root in-sc sh ~[[s:default-keys-1:h pk1]])
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.cb [%1 sp(witness wit)]))
+  =/  raw1=raw-tx:t  (make-cb-spend cb1 r2)
+  =/  raw3=raw-tx:t  (make-cb-spend cb3 r2)
+  ::  Build a larger tx (two seeds + full witness structure, but deliberately
+  ::  corrupted signature) so raw-big > raw3 and size preflight rejects it
+  ::  before signature verification / process:tx-acc.
+  =/  gift-a=coins:t  (div (sub assets.cb2 fee) 2)
+  =/  gift-b=coins:t  (sub (sub assets.cb2 fee) gift-a)
+  =/  sed-a=seed:v1:t  (make-seed:v1:h r2 gift-a (hash:nnote:t cb2))
+  =/  sed-b=seed:v1:t  (make-seed:v1:h r3 gift-b (hash:nnote:t cb2))
+  =/  sp-big=spend-1:v1:t
+    %*  .  *spend-1:v1:t
+      seeds  (~(gas z-in *seeds:v1:t) ~[sed-a sed-b])
+      fee    fee
+    ==
+  =/  sh-big=hash:t  (sig-hash:spend-1:v1:t sp-big)
+  =/  wit-big=witness:t  (make-pkh-witness:v1:h in-root in-sc sh-big ~[[s:default-keys-1:h pk1]])
+  =/  raw-big=raw-tx:t
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.cb2 [%1 sp-big(witness wit-big)]))
+  ?>  (gth ~(size get:raw-tx:t raw-big) ~(size get:raw-tx:t raw3))
+  ::  Baseline candidate with full block size to compute exact post-add size of raw1
+  =/  base-min=mining-state  initial-mining-state:h
+  =.  base-min  (~(heard-new-block dmin base-min der constants) con *@da)
+  =/  after-1=mining-state  (~(heard-new-tx dmin base-min der constants) raw1)
+  ?>  (~(has z-in ~(tx-ids get:page:t candidate-block.after-1)) ~(id get:raw-tx:t raw1))
+  ::  Sanity: raw-big is genuinely valid and accepted when block size allows it
+  =/  after-1-big=mining-state  (~(heard-new-tx dmin after-1 der constants) raw-big)
+  ?>  (~(has z-in ~(tx-ids get:page:t candidate-block.after-1-big)) ~(id get:raw-tx:t raw-big))
+  =/  exact-1=@
+    %+  add  (compute-size-without-txs:page:t candidate-block.after-1)
+    size.candidate-acc.after-1
+  =/  set-size-1=@  (txs-size-by-set:tx-acc:t candidate-acc.after-1)
+  ::  1) Exact 1-bit boundary: max-block-size == exact-1 accepts raw1; exact-1 - 1 rejects
+  =/  bc-exact=blockchain-constants:tx-engine  constants(max-block-size exact-1)
+  =/  bc-under=blockchain-constants:tx-engine  constants(max-block-size (dec exact-1))
+  =/  min-exact=mining-state  (~(heard-new-tx dmin base-min der bc-exact) raw1)
+  =/  min-under=mining-state  (~(heard-new-tx dmin base-min der bc-under) raw1)
+  ::  Fast full-block reject branch (gte prospective-base-size + size.acc >= max-block-size)
+  =/  min-already-full=mining-state  (~(heard-new-tx dmin min-exact der bc-exact) raw3)
+  ::  2) Budget fits raw1 + raw3, but NOT raw1 + raw-big: skip raw-big, include raw3
+  =/  after-1-3=mining-state  (~(heard-new-tx dmin after-1 der constants) raw3)
+  ?>  (~(has z-in ~(tx-ids get:page:t candidate-block.after-1-3)) ~(id get:raw-tx:t raw3))
+  =/  exact-1-3=@
+    %+  add  (compute-size-without-txs:page:t candidate-block.after-1-3)
+    size.candidate-acc.after-1-3
+  =/  bc-pair=blockchain-constants:tx-engine  constants(max-block-size exact-1-3)
+  =/  m-pair=mining-state  (~(heard-new-tx dmin base-min der bc-pair) raw1)
+  =/  m-after-big=mining-state  (~(heard-new-tx dmin m-pair der bc-pair) raw-big)
+  =/  m-after-small=mining-state  (~(heard-new-tx dmin m-after-big der bc-pair) raw3)
+  ;:  weld
+    (expect-eq !>(set-size-1) !>(size.candidate-acc.after-1))
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.min-exact)) ~(id get:raw-tx:t raw1))))
+    (expect-eq !>(base-min) !>(min-under))
+    (expect-eq !>(min-exact) !>(min-already-full))
+    (expect-eq !>(m-pair) !>(m-after-big))
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.m-after-small)) ~(id get:raw-tx:t raw3))))
+    (expect-eq !>((txs-size-by-set:tx-acc:t candidate-acc.m-after-small)) !>(size.candidate-acc.m-after-small))
+  ==
+::
+::  +test-v1-miner-preflight-rejects-conflict-and-expired-timelock:
+::  verifies cheap preflight catches intra-block double-spends, expired abs.max
+::  timelocks, unreached abs.min timelocks, and sub-min-fee txs without running
+::  process:tx-acc, while still admitting valid sibling transactions.
+++  test-v1-miner-preflight-rejects-conflict-and-expired-timelock
+  =/  con=consensus-state  initial-consensus-state:h
+  =^  par=page:t  con  (add-n-pages:h (add 3 v1-phase:t) con default-retain:h)
+  =/  page0=page:t  (make-empty-page:h par)
+  =/  cb0=coinbase:t
+    ?^  -.page0
+      (new:v0:coinbase:t page0 p:default-keys-1:h)
+    (new:coinbase:t page0 (sig-to-pkh-hashes:v1:h p:default-keys-1:h))
+  =/  nd0  (compute-digest:page:t page0)
+  =.  page0  ?^(-.page0 page0(digest nd0) page0(digest nd0))
+  =/  r0=(reason tx-acc:t)  (~(validate-page-with-txs dcon con der constants) page0)
+  ?>  ?=(%.y -.r0)
+  =.  con  (~(accept-page dcon con der constants) page0 +.r0 *@da)
+  =.  con  (~(update-heaviest dcon con der constants) page0)
+  =/  min=mining-state  initial-mining-state:h
+  =.  min  (~(heard-new-block dmin min der constants) con *@da)
+  =/  cand-h=page-number:t  ~(height get:page:t candidate-block.min)
+  =/  pk1=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-1:h))
+  =/  [pkh-root=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk1])
+  =/  pkh-lp=lock-primitive:t  [%pkh 1 (~(put z-in *(z-set hash:t)) (hash:schnorr-pubkey:t pk1))]
+  ::  Build two timelocked notes: one expired (abs.max = cand-h - 1), one future (abs.min = cand-h + 5)
+  =/  sc-exp=spend-condition:v1:t  ~[pkh-lp [%tim [rel=[~ ~] abs=[~ `(dec cand-h)]]]]
+  =/  sc-fut=spend-condition:v1:t  ~[pkh-lp [%tim [rel=[~ ~] abs=[`(add cand-h 5) ~]]]]
+  =/  root-exp=hash:t  (hash:lock:t sc-exp)
+  =/  root-fut=hash:t  (hash:lock:t sc-fut)
+  =/  note-exp=nnote-1:v1:t
+    %*  .  *nnote-1:v1:t
+      version      %1
+      origin-page  (dec cand-h)
+      name         (new-v1:nname:t root-exp [(hash-noun:hax:v1:t %exp) %.n])
+      assets       500.000
+    ==
+  =/  note-fut=nnote-1:v1:t
+    %*  .  *nnote-1:v1:t
+      version      %1
+      origin-page  (dec cand-h)
+      name         (new-v1:nname:t root-fut [(hash-noun:hax:v1:t %fut) %.n])
+      assets       500.000
+    ==
+  ::  Inject both synthetic timelocked notes into candidate-acc balance
+  =.  balance.candidate-acc.min
+    (~(put h-by balance.candidate-acc.min) name.note-exp note-exp)
+  =.  balance.candidate-acc.min
+    (~(put h-by balance.candidate-acc.min) name.note-fut note-fut)
+  =/  build-spend
+    |=  [nt=nnote-1:v1:t root=hash:t sc=spend-condition:v1:t fee=coins:t]
+    ^-  raw-tx:v1:t
+    =/  sed=seed:v1:t  (make-seed:v1:h pkh-root (sub assets.nt fee) (hash:nnote:t nt))
+    =/  sp=spend-1:v1:t
+      %*  .  *spend-1:v1:t
+        seeds  (~(put z-in *seeds:v1:t) sed)
+        fee    fee
+      ==
+    =/  sh=hash:t  (sig-hash:spend-1:v1:t sp)
+    =/  wit=witness:t  (make-pkh-witness:v1:h root sc sh ~[[s:default-keys-1:h pk1]])
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.nt [%1 sp(witness wit)]))
+  =/  raw-exp=raw-tx:v1:t  (build-spend note-exp root-exp sc-exp 100.000)
+  =/  raw-fut=raw-tx:v1:t  (build-spend note-fut root-fut sc-fut 100.000)
+  ::  Sub-minimum-fee tx (fee = 0) spending valid coinbase cb0
+  ?>  ?=(@ -.cb0)
+  =/  [cb-root=hash:t cb-sc=spend-condition:v1:t *]  (make-coinbase-lock:v1:h 1 ~[pk1])
+  =/  raw-lowfee=raw-tx:v1:t  (build-spend cb0 cb-root cb-sc 0)
+  =/  raw-ok=raw-tx:v1:t  (build-spend cb0 cb-root cb-sc 100.000)
+  =/  raw-conflict=raw-tx:v1:t  (build-spend cb0 cb-root cb-sc 100.001)
+  ::  Mismatched parent-hash rejected post-AI activation by Pass 3 preflight
+  =/  sed-bad-ph=seed:v1:t  (make-seed:v1:h pkh-root (sub assets.cb0 100.000) (hash-noun:hax:v1:t %bad))
+  =/  sp-bad-ph=spend-1:v1:t
+    %*  .  *spend-1:v1:t
+      seeds  (~(put z-in *seeds:v1:t) sed-bad-ph)
+      fee    100.000
+    ==
+  =/  wit-bad-ph=witness:t  (make-pkh-witness:v1:h cb-root cb-sc (sig-hash:spend-1:v1:t sp-bad-ph) ~[[s:default-keys-1:h pk1]])
+  =/  raw-bad-ph=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.cb0 [%1 sp-bad-ph(witness wit-bad-ph)]))
+  =/  bc-post-ai=blockchain-constants:tx-engine
+    constants(ai-pow-activation-height cand-h, phase.zk-asert cand-h)
+  =/  dm  ~(. dmin min der constants)
+  =/  dm-ai  ~(. dmin min der bc-post-ai)
+  =/  pf-exp=?  (v1-context-preflight:dm raw-exp cand-h)
+  =/  pf-fut=?  (v1-context-preflight:dm raw-fut cand-h)
+  =/  pf-low=?  (v1-context-preflight:dm raw-lowfee cand-h)
+  =/  pf-bad-ph=?  (v1-context-preflight:dm-ai raw-bad-ph cand-h)
+  ::  v0 tx rejected by era-ok gate at v1 height
+  =/  m-v0=mining-state  (~(heard-new-tx dmin min der constants) *raw-tx:v0:t)
+  =/  m1=mining-state  (~(heard-new-tx dmin min der constants) raw-exp)
+  =/  m2=mining-state  (~(heard-new-tx dmin min der constants) raw-fut)
+  =/  m3=mining-state  (~(heard-new-tx dmin min der constants) raw-lowfee)
+  ::  Valid tx accepted (including post-ASERT new-with-fund-share fee update)
+  =/  m4=mining-state  (~(heard-new-tx dmin min der constants) raw-ok)
+  =/  m4-asert=mining-state  (~(heard-new-tx dmin min der bc-post-ai) raw-ok)
+  =/  in-bal-conflict=?  (~(inputs-in-candidate-balance dmin m4 der constants) raw-conflict)
+  =/  m5=mining-state  (~(heard-new-tx dmin m4 der constants) raw-conflict)
+  ;:  weld
+    (expect-eq !>([%.n %.n %.n %.n]) !>([pf-exp pf-fut pf-low pf-bad-ph]))
+    (expect-eq !>(min) !>(m-v0))
+    (expect-eq !>(min) !>(m1))
+    (expect-eq !>(min) !>(m2))
+    (expect-eq !>(min) !>(m3))
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.m4)) ~(id get:raw-tx:t raw-ok))))
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.m4-asert)) ~(id get:raw-tx:t raw-ok))))
+    (expect-eq !>(%.n) !>(in-bal-conflict))
+    (expect-eq !>(m4) !>(m5))
+  ==
+::
+::  +test-v1-miner-preflight-accepts-chained-v1-tx: ensure zero false
+::  rejections when a second tx spends an output created by a first tx in the
+::  same candidate block.
+++  test-v1-miner-preflight-accepts-chained-v1-tx
+  =/  con=consensus-state  initial-consensus-state:h
+  =^  par=page:t  con  (add-n-pages:h (add 3 v1-phase:t) con default-retain:h)
+  =/  page0=page:t  (make-empty-page:h par)
+  =/  cb0=coinbase:t
+    ?^  -.page0
+      (new:v0:coinbase:t page0 p:default-keys-1:h)
+    (new:coinbase:t page0 (sig-to-pkh-hashes:v1:h p:default-keys-1:h))
+  =/  nd0  (compute-digest:page:t page0)
+  =.  page0  ?^(-.page0 page0(digest nd0) page0(digest nd0))
+  =/  r0=(reason tx-acc:t)  (~(validate-page-with-txs dcon con der constants) page0)
+  ?>  ?=(%.y -.r0)
+  =.  con  (~(accept-page dcon con der constants) page0 +.r0 *@da)
+  =.  con  (~(update-heaviest dcon con der constants) page0)
+  =/  min=mining-state  initial-mining-state:h
+  =.  min  (~(heard-new-block dmin min der constants) con *@da)
+  =/  cand-h=page-number:t  ~(height get:page:t candidate-block.min)
+  ?>  ?=(@ -.cb0)
+  =/  pk1=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-1:h))
+  =/  pk2=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-2:h))
+  =/  pk3=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-3:h))
+  =/  [cb-root=hash:t cb-sc=spend-condition:v1:t *]  (make-coinbase-lock:v1:h 1 ~[pk1])
+  =/  [r2=hash:t sc2=spend-condition:v1:t *]  (make-pkh-lock:v1:h 1 ~[pk2])
+  =/  [r3=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk3])
+  =/  fee1=coins:t  100.000
+  =/  sed1=seed:v1:t  (make-seed:v1:h r2 (sub assets.cb0 fee1) (hash:nnote:t cb0))
+  =/  sp1=spend-1:v1:t
+    %*  .  *spend-1:v1:t
+      seeds  (~(put z-in *seeds:v1:t) sed1)
+      fee    fee1
+    ==
+  =/  sh1=hash:t  (sig-hash:spend-1:v1:t sp1)
+  =/  wit1=witness:t  (make-pkh-witness:v1:h cb-root cb-sc sh1 ~[[s:default-keys-1:h pk1]])
+  =/  raw1=raw-tx:t
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.cb0 [%1 sp1(witness wit1)]))
+  =/  m1=mining-state  (~(heard-new-tx dmin min der constants) raw1)
+  ?>  (~(has z-in ~(tx-ids get:page:t candidate-block.m1)) ~(id get:raw-tx:t raw1))
+  ::  Extract the output note produced by raw1 and spend it in raw2
+  =/  tx1=tx:t  (new:tx:t raw1 cand-h)
+  =/  outs1=outputs:t  ~(outputs get:tx:t tx1)
+  ?>  ?=(%1 -.outs1)
+  =/  out-note=nnote:t  ~(note get:output:t (head ~(tap z-in +.outs1)))
+  ?>  ?=(@ -.out-note)
+  =/  fee2=coins:t  100.000
+  =/  sed2=seed:v1:t  (make-seed:v1:h r3 (sub assets.out-note fee2) (hash:nnote:t out-note))
+  =/  sp2=spend-1:v1:t
+    %*  .  *spend-1:v1:t
+      seeds  (~(put z-in *seeds:v1:t) sed2)
+      fee    fee2
+    ==
+  =/  sh2=hash:t  (sig-hash:spend-1:v1:t sp2)
+  =/  wit2=witness:t  (make-pkh-witness:v1:h r2 sc2 sh2 ~[[s:default-keys-2:h pk2]])
+  =/  raw2=raw-tx:t
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) name.out-note [%1 sp2(witness wit2)]))
+  =/  m2=mining-state  (~(heard-new-tx dmin m1 der constants) raw2)
+  ;:  weld
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.m2)) ~(id get:raw-tx:t raw1))))
+    (expect-eq !>(%.y) !>((~(has z-in ~(tx-ids get:page:t candidate-block.m2)) ~(id get:raw-tx:t raw2))))
+    (expect-eq !>((txs-size-by-set:tx-acc:t candidate-acc.m2)) !>(size.candidate-acc.m2))
+  ==
+::
+::  +test-v1-build-outputs-equivalence-and-fanin: compares new:tx:v1 outputs
+::  bit-for-bit against the legacy quadratic fold on 1-input, multi-recipient,
+::  overlapping note-data, and 100-input single-recipient fan-in transactions.
+++  test-v1-build-outputs-equivalence-and-fanin
+  =/  legacy-build
+    |=  [raw=raw-tx:v1:t pnum=page-number:t]
+    ^-  outputs:v1:t
+    =/  spends-list=(list [nname:t spend:v1:t])  ~(tap z-by spends.raw)
+    =|  children=(z-map hash:t output:v1:t)
+    |-  ^-  outputs:v1:t
+    ?~  spends-list
+      %-  ~(gas z-in *(z-set output:v1:t))
+      ~(val z-by children)
+    =/  sp=spend:v1:t  +.i.spends-list
+    =/  sed-list=(list seed:v1:t)
+      ?-  -.sp
+        %0  ~(tap z-in seeds.+.sp)
+        %1  ~(tap z-in seeds.+.sp)
+      ==
+    =.  children
+      %+  roll  sed-list
+      |=  [sed=seed:v1:t acc=_children]
+      =/  key=hash:t  lock-root.sed
+      =/  mchild=(unit output:v1:t)  (~(get z-by acc) key)
+      ?^  mchild
+        =*  child  u.mchild
+        =/  new-seeds=seeds:v1:t  (~(put z-in seeds.child) sed)
+        =/  new-assets=coins:t  (add assets.note.child gift.sed)
+        =/  normalized-seeds=seeds:v1:t
+          %-  ~(gas z-in *seeds:v1:t)
+          %+  turn  ~(tap z-in new-seeds)
+          |=(s=seed:v1:t s(output-source ~))
+        =/  src-hash=hash:t  (hash:seeds:v1:t normalized-seeds)
+        =/  src=source:v1:t  [src-hash %.n]
+        ?>  ?=(@ -.note.child)
+        =/  updated-child=output:v1:t
+          :_  new-seeds
+          %=  note.child
+            assets     new-assets
+            name       (new-v1:nname:t [lock-root.sed src])
+            note-data  (~(uni z-by note-data.note.child) note-data.sed)
+          ==
+        (~(put z-by acc) key updated-child)
+      =/  single=seeds:v1:t  (~(put z-in *seeds:v1:t) sed)
+      =/  normalized-single=seeds:v1:t  (~(put z-in *seeds:v1:t) sed(output-source ~))
+      =/  sh=hash:t  (hash:seeds:v1:t normalized-single)
+      =/  src=source:v1:t  [sh %.n]
+      =/  note1=nnote-1:v1:t
+        %*  .  *nnote-1:v1:t
+          version      %1
+          origin-page  pnum
+          name         (new-v1:nname:t [lock-root.sed src])
+          note-data    note-data.sed
+          assets       gift.sed
+        ==
+      (~(put z-by acc) key [note1 single])
+    $(spends-list t.spends-list)
+  =/  pk1=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-1:h))
+  =/  pk2=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-2:h))
+  =/  [r1=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk1])
+  =/  [r2=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk2])
+  =/  build-fanin
+    |=  [count=@ with-change=?]
+    ^-  raw-tx:v1:t
+    =/  i=@  0
+    =/  sps=spends:v1:t  *spends:v1:t
+    |-
+    ?:  =(i count)
+      (new:raw-tx:v1:t sps)
+    =/  ph=hash:t  (hash-noun:hax:v1:t [%in i])
+    =/  nam=nname:t  (new-v1:nname:t r1 [ph %.n])
+    =/  nd=note-data:t
+      ?:  =(0 (mod i 2))
+        (~(gas z-by *note-data:t) ~[[%shared i] [%even i]])
+      (~(gas z-by *note-data:t) ~[[%shared i] [%odd i]])
+    =/  sed1=seed:v1:t
+      %*  .  *seed:v1:t
+        output-source  `[(hash-noun:hax:v1:t [%pin i]) %.n]
+        lock-root      r1
+        note-data      nd
+        gift           (add 1.000 i)
+        parent-hash    ph
+      ==
+    =/  seds=seeds:v1:t  (~(put z-in *seeds:v1:t) sed1)
+    =?  seds  &(with-change =(i 0))
+      =/  sed2=seed:v1:t  (make-seed:v1:h r2 777 ph)
+      (~(put z-in seds) sed2)
+    =/  sp=spend-1:v1:t
+      %*  .  *spend-1:v1:t
+        seeds  seds
+        fee    100
+      ==
+    $(i +(i), sps (~(put z-by sps) nam [%1 sp]))
+  =/  raw-0=raw-tx:v1:t  (new:raw-tx:v1:t *spends:v1:t)
+  =/  raw-1=raw-tx:v1:t  (build-fanin 1 %.n)
+  =/  raw-2=raw-tx:v1:t  (build-fanin 2 %.y)
+  =/  raw-100=raw-tx:v1:t  (build-fanin 100 %.y)
+  ::  Duplicate identical seed across two different spends (pre-AI edge case)
+  =/  dup-sed=seed:v1:t  (make-seed:v1:h r1 500 (hash-noun:hax:v1:t %dup))
+  =/  dup-sp=spend-1:v1:t
+    %*  .  *spend-1:v1:t
+      seeds  (~(put z-in *seeds:v1:t) dup-sed)
+      fee    100
+    ==
+  =/  raw-dup=raw-tx:v1:t
+    %-  new:raw-tx:v1:t
+    %-  ~(gas z-by *spends:v1:t)
+    :~  [(new-v1:nname:t r1 [(hash-noun:hax:v1:t %d1) %.n]) [%1 dup-sp]]
+        [(new-v1:nname:t r1 [(hash-noun:hax:v1:t %d2) %.n]) [%1 dup-sp]]
+    ==
+  =/  got-0=outputs:v1:t  outputs:(new:tx:v1:t raw-0 42)
+  =/  got-1=outputs:v1:t  outputs:(new:tx:v1:t raw-1 42)
+  =/  got-2=outputs:v1:t  outputs:(new:tx:v1:t raw-2 42)
+  =/  got-100=outputs:v1:t  outputs:(new:tx:v1:t raw-100 42)
+  =/  got-dup=outputs:v1:t  outputs:(new:tx:v1:t raw-dup 42)
+  ;:  weld
+    (expect-eq !>((legacy-build raw-0 42)) !>(got-0))
+    (expect-eq !>((legacy-build raw-1 42)) !>(got-1))
+    (expect-eq !>((legacy-build raw-2 42)) !>(got-2))
+    (expect-eq !>((legacy-build raw-100 42)) !>(got-100))
+    (expect-eq !>((legacy-build raw-dup 42)) !>(got-dup))
+  ==
+::
+::  +test-v1-build-outputs-500-input-fanin: exercises a 500-input single-recipient
+::  fan-in (matching mainnet payout transactions) to verify linear scaling and
+::  output asset conservation.
+++  test-v1-build-outputs-500-input-fanin
+  =/  pk1=schnorr-pubkey:t  (head ~(tap z-in pubkeys.p:default-keys-1:h))
+  =/  [r1=hash:t *]  (make-pkh-lock:v1:h 1 ~[pk1])
+  =/  i=@  0
+  =/  sps=spends:v1:t  *spends:v1:t
+  =/  raw=raw-tx:v1:t
+    |-
+    ?:  =(i 500)
+      (new:raw-tx:v1:t sps)
+    =/  ph=hash:t  (hash-noun:hax:v1:t [%fanin500 i])
+    =/  nam=nname:t  (new-v1:nname:t r1 [ph %.n])
+    =/  sed=seed:v1:t  (make-seed:v1:h r1 1.000 ph)
+    =/  sp=spend-1:v1:t
+      %*  .  *spend-1:v1:t
+        seeds  (~(put z-in *seeds:v1:t) sed)
+        fee    100
+      ==
+    $(i +(i), sps (~(put z-by sps) nam [%1 sp]))
+  =/  tx1=tx:v1:t  (new:tx:v1:t raw 42)
+  =/  outs=(list output:v1:t)  ~(tap z-in outputs.tx1)
+  ?>  =(1 (lent outs))
+  =/  out=output:v1:t  (head outs)
+  ?>  ?=(@ -.note.out)
+  ;:  weld
+    (expect-eq !>(%.y) !>((validate:output:v1:t out)))
+    (expect-eq !>(%1) !>(version.note.out))
+    (expect-eq !>(42) !>(origin-page.note.out))
+    (expect-eq !>(*note-data:t) !>(note-data.note.out))
+    (expect-eq !>(500.000) !>(assets.note.out))
+    (expect-eq !>(500) !>(~(wyt z-in seeds.out)))
+  ==
 --

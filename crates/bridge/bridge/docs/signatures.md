@@ -41,6 +41,8 @@ In Rust (`compute_proposal_hash` in `src/types.rs`), the payload is built as:
 
 Total packed payload length is 276 bytes before keccak256.
 
+> **Mainnet Deployed Contract Compatibility Policy:** `MessageInbox.sol` is deployed on Base mainnet. Never change `_computeDepositHash` / `compute_proposal_hash`, signature canonicality rules (`s > 0 && s <= SECP256K1_HALF_N`, `v in {27, 28}`), or ABI encodings in a way that breaks compatibility with deployed mainnet contracts without an explicit coordinated upgrade ceremony, cutover/activation procedure, and explicit signoff from Nock Community Co.
+
 ## Signing Flow
 
 1. Kernel emits `%commit-nock-deposits` with nonce-free requests.
@@ -103,7 +105,7 @@ The `commit-nock-deposits` effect variant:
 - `as_of: Tip5Hash` - Same encoding as tx_id/name
 
 The `compute_proposal_hash` function in `src/types.rs` encodes each Tip5Hash
-field as its 5 uint64 limbs packed in little-endian order, matching the Solidity
+field as its 5 uint64 limbs packed in big-endian order, matching the Solidity
 `_encodeTip5` function.
 
 ### gRPC Wire Format

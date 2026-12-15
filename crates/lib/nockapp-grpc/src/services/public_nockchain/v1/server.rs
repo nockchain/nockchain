@@ -7,6 +7,8 @@ use gnort::instrument::TimingCount;
 use nockapp::driver::{NativePokeObserver, NockAppHandle, PokeResult};
 use nockapp::noun::slab::NounSlab;
 use nockapp::wire::WireRepr;
+use nockapp_grpc_proto::common::ConversionError;
+use nockapp_grpc_proto::v1::convert::decode_raw_transaction;
 use nockchain_types::tx_engine::v0;
 use nockvm::noun::{NounAllocator, SIG};
 use noun_serde::{NounDecode, NounEncode};
@@ -25,10 +27,13 @@ use crate::error::{NockAppGrpcError, Result};
 use crate::pb::common::v1::{Acknowledged, ErrorCode, ErrorStatus};
 use crate::pb::public::v1::nockchain_service_server::{NockchainService, NockchainServiceServer};
 use crate::pb::public::v1::*;
+use crate::public_nockchain::send_tx::{
+    set_transaction_payload, PrepareTxError, SendTxLimits, MAX_PUBLIC_REQUEST_BYTES,
+};
 use crate::public_nockchain::v1::cache::CachedBalanceEntry;
 use crate::public_nockchain::v2::server::transaction_poke_observer;
 use crate::v1::pagination::{decode_cursor, PageCursor, PageKey};
-use crate::wire_conversion::{create_grpc_wire, grpc_wire_to_nockapp};
+use crate::wire_conversion::{create_public_grpc_wire, grpc_wire_to_nockapp};
 
 const DEFAULT_HEAVIEST_CHAIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -77,6 +82,7 @@ pub struct PublicNockchainGrpcServer {
     cache: BalanceCache,
     metrics: Arc<NockchainGrpcApiMetrics>,
     heaviest_chain: Arc<RwLock<Option<HeaviestChainSnapshot>>>,
+    send_tx_limits: SendTxLimits,
 }
 
 #[derive(Clone)]
@@ -93,16 +99,26 @@ impl PublicNockchainGrpcServer {
             cache: BalanceCache::new(),
             metrics: init_metrics(),
             heaviest_chain: Arc::new(RwLock::new(None)),
+            send_tx_limits: SendTxLimits::shared(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_handle(handle: Arc<dyn BalanceHandle>) -> Self {
+        Self::with_handle_and_send_limits(handle, SendTxLimits::default())
+    }
+
+    #[cfg(test)]
+    pub(in crate::services::public_nockchain) fn with_handle_and_send_limits(
+        handle: Arc<dyn BalanceHandle>,
+        send_tx_limits: SendTxLimits,
+    ) -> Self {
         Self {
             handle,
             cache: BalanceCache::new(),
             metrics: init_metrics(),
             heaviest_chain: Arc::new(RwLock::new(None)),
+            send_tx_limits,
         }
     }
 
@@ -123,7 +139,8 @@ impl PublicNockchainGrpcServer {
             warn!("Failed to seed heaviest chain cache: {}", err);
         }
         self.start_heaviest_chain_refresh();
-        let nockchain_api = NockchainServiceServer::new(self);
+        let nockchain_api =
+            NockchainServiceServer::new(self).max_decoding_message_size(MAX_PUBLIC_REQUEST_BYTES);
         Server::builder()
             .add_service(health_service)
             .add_service(reflection_service_v1)
@@ -516,11 +533,15 @@ impl NockchainService for PublicNockchainGrpcServer {
         &self,
         request: Request<WalletSendTransactionRequest>,
     ) -> std::result::Result<Response<WalletSendTransactionResponse>, Status> {
-        let req = request.into_inner();
         let request_start = Instant::now();
         let metrics = &self.metrics;
+        let admitted = self
+            .send_tx_limits
+            .admit()
+            .or_else(|status| timed_return(&metrics.send_tx_error, request_start, Err(status)))?;
+        let req = request.into_inner();
         debug!("WalletSendTransaction tx_id={:?}", req.tx_id);
-        let tx_id_pb = match req.tx_id.clone() {
+        let tx_id_pb = match req.tx_id {
             Some(id) => id,
             None => {
                 self.metrics
@@ -539,7 +560,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let raw_tx_pb = match req.raw_tx.clone() {
+        let raw_tx_pb = match req.raw_tx {
             Some(raw) => raw,
             None => {
                 self.metrics
@@ -558,7 +579,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let tx_id_domain: v0::Hash = match tx_id_pb.clone().try_into() {
+        let tx_id_domain: v0::Hash = match tx_id_pb.try_into() {
             Ok(id) => id,
             Err(_) => {
                 self.metrics
@@ -577,14 +598,42 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let raw_tx: v0::RawTx = match raw_tx_pb.clone().try_into() {
+        let limits = self.send_tx_limits.transaction;
+        let (_admitted, prepared) = self
+            .send_tx_limits
+            .prepare(admitted, move || {
+                let raw_tx = decode_raw_transaction(raw_tx_pb, limits)?;
+                if raw_tx.id != tx_id_domain {
+                    return Err(PrepareTxError::IdMismatch);
+                }
+                let mut slab = NounSlab::new();
+                let raw_noun = raw_tx.try_to_noun(&mut slab).map_err(|err| {
+                    debug!(%err, "rejected v0 raw transaction during noun encoding");
+                    PrepareTxError::Conversion(ConversionError::Invalid("raw_tx"))
+                })?;
+                set_transaction_payload(&mut slab, raw_noun);
+                Ok((tx_id_domain, slab))
+            })
+            .await
+            .or_else(|status| timed_return(&metrics.send_tx_error, request_start, Err(status)))?;
+        let (tx_id_domain, payload_slab) = match prepared {
             Ok(tx) => tx,
-            Err(e) => {
-                self.metrics
-                    .send_tx_error_invalid_request_raw_tx_invalid
-                    .increment();
+            Err(error) => {
+                match &error {
+                    PrepareTxError::IdMismatch => self
+                        .metrics
+                        .send_tx_error_invalid_request_tx_id_mismatch
+                        .increment(),
+                    PrepareTxError::Conversion(_) => self
+                        .metrics
+                        .send_tx_error_invalid_request_raw_tx_invalid
+                        .increment(),
+                };
+                if let Some(status) = error.limit_status() {
+                    return timed_return(&metrics.send_tx_error, request_start, Err(status));
+                }
                 let err = self.build_error_response::<ErrorStatus>(
-                    NockAppGrpcError::InvalidRequest(format!("invalid raw_tx: {}", e)),
+                    NockAppGrpcError::InvalidRequest(error.to_string()),
                 );
                 return timed_return(
                     &metrics.send_tx_error,
@@ -596,32 +645,7 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        if raw_tx.id != tx_id_domain {
-            self.metrics
-                .send_tx_error_invalid_request_tx_id_mismatch
-                .increment();
-            let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
-                "tx_id does not match raw_tx.id".to_string(),
-            ));
-            return timed_return(
-                &metrics.send_tx_error,
-                request_start,
-                Ok(Response::new(WalletSendTransactionResponse {
-                    result: Some(wallet_send_transaction_response::Result::Error(err)),
-                })),
-            );
-        }
-
-        let mut payload_slab = NounSlab::new();
-        let fact = nockapp::utils::make_tas(&mut payload_slab, "fact").as_noun();
-        let heard_tx = nockapp::utils::make_tas(&mut payload_slab, "heard-tx").as_noun();
-        let zero = nockvm::noun::D(0);
-        let raw_noun = raw_tx.to_noun(&mut payload_slab);
-        let heard_cell = nockvm::noun::T(&mut payload_slab, &[heard_tx, raw_noun]);
-        let cause = nockvm::noun::T(&mut payload_slab, &[fact, zero, heard_cell]);
-        payload_slab.set_root(cause);
-
-        let wire = match grpc_wire_to_nockapp(&create_grpc_wire()) {
+        let wire = match grpc_wire_to_nockapp(&create_public_grpc_wire()) {
             Ok(w) => w,
             Err(e) => {
                 let err = self.build_error_response::<ErrorStatus>(e);
@@ -709,6 +733,21 @@ impl NockchainService for PublicNockchainGrpcServer {
                 .increment();
             let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
                 "tx_id is required".into(),
+            ));
+            return timed_return(
+                &metrics.tx_accepted_error,
+                request_start,
+                Ok(Response::new(TransactionAcceptedResponse {
+                    result: Some(transaction_accepted_response::Result::Error(err)),
+                })),
+            );
+        }
+        if nockchain_types::tx_engine::common::Hash::from_base58(&tx_id).is_err() {
+            self.metrics
+                .tx_accepted_error_invalid_request_invalid_tx_id
+                .increment();
+            let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
+                "invalid tx_id hash".into(),
             ));
             return timed_return(
                 &metrics.tx_accepted_error,

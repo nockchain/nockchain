@@ -94,6 +94,10 @@ metrics_struct![
         tx_accepted_error_invalid_request_empty_tx_id,
         "nockchain_public_grpc.tx_accepted_error.invalid_request.tx_id_empty", Count
     ),
+    (
+        tx_accepted_error_invalid_request_invalid_tx_id,
+        "nockchain_public_grpc.tx_accepted_error.invalid_request.tx_id_invalid", Count
+    ),
     (tx_accepted_error_peek_failed, "nockchain_public_grpc.tx_accepted_error.peek_failed", Count),
     (tx_accepted_error_decode, "nockchain_public_grpc.tx_accepted_error.decode", Count),
     (tx_accepted_error_nockapp, "nockchain_public_grpc.tx_accepted_error.nockapp", Count),

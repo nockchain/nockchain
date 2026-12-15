@@ -4730,6 +4730,7 @@ mod tests {
             runtime,
             test_signer(),
             Arc::new(ProposalCache::new()),
+            Arc::new(crate::deposit::base::test_fixtures::TestBaseRpc::new()),
             test_bridge_status(),
             HashMap::new(),
             StopController::new().0,

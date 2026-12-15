@@ -12,41 +12,69 @@ pub trait ZSetHasher<T> {
     fn node(&self, value: &T, left: Self::Output, right: Self::Output) -> Self::Output;
 }
 
+enum ZSetPathFrame {
+    Left { node: Noun, right: Noun },
+    Right { node: Noun, left: Noun },
+}
+
 pub fn z_set_put<A: NounAllocator, H: TipHasher>(
     stack: &mut A,
     a: &Noun,
     b: &mut Noun,
     hasher: &H,
 ) -> Result<Noun, JetErr> {
-    let space = stack.noun_space();
-    if unsafe { a.raw_equals(&D(0)) } {
-        Ok(T(stack, &[*b, D(0), D(0)]))
-    } else {
-        let [mut an, al, ar] = a.uncell(&space)?;
-        if unsafe { stack.equals(b, &mut an) } {
-            Ok(*a)
-        } else if gor_tip(stack, b, &mut an, hasher)? {
-            let c = z_set_put(stack, &al, b, hasher)?;
-            let space = stack.noun_space();
-            let [mut cn, cl, cr] = c.uncell(&space)?;
-            if mor_tip(stack, &mut an, &mut cn, hasher)? {
-                Ok(T(stack, &[an, c, ar]))
-            } else {
-                let new_a = T(stack, &[an, cr, ar]);
-                Ok(T(stack, &[cn, cl, new_a]))
-            }
-        } else {
-            let c = z_set_put(stack, &ar, b, hasher)?;
-            let space = stack.noun_space();
-            let [mut cn, cl, cr] = c.uncell(&space)?;
-            if mor_tip(stack, &mut an, &mut cn, hasher)? {
-                Ok(T(stack, &[an, al, c]))
-            } else {
-                let new_a = T(stack, &[an, al, cl]);
-                Ok(T(stack, &[cn, new_a, cr]))
-            }
+    let mut path = Vec::new();
+    let mut cur = *a;
+    let mut child = loop {
+        let space = stack.noun_space();
+        if unsafe { cur.raw_equals(&D(0)) } {
+            break T(stack, &[*b, D(0), D(0)]);
         }
+        let [mut an, al, ar] = cur.uncell(&space)?;
+        if unsafe { stack.equals(b, &mut an) } {
+            break cur;
+        } else if gor_tip(stack, b, &mut an, hasher)? {
+            path.push(ZSetPathFrame::Left {
+                node: an,
+                right: ar,
+            });
+            cur = al;
+        } else {
+            path.push(ZSetPathFrame::Right { node: an, left: al });
+            cur = ar;
+        }
+    };
+
+    while let Some(frame) = path.pop() {
+        let space = stack.noun_space();
+        let [mut cn, cl, cr] = child.uncell(&space)?;
+        child = match frame {
+            ZSetPathFrame::Left {
+                node: mut an,
+                right: ar,
+            } => {
+                if mor_tip(stack, &mut an, &mut cn, hasher)? {
+                    T(stack, &[an, child, ar])
+                } else {
+                    let new_a = T(stack, &[an, cr, ar]);
+                    T(stack, &[cn, cl, new_a])
+                }
+            }
+            ZSetPathFrame::Right {
+                node: mut an,
+                left: al,
+            } => {
+                if mor_tip(stack, &mut an, &mut cn, hasher)? {
+                    T(stack, &[an, al, child])
+                } else {
+                    let new_a = T(stack, &[an, al, cl]);
+                    T(stack, &[cn, new_a, cr])
+                }
+            }
+        };
     }
+
+    Ok(child)
 }
 
 pub fn z_set_bif<A: NounAllocator, H: TipHasher>(
@@ -55,38 +83,42 @@ pub fn z_set_bif<A: NounAllocator, H: TipHasher>(
     b: &mut Noun,
     hasher: &H,
 ) -> Result<Noun, JetErr> {
-    fn do_bif<A: NounAllocator, H: TipHasher>(
-        stack: &mut A,
-        a: &mut Noun,
-        b: &mut Noun,
-        hasher: &H,
-    ) -> Result<Noun, JetErr> {
+    let mut path = Vec::new();
+    let mut cur = *a;
+    let mut child = loop {
         let space = stack.noun_space();
-        if unsafe { a.raw_equals(&D(0)) } {
-            Ok(T(stack, &[*b, D(0), D(0)]))
-        } else {
-            let [mut n, mut l, mut r] = a.uncell(&space)?;
-            if unsafe { stack.equals(b, &mut n) } {
-                Ok(*a)
-            } else if gor_tip(stack, b, &mut n, hasher)? {
-                // could also parameterize Hasher if needed
-                let c = do_bif(stack, &mut l, b, hasher)?;
-                let space = stack.noun_space();
-                let [cn, cl, cr] = c.uncell(&space)?;
-                let new_a = T(stack, &[n, cr, r]);
-                Ok(T(stack, &[cn, cl, new_a]))
-            } else {
-                let c = do_bif(stack, &mut r, b, hasher)?;
-                let space = stack.noun_space();
-                let [cn, cl, cr] = c.uncell(&space)?;
-                let new_a = T(stack, &[n, l, cl]);
-                Ok(T(stack, &[cn, new_a, cr]))
-            }
+        if unsafe { cur.raw_equals(&D(0)) } {
+            break T(stack, &[*b, D(0), D(0)]);
         }
+        let [mut n, l, r] = cur.uncell(&space)?;
+        if unsafe { stack.equals(b, &mut n) } {
+            break cur;
+        } else if gor_tip(stack, b, &mut n, hasher)? {
+            path.push(ZSetPathFrame::Left { node: n, right: r });
+            cur = l;
+        } else {
+            path.push(ZSetPathFrame::Right { node: n, left: l });
+            cur = r;
+        }
+    };
+
+    while let Some(frame) = path.pop() {
+        let space = stack.noun_space();
+        let [cn, cl, cr] = child.uncell(&space)?;
+        child = match frame {
+            ZSetPathFrame::Left { node: n, right: r } => {
+                let new_a = T(stack, &[n, cr, r]);
+                T(stack, &[cn, cl, new_a])
+            }
+            ZSetPathFrame::Right { node: n, left: l } => {
+                let new_a = T(stack, &[n, l, cl]);
+                T(stack, &[cn, new_a, cr])
+            }
+        };
     }
-    let res = do_bif(stack, a, b, hasher)?;
+
     let space = stack.noun_space();
-    Ok(res.in_space(&space).as_cell()?.tail().noun())
+    Ok(child.in_space(&space).as_cell()?.tail().noun())
 }
 
 pub fn z_set_dif<A: NounAllocator, H: TipHasher>(
@@ -97,40 +129,79 @@ pub fn z_set_dif<A: NounAllocator, H: TipHasher>(
 ) -> Result<Noun, JetErr> {
     fn dif_helper<A: NounAllocator, H: TipHasher>(
         stack: &mut A,
-        d: &mut Noun,
-        e: &mut Noun,
+        mut d: Noun,
+        mut e: Noun,
         hasher: &H,
     ) -> Result<Noun, JetErr> {
-        let space = stack.noun_space();
-        if unsafe { d.raw_equals(&D(0)) } {
-            Ok(*e)
-        } else if unsafe { e.raw_equals(&D(0)) } {
-            Ok(*d)
-        } else {
-            let [mut dn, dl, mut dr] = d.uncell(&space)?;
-            let [mut en, mut el, er] = e.uncell(&space)?;
+        let mut path = Vec::new();
+        let mut merged = loop {
+            if unsafe { d.raw_equals(&D(0)) } {
+                break e;
+            }
+            if unsafe { e.raw_equals(&D(0)) } {
+                break d;
+            }
+            let space = stack.noun_space();
+            let [mut dn, dl, dr] = d.uncell(&space)?;
+            let [mut en, el, er] = e.uncell(&space)?;
             if mor_tip(stack, &mut dn, &mut en, hasher)? {
-                let df = dif_helper(stack, &mut dr, e, hasher)?;
-                Ok(T(stack, &[dn, dl, df]))
+                path.push(ZSetPathFrame::Right { node: dn, left: dl });
+                d = dr;
             } else {
-                let df = dif_helper(stack, d, &mut el, hasher)?;
-                Ok(T(stack, &[en, df, er]))
+                path.push(ZSetPathFrame::Left {
+                    node: en,
+                    right: er,
+                });
+                e = el;
+            }
+        };
+
+        while let Some(frame) = path.pop() {
+            merged = match frame {
+                ZSetPathFrame::Right { node: dn, left: dl } => T(stack, &[dn, dl, merged]),
+                ZSetPathFrame::Left {
+                    node: en,
+                    right: er,
+                } => T(stack, &[en, merged, er]),
+            };
+        }
+        Ok(merged)
+    }
+
+    enum DifTask {
+        Eval { a: Noun, b: Noun },
+        Merge,
+    }
+
+    let mut tasks = vec![DifTask::Eval { a: *a, b: *b }];
+    let mut results: Vec<Noun> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            DifTask::Eval { mut a, b } => {
+                if unsafe { b.raw_equals(&D(0)) } {
+                    results.push(a);
+                } else {
+                    let space = stack.noun_space();
+                    let [mut bn, bl, br] = b.uncell(&space)?;
+                    let c = z_set_bif(stack, &mut a, &mut bn, hasher)?;
+                    let space = stack.noun_space();
+                    let [cl, cr] = c.uncell(&space)?;
+                    tasks.push(DifTask::Merge);
+                    tasks.push(DifTask::Eval { a: cr, b: br });
+                    tasks.push(DifTask::Eval { a: cl, b: bl });
+                }
+            }
+            DifTask::Merge => {
+                let e = results.pop().ok_or(nockvm::jets::util::BAIL_FAIL)?;
+                let d = results.pop().ok_or(nockvm::jets::util::BAIL_FAIL)?;
+                let merged = dif_helper(stack, d, e, hasher)?;
+                results.push(merged);
             }
         }
     }
 
-    if unsafe { b.raw_equals(&D(0)) } {
-        Ok(*a)
-    } else {
-        let space = stack.noun_space();
-        let [mut bn, mut bl, mut br] = b.uncell(&space)?;
-        let c = z_set_bif(stack, a, &mut bn, hasher)?; // could also be generic if needed
-        let space = stack.noun_space();
-        let [mut cl, mut cr] = c.uncell(&space)?;
-        let mut d = z_set_dif(stack, &mut cl, &mut bl, hasher)?;
-        let mut e = z_set_dif(stack, &mut cr, &mut br, hasher)?;
-        dif_helper(stack, &mut d, &mut e, hasher)
-    }
+    results.pop().ok_or(nockvm::jets::util::BAIL_FAIL)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

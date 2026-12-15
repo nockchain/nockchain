@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use alloy::primitives::{Address, Signature};
+use alloy::primitives::{Address, Signature, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer;
 use nockapp::nockapp::wire::{Wire, WireRepr};
@@ -10,6 +10,73 @@ use noun_serde::NounDecode;
 
 use crate::shared::errors::BridgeError;
 use crate::shared::types::{NodeConfig, NounDigest};
+
+/// secp256k1 group order N (big-endian), matching `MessageInbox.sol`.
+pub const SECP256K1_N_BYTES: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
+
+/// EIP-2 / OpenZeppelin / `MessageInbox.sol` canonical low-`s` upper bound (`N / 2`).
+pub const SECP256K1_HALF_N_BYTES: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B, 0x20, 0xA0,
+];
+
+/// Parses and validates a 65-byte `(r, s, v)` Ethereum signature, enforcing
+/// canonical low-`s` bounds matching deployed Base mainnet `MessageInbox.sol`.
+///
+/// MAINNET CONTRACT COMPATIBILITY INVARIANT:
+/// Do not alter signature canonicality bounds (`s > 0 && s <= SECP256K1_HALF_N`,
+/// `v in {27, 28}`) or EIP-191 digest recovery without an explicit coordinated
+/// smart-contract upgrade ceremony, cutover/activation procedure, and explicit
+/// signoff from Nock Community Co.
+pub fn parse_canonical_secp256k1_signature(signature: &[u8]) -> Result<Signature, &'static str> {
+    if signature.len() != 65 {
+        return Err("invalid signature length, expected 65 bytes");
+    }
+
+    let mut r = [0u8; 32];
+    let mut s = [0u8; 32];
+    r.copy_from_slice(&signature[0..32]);
+    s.copy_from_slice(&signature[32..64]);
+    let v = signature[64];
+
+    if r == [0u8; 32] || r >= SECP256K1_N_BYTES {
+        return Err("invalid signature r value");
+    }
+
+    if s == [0u8; 32] || s > SECP256K1_HALF_N_BYTES {
+        return Err("invalid signature s value (expected non-zero low-s)");
+    }
+
+    if v != 27 && v != 28 {
+        return Err("invalid signature v value, expected 27 or 28");
+    }
+
+    Ok(Signature::new(
+        U256::from_be_bytes(r),
+        U256::from_be_bytes(s),
+        v == 28,
+    ))
+}
+
+/// Validates canonical low-`s` encoding and recovers the non-zero EIP-191 signer
+/// address for a 32-byte digest.
+pub fn recover_canonical_eth_signer(
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> Result<Address, String> {
+    let sig = parse_canonical_secp256k1_signature(signature).map_err(str::to_string)?;
+    let hash = B256::from_slice(digest);
+    let recovered = sig
+        .recover_address_from_msg(hash.as_slice())
+        .map_err(|err| format!("failed to recover address from signature: {}", err))?;
+    if recovered == Address::ZERO {
+        return Err("recovered zero signer address".to_string());
+    }
+    Ok(recovered)
+}
 
 /// Ethereum signature handler for bridge operations
 pub struct EthereumSigner {
@@ -129,50 +196,21 @@ impl Wire for SignatureWire {
     }
 }
 
-/// Verify that a signature is from an authorized bridge node.
+/// Verify that a signature is canonical low-`s` and from an authorized bridge node.
 /// Returns the recovered address if valid, or None if invalid.
 pub fn verify_bridge_signature(
     proposal_hash: &[u8; 32],
     signature: &[u8],
     valid_addresses: &HashSet<Address>,
 ) -> Option<Address> {
-    use alloy::primitives::{Signature as AlloySignature, B256};
-
-    if signature.len() != 65 {
-        return None;
-    }
-
-    let mut r = [0u8; 32];
-    let mut s = [0u8; 32];
-    r.copy_from_slice(&signature[0..32]);
-    s.copy_from_slice(&signature[32..64]);
-    let v = signature[64];
-
-    // v must be 27 or 28 for Ethereum signatures
-    if v != 27 && v != 28 {
-        return None;
-    }
-
-    let y_parity = v == 28;
-    let sig = AlloySignature::new(
-        alloy::primitives::U256::from_be_bytes(r),
-        alloy::primitives::U256::from_be_bytes(s),
-        y_parity,
-    );
-
-    // EIP-191 recovery matches the Solidity contract's _verifySignatures
-    let hash = B256::from_slice(proposal_hash);
-    let recovered = match sig.recover_address_from_msg(hash.as_slice()) {
+    let recovered = match recover_canonical_eth_signer(proposal_hash, signature) {
         Ok(addr) => addr,
-        Err(e) => {
+        Err(err) => {
             tracing::warn!(
                 target: "bridge.propose",
-                error=%e,
-                sig_r=%hex::encode(r),
-                sig_s=%hex::encode(s),
-                sig_v=v,
+                error=%err,
                 hash=%hex::encode(proposal_hash),
-                "failed to recover address from signature"
+                "failed to verify canonical bridge signature"
             );
             return None;
         }
@@ -326,6 +364,31 @@ mod tests {
         assert_ne!(signature.s(), alloy::primitives::U256::ZERO);
         let recovery_id = signature.as_bytes()[64];
         assert!(recovery_id == 27 || recovery_id == 28);
+    }
+
+    #[tokio::test]
+    async fn verify_bridge_signature_rejects_malleated_high_s() {
+        let private_key = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let signer = EthereumSigner::new(private_key.to_string()).expect("signer");
+        let digest = [0x42u8; 32];
+        let sig = signer.sign_hash(&digest).await.expect("sign");
+        let canonical = sig.as_bytes().to_vec();
+        let valid = HashSet::from([signer.address()]);
+
+        assert_eq!(
+            verify_bridge_signature(&digest, &canonical, &valid),
+            Some(signer.address())
+        );
+
+        let n = U256::from_be_bytes(SECP256K1_N_BYTES);
+        let s = U256::from_be_slice(&canonical[32..64]);
+        let high_s = n - s;
+        let mut malleated = canonical.clone();
+        malleated[32..64].copy_from_slice(&high_s.to_be_bytes::<32>());
+        malleated[64] = if canonical[64] == 27 { 28 } else { 27 };
+
+        assert!(parse_canonical_secp256k1_signature(&malleated).is_err());
+        assert_eq!(verify_bridge_signature(&digest, &malleated, &valid), None);
     }
 
     // Nockchain signing tests are now in Hoon

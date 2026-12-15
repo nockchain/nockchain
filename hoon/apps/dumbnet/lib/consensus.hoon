@@ -1190,6 +1190,8 @@
   ^-  consensus-state:dk
   ::  block must be pending
   ?<  (~(has h-by blocks.c) block-id)
+  ?.  (~(has h-by pending-blocks.c) block-id)
+    c
   =/  pag  page:(~(got h-by pending-blocks.c) block-id)
   =.  c
     %-  ~(rep z-in ~(tx-ids get:page:t pag))

@@ -3,9 +3,11 @@ use nockapp::noun::slab::{NockJammer, NounSlab};
 use nockapp::noun::NounEncodeJamExt;
 use nockapp::utils::make_tas;
 use nockapp::Noun;
-use nockchain_math::belt::Belt;
+use nockchain_math::belt::{based_check, Belt};
 use nockchain_math::noun_ext::NounMathExtHandle;
-use nockchain_math::owned_based_noun::{owned_based_noun_decode_error, OwnedBasedNoun};
+use nockchain_math::owned_based_noun::{
+    owned_based_noun_decode_error, OwnedBasedNoun, MAX_OWNED_BASED_NOUN_NODES,
+};
 use nockchain_math::structs::collect_zmap_entries_strict;
 use nockchain_math::zoon::common::DefaultTipHasher;
 use nockchain_math::zoon::zmap::{self, ZMap};
@@ -14,7 +16,25 @@ use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 
 use crate::tx_engine::common::{BlockHeight, Hash, Name, Nicks, Version};
 use crate::tx_engine::v0::NoteV0;
-use crate::tx_engine::v1::tx::Lock;
+use crate::tx_engine::v1::tx::{build_cached_zmap, Lock, V1NounEncodeError};
+
+pub fn validate_note_data_key(key: &str) -> Result<u64, NounDecodeError> {
+    let bytes = key.as_bytes();
+    if bytes.len() > 8 || bytes.last() == Some(&0) {
+        return Err(NounDecodeError::Custom(
+            "note-data key must be a canonical base-field atom".into(),
+        ));
+    }
+    let mut buf = [0u8; 8];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    let value = u64::from_le_bytes(buf);
+    if !based_check(value) {
+        return Err(NounDecodeError::Custom(format!(
+            "note-data key atom is not based: {value}"
+        )));
+    }
+    Ok(value)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, NounDecode, NounEncode)]
 pub struct BalanceUpdate {
@@ -210,12 +230,29 @@ impl NoteDataEntry {
     }
 
     pub fn from_raw_blob(key: String, blob: Bytes) -> Result<Self, NounDecodeError> {
+        const DEFAULT_NOTE_DATA_MAX_DEPTH: usize = 2_048;
+        validate_note_data_key(&key)?;
+
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
-        let noun = slab.cue_into(blob).map_err(|err| {
-            NounDecodeError::Custom(format!("failed to cue note-data blob: {err}"))
-        })?;
-        let space = slab.noun_space();
-        let value = NoteDataValue::decode_for_key(&key, noun, &space).map_err(|err| {
+        let mut remaining_nodes = MAX_OWNED_BASED_NOUN_NODES;
+        let noun = slab
+            .cue_into_with_node_and_logical_budget(
+                &blob, &mut remaining_nodes, DEFAULT_NOTE_DATA_MAX_DEPTH,
+                MAX_OWNED_BASED_NOUN_NODES,
+            )
+            .map_err(|err| {
+                NounDecodeError::Custom(format!("failed to cue note-data blob: {err}"))
+            })?;
+        Self::from_cued_blob(key, noun, &slab.noun_space())
+    }
+
+    /// Interpret note data after the caller has cued the blob with its ingress limits.
+    pub fn from_cued_blob(
+        key: String,
+        noun: Noun,
+        space: &NounSpace,
+    ) -> Result<Self, NounDecodeError> {
+        let value = NoteDataValue::decode_for_key(&key, noun, space).map_err(|err| {
             NounDecodeError::Custom(format!(
                 "failed to decode note-data blob for key {key:?}: {err}"
             ))
@@ -276,6 +313,41 @@ impl NoteDataValue {
             unreachable!("typed payloads must be handled above");
         };
         noun.to_noun(allocator)
+    }
+
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        match self {
+            Self::Lock { lock } => {
+                let lock_noun = lock.try_to_noun(allocator)?;
+                Ok(nockvm::noun::T(allocator, &[D(0), lock_noun]))
+            }
+            Self::BridgeDeposit(bridge) => {
+                if !bridge.evm_address_based.iter().copied().all(based_check) {
+                    return Err(V1NounEncodeError::new(
+                        "bridge-deposit evm_address_based atom is not based",
+                    ));
+                }
+                self.typed_payload_noun(allocator)
+                    .ok_or_else(|| V1NounEncodeError::new("failed to encode bridge-deposit"))
+            }
+            Self::BridgeWithdrawal(bridge) => {
+                if !bridge.beid.iter().all(|belt| based_check(belt.0))
+                    || !bridge.base_hash.0.iter().all(|belt| based_check(belt.0))
+                    || !bridge.lock_root.0.iter().all(|belt| based_check(belt.0))
+                    || !based_check(bridge.base_batch_end)
+                {
+                    return Err(V1NounEncodeError::new(
+                        "bridge-withdrawal atom is not based",
+                    ));
+                }
+                self.typed_payload_noun(allocator)
+                    .ok_or_else(|| V1NounEncodeError::new("failed to encode bridge-withdrawal"))
+            }
+            Self::Noun(noun) => Ok(noun.to_noun(allocator)),
+        }
     }
 
     fn raw_noun_value(raw_value: Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
@@ -350,6 +422,25 @@ impl From<BridgeDepositNoteData> for NoteDataValue {
 impl From<BridgeWithdrawalNoteData> for NoteDataValue {
     fn from(value: BridgeWithdrawalNoteData) -> Self {
         Self::BridgeWithdrawal(value)
+    }
+}
+
+impl NoteData {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        for entry in &self.0 {
+            validate_note_data_key(&entry.key)
+                .map_err(|err| V1NounEncodeError::new(format!("note-data key: {err}")))?;
+        }
+        let mut entries = Vec::with_capacity(self.0.len());
+        for entry in &self.0 {
+            let key = make_tas(allocator, &entry.key).as_noun();
+            let value = entry.value.try_to_noun(allocator)?;
+            entries.push((key, value));
+        }
+        build_cached_zmap(allocator, entries, "note-data z-map")
     }
 }
 

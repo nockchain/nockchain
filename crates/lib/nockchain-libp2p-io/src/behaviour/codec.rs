@@ -157,7 +157,7 @@ mod tests {
         let response = NockchainCodec::default()
             .read_response(&protocol(), &mut Cursor::new(bytes))
             .await
-            .unwrap();
+            .expect("custom codec must accept stock fixture");
         assert_eq!(response.message, NockchainResponse::Ack { acked: true });
         assert_eq!(response.received_bytes, Some(expected_len));
     }
@@ -165,14 +165,15 @@ mod tests {
     #[tokio::test]
     async fn response_read_cap_accepts_complete_prefix_but_rejects_truncated_value() {
         let message = NockchainResponse::Ack { acked: true };
-        let canonical = cbor4ii_transport::serde::to_vec(Vec::new(), &message).unwrap();
+        let canonical = cbor4ii_transport::serde::to_vec(Vec::new(), &message)
+            .expect("canonical CBOR encoding must succeed");
         let mut codec = NockchainCodec::default().set_response_size_maximum(canonical.len() as u64);
         let mut exact = Cursor::new(canonical.clone());
         assert_eq!(
             codec
                 .read_response(&protocol(), &mut exact)
                 .await
-                .unwrap()
+                .expect("exact-sized response must decode")
                 .received_bytes,
             Some(canonical.len())
         );
@@ -185,7 +186,7 @@ mod tests {
             .set_response_size_maximum(cap as u64)
             .read_response(&protocol(), &mut stream)
             .await
-            .unwrap();
+            .expect("complete prefix within cap must decode");
         assert_eq!(response.message, message);
         assert_eq!(response.received_bytes, Some(cap));
         assert_eq!(stream.position(), cap as u64);
@@ -194,7 +195,7 @@ mod tests {
             .set_response_size_maximum((canonical.len() - 1) as u64)
             .read_response(&protocol(), &mut Cursor::new(canonical))
             .await
-            .unwrap_err();
+            .expect_err("truncated response must fail");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
@@ -205,7 +206,7 @@ mod tests {
         libp2p::request_response::cbor::codec::Codec::<NockchainRequest, NockchainResponse>::default()
             .write_response(&protocol(), &mut expected, message.clone())
             .await
-            .unwrap();
+            .expect("stock codec write must succeed");
         for received_bytes in [None, Some(12345)] {
             let mut actual = Cursor::new(Vec::new());
             NockchainCodec::default()
@@ -218,7 +219,7 @@ mod tests {
                     },
                 )
                 .await
-                .unwrap();
+                .expect("custom codec write must succeed");
             assert_eq!(actual.into_inner(), *expected.get_ref());
         }
     }

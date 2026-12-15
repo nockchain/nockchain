@@ -18,13 +18,15 @@ pub fn jet_siva_en(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 32 {
+    let key_len = met(3, key, &space);
+    if key_len > 32 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 32];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_en::<32>(stack, key_bytes, ads, txt, &space)
     }
@@ -39,13 +41,15 @@ pub fn jet_siva_de(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 32 {
+    let key_len = met(3, key, &space);
+    if key_len > 32 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 32];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_de::<32>(stack, key_bytes, ads, iv, len, txt, &space)
     }
@@ -58,13 +62,15 @@ pub fn jet_sivb_en(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 48 {
+    let key_len = met(3, key, &space);
+    if key_len > 48 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 48];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_en::<48>(stack, key_bytes, ads, txt, &space)
     }
@@ -79,13 +85,15 @@ pub fn jet_sivb_de(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 48 {
+    let key_len = met(3, key, &space);
+    if key_len > 48 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 48];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_de::<48>(stack, key_bytes, ads, iv, len, txt, &space)
     }
@@ -98,13 +106,15 @@ pub fn jet_sivc_en(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 64 {
+    let key_len = met(3, key, &space);
+    if key_len > 64 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 64];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_en::<64>(stack, key_bytes, ads, txt, &space)
     }
@@ -119,13 +129,15 @@ pub fn jet_sivc_de(context: &mut Context, subject: Noun) -> Result {
     let key = slot(subject, 60, &space)?.as_atom()?;
     let ads = slot(subject, 61, &space)?;
 
-    if met(3, key, &space) > 64 {
+    let key_len = met(3, key, &space);
+    if key_len > 64 {
         Err(JetErr::Punt)
     } else {
         let key_bytes = &mut [0u8; 64];
         let key_handle = key.in_space(&space);
         let key_ne_bytes = key_handle.as_ne_bytes();
-        key_bytes[0..key_ne_bytes.len()].copy_from_slice(key_ne_bytes);
+        let copy_len = key_len.min(key_ne_bytes.len());
+        key_bytes[0..copy_len].copy_from_slice(&key_ne_bytes[0..copy_len]);
 
         util::_siv_de::<64>(stack, key_bytes, ads, iv, len, txt, &space)
     }
@@ -134,56 +146,33 @@ pub fn jet_sivc_de(context: &mut Context, subject: Noun) -> Result {
 mod util {
     use std::result;
 
-    use nockvm_crypto::aes_siv::{ac_aes_siv_de, ac_aes_siv_en};
+    use nockvm_crypto::aes_siv::{ac_aes_siv_de, ac_aes_siv_en, Error as AesSivError};
 
     use crate::jets::bits::util::met;
-    use crate::jets::util::BAIL_FAIL;
-    use crate::jets::{list, JetErr, Result};
+    use crate::jets::util::{bite_to_word, BAIL_FAIL};
+    use crate::jets::{JetErr, Result};
     use crate::mem::NockStack;
     use crate::noun::{Atom, IndirectAtom, Noun, NounSpace, D, T};
 
-    /// Associated data for AES-SIV functions.
-    struct AcAesSivData {
-        bytes: *mut u8,
-        length: usize,
-    }
-
-    /// Allocates a noun list as an array of AesSivData structs on the NockStack
-    /// for use as associated data in AES-SIV functions.
-    fn _allocate_ads(
-        stack: &mut NockStack,
-        mut ads: Noun,
-        space: &NounSpace,
-    ) -> result::Result<&'static mut [AcAesSivData], JetErr> {
-        if unsafe { ads.raw_equals(&D(0)) } {
-            return Ok(&mut []);
-        }
-
-        let length = list::util::lent(ads, space)?;
-
-        let siv_data: &mut [AcAesSivData] = unsafe {
-            let ptr = stack.struct_alloc::<AcAesSivData>(length);
-            std::slice::from_raw_parts_mut(ptr, length)
-        };
-
-        unsafe {
-            for item in siv_data.iter_mut().take(length) {
-                let cell = ads.in_space(space).as_cell()?;
-                let head = cell.head().as_atom()?;
-                let bytes = head.as_ne_bytes();
-                let len = met(3, head.atom(), space);
-
-                let (mut atom, buffer) = IndirectAtom::new_raw_mut_bytes(stack, bytes.len());
-                buffer[0..len].copy_from_slice(&(bytes[0..len]));
-
-                item.length = bytes.len();
-                item.bytes = atom.data_pointer_mut(space) as *mut u8;
-
-                ads = cell.tail().noun();
+    /// Copies a proper noun list of associated-data atoms into byte buffers
+    /// sized strictly to each atom's `met(3, ad)` byte length.
+    fn _allocate_ads(mut ads: Noun, space: &NounSpace) -> result::Result<Vec<Vec<u8>>, JetErr> {
+        let mut items = Vec::new();
+        loop {
+            if unsafe { ads.raw_equals(&D(0)) } {
+                return Ok(items);
             }
+            let cell = ads.in_space(space).as_cell()?;
+            let head = cell.head().as_atom()?;
+            let len = met(3, head.atom(), space);
+            let _ = bite_to_word(3, len)?;
+            let bytes = head.as_ne_bytes();
+            let mut buf = vec![0u8; len];
+            let copy_len = len.min(bytes.len());
+            buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            items.push(buf);
+            ads = cell.tail().noun();
         }
-
-        Ok(siv_data)
     }
 
     pub(super) fn _siv_en<const N: usize>(
@@ -193,57 +182,40 @@ mod util {
         txt: Atom,
         space: &NounSpace,
     ) -> Result {
+        let mut ad_bufs = _allocate_ads(ads, space)?;
+        let mut siv_data: Vec<&mut [u8]> = ad_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+
+        let txt_len = met(3, txt, space);
+        let _ = bite_to_word(3, txt_len)?;
+
         unsafe {
-            let ac_siv_data = _allocate_ads(stack, ads, space)?;
-            let siv_data: &mut [&mut [u8]] = std::slice::from_raw_parts_mut(
-                ac_siv_data.as_mut_ptr() as *mut &mut [u8],
-                ac_siv_data.len(),
-            );
-
-            let txt_len = met(3, txt, space);
-
             let (mut iv, iv_bytes) = IndirectAtom::new_raw_mut_bytearray::<16, NockStack>(stack);
 
-            // We match on length here and elsewhere where a similar pattern is followed
-            // to avoid panicking when a zero length is passed to IndirectAtom::new_raw_mut_bytes.
-            match txt_len {
-                0 => {
-                    ac_aes_siv_en::<N>(key, &mut [], siv_data, iv_bytes, &mut [0u8; 0])
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        });
-                    Ok(T(
-                        stack,
-                        &[iv.normalize_as_atom(space).as_noun(), D(0), D(0)],
-                    ))
-                }
-                _ => {
-                    let (_txt_ida, txt_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
-                    txt_bytes.copy_from_slice(&txt.in_space(space).as_ne_bytes()[0..txt_len]);
-                    let (mut out_atom, out_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
-                    ac_aes_siv_en::<N>(key, txt_bytes, siv_data, iv_bytes, out_bytes)
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        });
-                    Ok(T(
-                        stack,
-                        &[
-                            iv.normalize_as_atom(space).as_noun(),
-                            D(txt_len as u64),
-                            out_atom.normalize_as_atom(space).as_noun(),
-                        ],
-                    ))
-                }
+            if txt_len == 0 {
+                ac_aes_siv_en::<N>(key, &mut [], &mut siv_data, iv_bytes, &mut [])
+                    .map_err(|_| JetErr::Punt)?;
+                Ok(T(
+                    stack,
+                    &[iv.normalize_as_atom(space).as_noun(), D(0), D(0)],
+                ))
+            } else {
+                let (_txt_ida, txt_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
+                let txt_handle = txt.in_space(space);
+                let txt_ne_bytes = txt_handle.as_ne_bytes();
+                let copy_len = txt_len.min(txt_ne_bytes.len());
+                txt_bytes[..copy_len].copy_from_slice(&txt_ne_bytes[..copy_len]);
+                let (mut out_atom, out_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
+                ac_aes_siv_en::<N>(key, txt_bytes, &mut siv_data, iv_bytes, out_bytes)
+                    .map_err(|_| JetErr::Punt)?;
+                let len_noun = Atom::new(stack, txt_len as u64).as_noun();
+                Ok(T(
+                    stack,
+                    &[
+                        iv.normalize_as_atom(space).as_noun(),
+                        len_noun,
+                        out_atom.normalize_as_atom(space).as_noun(),
+                    ],
+                ))
             }
         }
     }
@@ -257,54 +229,53 @@ mod util {
         txt: Atom,
         space: &NounSpace,
     ) -> Result {
+        let txt_len = match len.as_direct() {
+            Ok(direct) => usize::try_from(direct.data()).map_err(|_| BAIL_FAIL)?,
+            Err(_) => return Err(BAIL_FAIL),
+        };
+        let _ = bite_to_word(3, txt_len)?;
+
+        let iv_len = met(3, iv, space);
+        if iv_len > 16 {
+            return Ok(D(0));
+        }
+        let iv_bytes = &mut [0u8; 16];
+        let iv_handle = iv.in_space(space);
+        let iv_ne_bytes = iv_handle.as_ne_bytes();
+        let iv_copy_len = iv_len.min(iv_ne_bytes.len());
+        iv_bytes[..iv_copy_len].copy_from_slice(&iv_ne_bytes[..iv_copy_len]);
+
+        let actual_txt_len = met(3, txt, space);
+        if actual_txt_len > txt_len {
+            return Err(JetErr::Punt);
+        }
+
+        let mut ad_bufs = _allocate_ads(ads, space)?;
+        let mut siv_data: Vec<&mut [u8]> = ad_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+
         unsafe {
-            let txt_len = match len.as_direct() {
-                Ok(direct) => direct.data() as usize,
-                Err(_) => return Err(BAIL_FAIL),
-            };
-
-            let iv_bytes = &mut [0u8; 16];
-            iv_bytes.copy_from_slice(&iv.in_space(space).as_ne_bytes()[0..16]);
-
-            let ac_siv_data = _allocate_ads(stack, ads, space)?;
-            let siv_data: &mut [&mut [u8]] = std::slice::from_raw_parts_mut(
-                ac_siv_data.as_mut_ptr() as *mut &mut [u8],
-                ac_siv_data.len(),
-            );
-
-            let (mut out_atom, out_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
-
-            match txt_len {
-                0 => {
-                    ac_aes_siv_de::<N>(key, &mut [], siv_data, iv_bytes, &mut [0u8; 0])
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        });
+            if txt_len == 0 {
+                match ac_aes_siv_de::<N>(key, &mut [], &mut siv_data, iv_bytes, &mut []) {
+                    Ok(()) => Ok(T(stack, &[D(0), D(0)])),
+                    Err(AesSivError::CipherNotAuthentic) => Ok(D(0)),
+                    Err(_) => Err(JetErr::Punt),
                 }
-                _ => {
-                    let (_txt_ida, txt_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
-                    txt_bytes.copy_from_slice(&txt.in_space(space).as_ne_bytes()[0..txt_len]);
-                    ac_aes_siv_de::<N>(key, txt_bytes, siv_data, iv_bytes, out_bytes)
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        });
+            } else {
+                let (mut out_atom, out_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
+                let (_txt_ida, txt_bytes) = IndirectAtom::new_raw_mut_bytes(stack, txt_len);
+                let txt_handle = txt.in_space(space);
+                let txt_ne_bytes = txt_handle.as_ne_bytes();
+                let txt_copy_len = actual_txt_len.min(txt_ne_bytes.len());
+                txt_bytes[..txt_copy_len].copy_from_slice(&txt_ne_bytes[..txt_copy_len]);
+                match ac_aes_siv_de::<N>(key, txt_bytes, &mut siv_data, iv_bytes, out_bytes) {
+                    Ok(()) => Ok(T(
+                        stack,
+                        &[D(0), out_atom.normalize_as_atom(space).as_noun()],
+                    )),
+                    Err(AesSivError::CipherNotAuthentic) => Ok(D(0)),
+                    Err(_) => Err(JetErr::Punt),
                 }
             }
-
-            Ok(T(
-                stack,
-                &[D(0), out_atom.normalize_as_atom(space).as_noun()],
-            ))
         }
     }
 }
@@ -575,5 +546,18 @@ mod tests {
         let txt = A(&mut c.stack, &ubig!(0x112233445566778899aabbccddee));
         let res = T(&mut c.stack, &[D(0), txt]);
         assert_jet_in_door(c, jet_sivc_de, &[gate_sample], &[gate_context], res);
+    }
+
+    #[test]
+    fn test_siva_de_short_iv_and_unauthentic_returns_none() {
+        let c = &mut init_context();
+        fn sample(s: &mut NockStack) -> Noun {
+            T(s, &[D(1), D(14), D(0)])
+        }
+        fn context(s: &mut NockStack) -> Noun {
+            let sample = T(s, &[D(0), D(0)]);
+            T(s, &[D(0), sample, D(0)])
+        }
+        assert_jet_in_door(c, jet_siva_de, &[sample], &[context], D(0));
     }
 }

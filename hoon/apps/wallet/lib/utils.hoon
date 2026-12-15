@@ -2,6 +2,7 @@
 /=  m  /common/markdown/types
 /=  md  /common/markdown/markdown
 /=  transact  /common/tx-engine
+/=  bridge  /apps/bridge/types
 /=  zo  /common/zoon
 /=  *   /common/zose
 /=  *  /common/zeke
@@ -34,6 +35,277 @@
 ++  make-markdown-effect
   |=  nodes=markdown:m
   [%markdown (crip (en:md nodes))]
+::
+::  Wallet-file admission, independent of the network's transaction rules.
+++  max-tx-file-bytes  4.194.304
+++  tx-shape-within-limits
+  |=  payload=*
+  ^-  ?
+  =/  remaining=@  1.048.576
+  =/  bytes=@  8.388.608
+  =/  todo=(list [val=* depth=@])  ~[[payload 0]]
+  |-
+  ?~  todo  %.y
+  ?:  |(=(0 remaining) (gth depth.i.todo 4.096))  %.n
+  =.  remaining  (dec remaining)
+  =/  val=*  val.i.todo
+  ?@  val
+    =/  width=@  (met 3 val)
+    ?:  (gth width bytes)  %.n
+    $(todo t.todo, bytes (sub bytes width))
+  =/  depth=@  +(depth.i.todo)
+  $(todo [[-.val depth] [+.val depth] t.todo])
+::
+++  valid-transaction-name
+  |=  nam=@t
+  ^-  ?
+  ?:  |(=(nam '') (gth (met 3 nam) 252))  %.n
+  =/  decoded=(unit @c)  (mole |.((taft nam)))
+  ?~  decoded  %.n
+  =/  chars=(list @c)  (rip 5 u.decoded)
+  ?.  =(~ (find ~[46 46] chars))  %.n
+  %+  levy  chars
+  |=  ch=@c
+  ?:  ?|  (lth ch 32)
+          =(47 ch)
+          =(92 ch)
+          &((gte ch 127) (lte ch 159))
+          =(ch 0x61c)
+          =(ch 0x200e)
+          =(ch 0x200f)
+          &((gte ch 0x202a) (lte ch 0x202e))
+          &((gte ch 0x2066) (lte ch 0x2069))
+          &((gte ch 0xd800) (lte ch 0xdfff))
+          (gth ch 0x10.ffff)
+      ==
+    %.n
+  %.y
+::
++$  tx-output
+  [seds=(list seed:v1:transact) assets=@ data=note-data:v1:transact]
++$  tx-outputs  (z-map:zo hash:transact tx-output)
+::
+::  Group only once. Unlike tx:new, the wallet does not rebuild and rehash
+::  a root's growing seed set on every insertion.
+++  group-tx-outputs
+  |=  sps=spends:v1:transact
+  ^-  (unit tx-outputs)
+  =/  initial=(unit tx-outputs)  `~
+  %+  roll  ~(val z-by:zo sps)
+  |=  [sp=spend:v1:transact groups=_initial]
+  ?~  groups  ~
+  =/  seds=seeds:v1:transact
+    ?-  -.sp
+      %0  seeds.+.sp
+      %1  seeds.+.sp
+    ==
+  ?:  =(~ seds)  ~
+  ::  The seed fold can fail even though its initial group map is present.
+  =/  seed-state=(unit tx-outputs)  groups
+  %-  ~(rep z-in:zo seds)
+  |=  [sed=seed:v1:transact acc=_seed-state]
+  ?~  acc  ~
+  =/  root=hash:transact  lock-root.sed
+  =/  out=tx-output  (fall (~(get z-by:zo u.acc) root) *tx-output)
+  =/  compatible=?
+    %+  levy  ~(tap z-by:zo note-data.sed)
+    |=  [tag=@tas val=*]
+    ?~  previous=(~(get z-by:zo data.out) tag)  %.y
+    =(val u.previous)
+  ?.  compatible  ~
+  :-  ~
+  %+  ~(put z-by:zo u.acc)  root
+  :*  [sed seds.out]
+      (add assets.out gift.sed)
+      (~(uni z-by:zo data.out) note-data.sed)
+  ==
+::
+++  output-metadata-matches
+  |=  [meta=lock-metadata:wt root=hash:transact nd=note-data:v1:transact]
+  ^-  ?
+  =?  meta  ?=(^ -.meta)  [%1 %lock meta]
+  ?>  ?=(@ -.meta)
+  =/  lok  (~(get z-by:zo nd) %lock)
+  =/  dep  (~(get z-by:zo nd) %bridge)
+  =/  wit  (~(get z-by:zo nd) %bridge-w)
+  ?-  -.+.meta
+      %lock
+    ?&  =(~ dep)
+        =(~ wit)
+        =/  hashed=(unit hash:transact)
+          (mole |.((hash:lock:transact lock.meta)))
+        ?~  hashed  %.n
+        =(u.hashed root)
+        ?.(include-data.meta =(~ lok) =(lok [~ %0 lock.meta]))
+    ==
+      %lock-root
+    ?&(=(root root.meta) =(~ lok) =(~ dep) =(~ wit))
+      %bridge-deposit
+    ?&  =(root root.meta)
+        =(~ lok)
+        =(~ wit)
+        (lth evm-addr.meta (bex 160))
+        =(dep [~ %0 %base (evm-address-to-based:bridge evm-addr.meta)])
+    ==
+      %bridge-withdrawal
+    ?&  =(root root.meta)
+        =(~ lok)
+        =(~ dep)
+        =(wit [~ %0 beid.meta base-hash.meta root.meta base-batch-end.meta])
+    ==
+  ==
+::
+++  tx-output-metadata-valid
+  |=  [groups=tx-outputs metadata=output-lock-map:wt]
+  ^-  ?
+  ?.  =(~(wyt z-by:zo groups) ~(wyt z-by:zo metadata))  %.n
+  %+  levy  ~(tap z-by:zo groups)
+  |=  [root=hash:transact out=tx-output]
+  =/  meta  (~(get z-by:zo metadata) (first:nname:transact root))
+  ?~  meta  %.n
+  (output-metadata-matches u.meta root data.out)
+::
+++  tx-output-notes
+  |=  [groups=tx-outputs height=page-number:transact]
+  ^-  (list nnote-1:v1:transact)
+  %+  turn  ~(tap z-by:zo groups)
+  |=  [root=hash:transact out=tx-output]
+  =/  normalized=seeds:v1:transact
+    %-  z-silt:zo
+    (turn seds.out |=(sed=seed:v1:transact sed(output-source ~)))
+  =/  src=source:transact  [(hash:seeds:v1:transact normalized) %.n]
+  %*  .  *nnote-1:v1:transact
+    version      %1
+    origin-page  height
+    name         (new-v1:nname:v1:transact root src)
+    note-data    data.out
+    assets       assets.out
+  ==
+::
+++  lmp-condition
+  |=  lmp=lock-merkle-proof:v1:transact
+  ^-  spend-condition:transact
+  ?:  ?=([%full * * *] lmp)
+    =+  [ver sc ax mp]=lmp
+    sc
+  =+  [sc ax mp]=lmp
+  sc
+::
+++  committed-condition
+  |=  [lmp=lock-merkle-proof:v1:transact first-name=hash:transact]
+  ^-  (unit spend-condition:transact)
+  =/  sc=spend-condition:transact  (lmp-condition lmp)
+  ?~  sc  ~
+  ::  Mirror only the 014-aletheia fund note's authorization exception.
+  =/  valid=?
+    ?:  =(first-name fund-note-firstname:transact)
+      =((hash:lock:transact sc) protocol-fund-address:transact)
+    (check:lock-merkle-proof:v1:transact lmp first-name)
+  ?.(valid ~ `sc)
+::
+++  valid-signer
+  |=  pk=schnorr-pubkey:transact
+  ^-  ?
+  ?&  =(%.n inf.pk)
+      !=(pk a-id:curve:cheetah)
+      (validate:schnorr-pubkey:transact pk)
+  ==
+::
+++  tx-inputs-valid
+  |=  [tx=transaction:wt get-note=$-(nname:transact nnote:transact) check-sigs=?]
+  ^-  ?
+  =/  sps=spends:v1:transact  spends.tx
+  =/  im=input-metadata:wt  inputs.metadata.tx
+  =/  wd=witness-data:wt  witness-data.tx
+  =/  count=@  ~(wyt z-by:zo sps)
+  ?:  =(0 count)  %.n
+  ?-  -.im
+      %0
+    ?.  ?=(%0 -.wd)  %.n
+    ?.  &(=(count ~(wyt z-by:zo p.im)) =(count ~(wyt z-by:zo p.wd)))  %.n
+    %+  levy  ~(tap z-by:zo sps)
+    |=  [nn=nname:transact sp=spend:v1:transact]
+    ?.  ?=(%0 -.sp)  %.n
+    =/  ml=(unit sig:v0:transact)  (~(get z-by:zo p.im) nn)
+    =/  sg=(unit signature:transact)  (~(get z-by:zo p.wd) nn)
+    ?~  ml  %.n
+    ?~  sg  %.n
+    =/  lok=sig:v0:transact  u.ml
+    ?.  (based:sig:v0:transact lok)  %.n
+    =/  known=(unit nnote:transact)  (mole |.((get-note nn)))
+    =/  matches=?
+      ?~  known  %.y
+      ?.  ?=(^ -.u.known)  %.n
+      =(sig.u.known lok)
+    ?&  matches
+        ?|  =(-.nn (first:new:nname:v0:t lok %.n))
+            =(-.nn (first:new:nname:v0:t lok %.y))
+        ==
+        (based:signature:v0:transact u.sg)
+        %+  levy  ~(tap z-by:zo u.sg)
+        |=  [pk=schnorr-pubkey:transact sg=schnorr-signature:transact]
+        ?&  (~(has z-in:zo pubkeys.lok) pk)
+            (valid-signer pk)
+        ==
+        ?|  =(%.n check-sigs)
+            =(~ u.sg)
+            (verify-signatures:spend-0:v1:transact +.sp(signature u.sg))
+        ==
+    ==
+  ::
+      %1
+    ?.  ?=(%1 -.wd)  %.n
+    ?.  &(=(count ~(wyt z-by:zo p.im)) =(count ~(wyt z-by:zo p.wd)))  %.n
+    %+  levy  ~(tap z-by:zo sps)
+    |=  [nn=nname:transact sp=spend:v1:transact]
+    ?.  ?=(%1 -.sp)  %.n
+    =/  meta=(unit spend-condition:transact)  (~(get z-by:zo p.im) nn)
+    =/  wit=(unit witness:transact)  (~(get z-by:zo p.wd) nn)
+    ?~  meta  %.n
+    ?~  wit  %.n
+    =/  lmp=lock-merkle-proof:v1:transact  lmp.witness.+.sp
+    ?.  ?&  =(lmp lmp.u.wit)
+            (based:witness:transact u.wit)
+        ==
+      %.n
+    =/  sc=(unit spend-condition:transact)  (committed-condition lmp -.nn)
+    ?~  sc  %.n
+    ?.  =(u.meta u.sc)  %.n
+    ?:  =(~ pkh.u.wit)  %.y
+    =/  keys=(z-set:zo hash:transact)  ~(key z-by:zo pkh.u.wit)
+    ?&  (lien u.sc |=(lp=lock-primitive:transact ?=(%pkh -.lp)))
+        %+  levy  u.sc
+        |=  lp=lock-primitive:transact
+        ?.  ?=(%pkh -.lp)  %.y
+        ?&  (lte ~(wyt z-in:zo keys) m.lp)
+            =(~ (~(dif z-in:zo keys) h.lp))
+        ==
+        %+  levy  ~(tap z-by:zo pkh.u.wit)
+        |=  [h=hash:transact pk=schnorr-pubkey:transact sg=schnorr-signature:transact]
+        ?&  (valid-signer pk)
+            =(h (hash:schnorr-pubkey:transact pk))
+        ==
+        ?|  =(%.n check-sigs)
+            (verify-signatures:spend-1:v1:transact +.sp(witness u.wit))
+        ==
+    ==
+  ==
+::
+++  check-transaction
+  |=  [tx=transaction:wt get-note=$-(nname:transact nnote:transact) check-sigs=?]
+  ^-  $%([%& groups=tx-outputs] [%| reason=@t])
+  ?.  (valid-transaction-name name.tx)
+    [%.n 'Invalid transaction name.']
+  ?.  (based:spends:v1:transact spends.tx)
+    [%.n 'Invalid transaction spends.']
+  =/  outs=(unit tx-outputs)  (group-tx-outputs spends.tx)
+  ?~  outs
+    [%.n 'Missing seeds or conflicting note-data on a merged transaction output.']
+  ?.  (tx-output-metadata-valid u.outs outputs.metadata.tx)
+    [%.n 'Output metadata does not match committed transaction outputs.']
+  ?.  (tx-inputs-valid tx get-note check-sigs)
+    [%.n 'Input metadata or witness does not match committed transaction spends.']
+  [%.y u.outs]
 ::
 ++  estimate-fee
   |%
@@ -908,39 +1180,10 @@
         |=  note=nnote-1:v1:transact
         (^note note (lock-data note-data.note) %.n)
     ::
-      ++  lock-metadata-first-name
-        |=  data=lock-metadata:wt
-        ^-  hash:transact
-        =?  data  ?=(^ -.data)
-          [%1 %lock data]
-        ?>  ?=(@ -.data)
-        ?-    -.+.data
-            %lock
-          (first:nname:transact (hash:lock:transact lock.data))
-            %lock-root
-          (first:nname:transact root.data)
-            %bridge-deposit
-          (first:nname:transact root.data)
-            %bridge-withdrawal
-          (first:nname:transact root.data)
-        ==
-    ::
       ++  note-from-output
         ~/  %disp-nfo
-        |=  $:  note=nnote-1:v1:transact
-                metadata=(unit lock-metadata:wt)
-            ==
-        ?>  ?=(@ -.note)
-        =/  lock-info=@t
-          ?~  metadata
-            (lock-data note-data.note)
-          ?.  =((lock-metadata-first-name u.metadata) -.name.note)
-            ;:  (cury cat 3)
-                '\0a  - WARNING: output lock metadata does not match committed first-name: '
-                (to-b58:hash:transact -.name.note)
-            ==
-          (lock-metadata u.metadata)
-        (^note note lock-info %.y)
+        |=  [note=nnote-1:v1:transact metadata=lock-metadata:wt]
+        (^note note (lock-metadata metadata) %.y)
     ::
       ++  note-from-input
         ~/  %disp-nfi
@@ -994,29 +1237,31 @@
                 signer
             ==
           ;:  (cury cat 3)
-              '\0a  - Number of Unique Signers So Far: '
+              '\0a  - Number of Signers on Every Input: '
               (format-ui:common ~(wyt in signers))
-              '\0a  - Signers So Far: '
+              '\0a  - Signers on Every Input: '
               signers-text
           ==
         ?-    -.wd
             %0
-          %-  ~(rep z-by:zo p.wd)
-          |=  $:  [=nname:transact =signature:transact]
-                  signers=(set @t)
-              ==
-          %-  ~(gas in signers)
-          %+  turn  ~(tap z-in:zo ~(key z-by:zo signature))
-          to-b58:schnorr-pubkey:transact
+          =/  each=(list (z-set:zo schnorr-pubkey:transact))
+            (turn ~(val z-by:zo p.wd) |=(sg=signature:transact ~(key z-by:zo sg)))
+          ?~  each  ~
+          =/  keys=(z-set:zo schnorr-pubkey:transact)
+            %+  roll  t.each
+            |=  [cur=(z-set:zo schnorr-pubkey:transact) acc=_i.each]
+            (~(int z-in:zo acc) cur)
+          (silt (turn ~(tap z-in:zo keys) to-b58:schnorr-pubkey:transact))
         ::
             %1
-          %-  ~(rep z-by:zo p.wd)
-          |=  $:  [=nname:transact =witness:transact]
-                  signers=(set @t)
-              ==
-          %-  ~(gas in signers)
-          %+  turn  ~(tap z-in:zo ~(key z-by:zo pkh.witness))
-          to-b58:hash:transact
+          =/  each=(list (z-set:zo hash:transact))
+            (turn ~(val z-by:zo p.wd) |=(wit=witness:transact ~(key z-by:zo pkh.wit)))
+          ?~  each  ~
+          =/  keys=(z-set:zo hash:transact)
+            %+  roll  t.each
+            |=  [cur=(z-set:zo hash:transact) acc=_i.each]
+            (~(int z-in:zo acc) cur)
+          (silt (turn ~(tap z-in:zo keys) to-b58:hash:transact))
         ==
       ::
       ++  timelock-range
@@ -1038,7 +1283,7 @@
       ++  transaction
         ~/  %disp-tx
         |=  $:  name=@t
-                outs=outputs:v1:transact
+                outs=(list nnote-1:v1:transact)
                 fees=@
                 metadata=metadata:wt
                 get-note=$-(nname:transact nnote:transact)
@@ -1085,14 +1330,9 @@
           (cat 3 '\0a' (note-from-input out-note sc))
         =/  output-notes=@t
           %+  rap  3
-          %+  turn
-            ~(tap z-in:zo outs)
-          |=  out=output:v1:transact
-          =/  out-note=nnote:v1:transact  note.out
-          =+  fn=~(first-name get:nnote:transact out-note)
-          =+  out-metadata=(~(get z-by:zo outputs.metadata) fn)
-          ?^  -.out-note
-            (cat 3 '\0a' (note:v0 out-note))
+          %+  turn  outs
+          |=  out-note=nnote-1:v1:transact
+          =/  out-metadata  (~(got z-by:zo outputs.metadata) -.name.out-note)
           (cat 3 '\0a' (note-from-output out-note out-metadata))
         %+  rap  3
         :~  '\0a### Transaction Information\0a- Name: '

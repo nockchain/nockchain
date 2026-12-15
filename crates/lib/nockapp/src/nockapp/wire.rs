@@ -1,4 +1,4 @@
-use nockvm::noun::{Noun, NounAllocator, D, T};
+use nockvm::noun::{Atom, Noun, NounAllocator, D, T};
 
 use crate::utils::make_tas;
 
@@ -18,14 +18,14 @@ pub trait Wire: Sized {
 
 /// Converts a wire to a Noun by allocating it on the kernel's stack.
 pub(crate) fn wire_to_noun<A: NounAllocator>(stack: &mut A, wire: &WireRepr) -> Noun {
-    let source_atom = make_tas(stack, &wire.source);
-    let version_atom: Noun = D(wire.version);
+    let source_atom = make_tas(stack, &wire.source).as_noun();
+    let version_atom: Noun = Atom::new(stack, wire.version).as_noun();
     if wire.tags.is_empty() {
-        T(stack, &[source_atom.as_noun(), version_atom, D(0)])
+        T(stack, &[source_atom, version_atom, D(0)])
     } else {
         let mut wire_noun = Vec::with_capacity(wire.tags.len() + 3);
-        wire_noun.push(make_tas(stack, &wire.source).as_noun());
-        wire_noun.push(D(wire.version));
+        wire_noun.push(source_atom);
+        wire_noun.push(version_atom);
         for tag in &wire.tags {
             wire_noun.push(tag.as_noun(stack));
         }
@@ -44,7 +44,7 @@ pub enum WireTag {
 impl WireTag {
     pub fn as_noun<A: NounAllocator>(&self, stack: &mut A) -> Noun {
         match self {
-            WireTag::Direct(d) => D(*d),
+            WireTag::Direct(d) => Atom::new(stack, *d).as_noun(),
             WireTag::String(s) => make_tas(stack, s).as_noun(),
         }
     }
@@ -139,4 +139,38 @@ pub struct SystemWire;
 impl Wire for SystemWire {
     const VERSION: u64 = 1;
     const SOURCE: &'static str = "sys";
+}
+
+#[cfg(test)]
+mod tests {
+    use nockvm::noun::{NounAllocator, DIRECT_MAX};
+
+    use super::{wire_to_noun, WireRepr, WireTag};
+    use crate::noun::slab::NounSlab;
+
+    #[test]
+    fn wire_to_noun_handles_u64_above_direct_max_without_panicking() {
+        let mut slab: NounSlab = NounSlab::new();
+        let wire = WireRepr::new(
+            "grpc",
+            u64::MAX,
+            vec![
+                WireTag::Direct(DIRECT_MAX + 1),
+                WireTag::Direct(u64::MAX),
+                WireTag::String("tag".to_string()),
+            ],
+        );
+        let noun = wire_to_noun(&mut slab, &wire);
+        let space = slab.noun_space();
+        let cell = noun.in_space(&space).as_cell().expect("wire is a cell");
+        let tail = cell.tail().as_cell().expect("wire tail");
+        assert_eq!(
+            tail.head()
+                .as_atom()
+                .expect("version atom")
+                .as_u64()
+                .expect("version u64"),
+            u64::MAX
+        );
+    }
 }

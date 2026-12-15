@@ -19,21 +19,24 @@ pub(crate) use frontier::{
     heard_block_tx_ids_from_fact_poke, run_deferred_worker, track_future_heard_block_tx_hints,
 };
 use inbound::handle_inbound_request;
-use outbound::handle_outbound_response;
+pub(super) use outbound::handle_outbound_response;
 pub(super) use request_exec::execute_request_item;
 pub(crate) use responses::{
     batch_request_item_ids, missing_batch_result_item_ids, response_envelope_from_result_message,
-    response_fact_from_envelope, response_fact_from_result_message, response_fact_trace_summary,
-    route_block_range_envelope_with_dispatcher, route_bundle_envelope,
-    validate_response_envelope_for_request,
+    response_fact_trace_summary, validate_response_envelope_for_request,
 };
 #[cfg(test)]
-pub(crate) use routing::checkpoint_route_trace;
+pub(crate) use responses::{
+    decode_response_envelope_for_request, response_fact_from_envelope,
+    response_fact_from_result_message,
+};
 pub(crate) use routing::{
-    cancel_response_processing_gate, route_response_fact, route_response_fact_with_dispatcher,
+    cancel_response_processing_gate, route_response_fact_with_dispatcher,
     route_response_fact_with_source_with_dispatcher, should_process_response,
     ResponseProcessingGate,
 };
+#[cfg(test)]
+pub(crate) use routing::{checkpoint_route_trace, route_response_fact};
 
 pub(super) async fn outbound_request_message_estimated_response_bytes(
     message: &[u8],
@@ -429,17 +432,6 @@ pub(super) fn block_height_batch_item_message(
     };
     let item = items.iter().find(|item| item.item_id == item_id)?;
     block_height_from_request_message(&item.message).map(|height| (height, item.message.clone()))
-}
-
-pub(super) fn block_height_batch_item(
-    request_context: Option<&OutboundRequestContext>,
-    item_id: u32,
-) -> Option<u64> {
-    let NockchainRequest::BatchRequest { items, .. } = &request_context?.request else {
-        return None;
-    };
-    let item = items.iter().find(|item| item.item_id == item_id)?;
-    block_height_from_request_message(&item.message)
 }
 
 pub(super) fn data_request_batch_item(
@@ -911,8 +903,18 @@ pub(super) async fn handle_request_response(
                 return Ok(());
             };
             handle_outbound_response(
-                peer, request_id, response.message, response_bytes, swarm_tx, equix_builder,
-                local_peer_id, traffic, metrics, driver_state, peer_exclusions,
+                peer,
+                request_id,
+                response.message,
+                response_bytes,
+                swarm_tx,
+                equix_builder,
+                local_peer_id,
+                traffic,
+                metrics,
+                driver_state,
+                peer_exclusions,
+                responses::BATCH_RESPONSE_CUE_MAX_NODES,
             )
             .await?;
         }

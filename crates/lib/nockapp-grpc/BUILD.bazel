@@ -35,5 +35,9 @@ rust_test(
     name = "nockapp_grpc_unit_tests",
     size = "small",
     timeout = "short",
+    compile_data = [
+        "//crates/lib/nockchain-types/jams:v0/raw-tx.jam",
+        "//crates/lib/nockchain-types/jams:v1/raw-tx.jam",
+    ],
     crate = ":nockapp-grpc",
 )

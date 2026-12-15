@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bridge::core::loop_policy::PostingLoopPolicy;
 use bridge::deposit::base::DepositSubmissionResult;
 use bridge::deposit::cache::{ProposalCache, SignatureData};
-use bridge::deposit::ports::BaseContractPort;
+use bridge::deposit::ports::{BaseContractPort, DepositReconciliation, DepositSettlementCandidate};
 use bridge::deposit::posting::run_posting_loop_with_policy;
 use bridge::deposit::types::{DepositId, DepositSubmission, NockDepositRequestData};
 use bridge::observability::health::SharedHealthState;
@@ -61,6 +61,15 @@ impl BaseContractPort for CountingBaseContract {
     async fn is_deposit_processed(&self, _tx_id: &Tip5Hash) -> Result<bool, BridgeError> {
         self.is_processed_calls.fetch_add(1, Ordering::SeqCst);
         Ok(false)
+    }
+
+    async fn reconcile_deposits(
+        &self,
+        _candidates: &[DepositSettlementCandidate],
+    ) -> Result<DepositReconciliation, BridgeError> {
+        Err(BridgeError::BaseBridgeQuery(
+            "No receipts scripted for fixture".into(),
+        ))
     }
 }
 

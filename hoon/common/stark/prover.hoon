@@ -291,6 +291,12 @@
   ==
 ::
 :::
+++  proof-stream-digest
+  |=  p=proof
+  ^-  noun-digest:tip5
+  %-  hash-hashable:tip5
+  [leaf+%prfstrm leaf+version.p hash+(hash-proof p)]
+::
 ++  assemble-proof-stream
   |=  windows=(list proof-stream-window)
   ^-  prove-result
@@ -314,7 +320,7 @@
         %4  ~|(%zk-prover-cannot-generate-v4-ai-proof !!)
         %5  [%5 objects ~ 0]
       ==
-    ?.  =(digest.ctx (hash-proof proof))  [%| [%invalid-stream ~]]
+    ?.  =(digest.ctx (proof-stream-digest proof))  [%| [%invalid-stream ~]]
     [%& proof]
   =/  win=proof-stream-window  i.remaining
   ?.  =(format.win 0)  [%| [%invalid-stream ~]]
@@ -353,7 +359,7 @@
       version.p
       range
       (scag count (slag start.range objects.p))
-      [total (hash-proof p)]
+      [total (proof-stream-digest p)]
   ==
 ++  prove-door
   ~/  %prove-door

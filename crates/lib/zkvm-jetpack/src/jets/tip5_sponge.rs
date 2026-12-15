@@ -1,6 +1,6 @@
 use bitvec::prelude::{BitSlice, Lsb0};
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT};
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Cell, Noun, NounSpace, T};
@@ -10,8 +10,8 @@ use crate::jets::tip5_jets::*;
 use crate::utils::*;
 
 // edit door values
-//  Returns `Err(BAIL_FAIL)` rather than panicking on a zero edit axis or a tree
-//  that is too shallow for the axis, so such inputs fall back to the Hoon arm.
+//  Returns `Err(BAIL_EXIT)` rather than panicking on a zero edit axis or a tree
+//  that is too shallow for the axis, matching deterministic Nock exit semantics.
 fn door_edit(
     stack: &mut NockStack,
     edit_axis_path: u64,
@@ -23,7 +23,7 @@ fn door_edit(
 
     let mut res = patch;
     let mut dest: *mut Noun = &mut res;
-    let mut cursor = edit_axis.last_one().ok_or(BAIL_FAIL)?;
+    let mut cursor = edit_axis.last_one().ok_or(BAIL_EXIT)?;
     loop {
         if cursor == 0 {
             unsafe {
@@ -51,7 +51,7 @@ fn door_edit(
                 tree = tree_cell.head().noun();
             }
         } else {
-            return Err(BAIL_FAIL);
+            return Err(BAIL_EXIT);
         };
     }
     Ok(res)
@@ -84,16 +84,17 @@ pub fn sponge_absorb_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     let mut sponge = hoon_list_to_sponge(sponge_noun, &space)?;
 
     // require that input is made of base field elements; return a deterministic
-    // jet error (falling back to Hoon) rather than panicking otherwise
+    // exit matching Hoon `?> (levy input based)` rather than BAIL_FAIL (which
+    // escapes `mule`) or panicking.
     if !input_vec
         .iter()
         .all(|b| crate::form::belt::based_check(b.0))
     {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
 
     let input = input_vec.iter().map(|belt| belt.0).collect::<Vec<_>>();
-    tip5::hash::absorb(&mut sponge, &input);
+    tip5::hash::try_absorb(&mut sponge, &input)?;
 
     // update sponge in door
     let new_sponge = vec_to_hoon_list(stack, &sponge);

@@ -73,3 +73,13 @@ Run the TUI:
 ```
 - `--start` will unfreeze stopped nodes
 - `--new` requires a fresh data directory; omit it for restarts.
+
+## Mainnet Smart Contract Compatibility
+
+The Base mainnet bridge contracts (`MessageInbox.sol` and `Nock.sol`) are live in production. Off-chain bridge code must remain bit-for-bit compatible with the deployed contracts at all times, including:
+
+- Deposit proposal hash preimages and encoding (`compute_proposal_hash` matching `MessageInbox.sol:_computeDepositHash`).
+- ECDSA signature canonicality and verification rules (`s > 0`, `s <= SECP256K1_HALF_N`, `v in {27, 28}`, EIP-191 prefixing).
+- Contract ABI signatures, event schemas, and nonce semantics.
+
+Do not ship any change that breaks compatibility with deployed mainnet smart contracts without an explicit coordinated on-chain upgrade ceremony, a documented cutover/activation procedure, and explicit signoff from Nock Community Co.

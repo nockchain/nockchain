@@ -707,7 +707,7 @@ mod tests {
         let states = [canonical_initial_state(), canonical_initial_state()];
         let msgs = [
             canonical_message(),
-            core::array::from_fn::<u32, 16, _>(|i| (i as u32 + 1) * 0xDEAD_BEEF),
+            core::array::from_fn::<u32, 16, _>(|i| (i as u32 + 1).wrapping_mul(0xDEAD_BEEF)),
         ];
 
         for r in 0..rows {

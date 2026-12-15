@@ -325,13 +325,25 @@
   |=  =ovum:moat
   |^
   ^-  [(list effect:wt) state:wt]
-  =/  cause=(unit cause:wt)
-    %-  (soft cause:wt)
-    cause.input.ovum
-  =/  failure=effect:wt  [%markdown '## Poke failed']
+  =/  raw-cause=*  cause.input.ovum
+  =/  transaction-cause=?
+    ?=([?(%show-tx %send-tx %sign-multisig-tx) *] raw-cause)
+  =/  within-limits=?
+    ?.  transaction-cause  %.y
+    ?>  ?=(^ raw-cause)
+    ?:  ?=([%sign-multisig-tx * *] raw-cause)
+      ?&  (tx-shape-within-limits:utils +<.raw-cause)
+          (tx-shape-within-limits:utils +>.raw-cause)
+      ==
+    (tx-shape-within-limits:utils +.raw-cause)
+  ?.  within-limits
+    (reject-transaction 'Transaction exceeds wallet file limits.')
+  =/  cause=(unit cause:wt)  ((soft cause:wt) raw-cause)
   ?~  cause
-    %-  (warn "input does not have a proper cause: {<cause.input.ovum>}")
-    [~[failure] state]
+    ?:  transaction-cause
+      (reject-transaction 'Invalid transaction file.')
+    %-  (warn "input does not have a proper cause")
+    [~[[%markdown '## Poke failed']] state]
   =/  =cause:wt  u.cause
   ::%-  (debug "cause: {<-.cause>}")
   =/  wir=(pole)  wire.ovum
@@ -921,34 +933,41 @@
         [%exit 0]
     ==
   ::
+  ++  reject-transaction
+    |=  reason=@t
+    ^-  [(list effect:wt) state:wt]
+    :_  state
+    ~[[%markdown (cat 3 '## Invalid transaction\0a- ' reason)] [%exit 1]]
+  ::
+  ++  render-transaction
+    |=  [tx=transaction:wt groups=tx-outputs:utils fees=@ show-signers=?]
+    %-  transaction:v1:display:utils
+    :*  name.tx
+        (tx-output-notes:utils groups height.balance.state)
+        fees
+        metadata.tx
+        get-note:v
+        ?.(show-signers ~ `witness-data.tx)
+    ==
+  ::
   ++  do-send-tx
     |=  =cause:wt
     ?>  ?=(%send-tx -.cause)
     %-  (debug "send-tx: creating raw-tx")
     =/  =transaction:wt  dat.cause
-    =/  transaction-name=@t  name.transaction
-    =/  =spends:transact  spends.transaction
-    =/  metadata=metadata:wt  metadata.transaction
-    =/  =witness-data:wt  witness-data.transaction
+    ::  The contextual send check below verifies signatures for broadcast.
+    =/  checked  (check-transaction:utils transaction get-note:v %.n)
+    ?:  ?=(%| -.checked)
+      (reject-transaction reason.checked)
     =/  signed-spends=spends:v1:transact
-      (apply:witness-data:wt witness-data spends)
+      (apply:transaction:wt transaction)
     =/  raw=raw-tx:v1:transact  (new:raw-tx:v1:transact signed-spends)
-    =/  =tx:v1:transact  (new:tx:v1:transact raw height.balance.state)
     =/  fees=@  (roll-fees:spends:v1:transact signed-spends)
     ::  Consensus word-count min-fee for the fully signed spends. Both block
     ::  inclusion and mempool admission reject a short fee, so surface the
     ::  paid-vs-required comparison before broadcast.
     =/  min-fee=@  (calculate-min-fee:spends:t [signed-spends height.balance.state])
     =/  fee-ok=?  (gte fees min-fee)
-    =/  tx-display=@t
-      %:  transaction:v1:display:utils
-          transaction-name
-          outputs.tx
-          fees
-          metadata
-          get-note:v
-          `witness-data
-      ==
     =+  data=data:*blockchain-constants:transact
     =/  valid=(reason:dumb ~)
       %-  validate-with-context:spends:t
@@ -978,12 +997,13 @@
       ==
     ::
         %.n
+      =/  tx-display=@t  (render-transaction transaction groups.checked fees %.n)
       =/  msg=@t
           %-  crip
           """
           # TX Validation Failed
 
-          Failed to validate the correctness of transaction {(trip transaction-name)}.
+          Failed to validate the correctness of transaction {(trip name.transaction)}.
           Reason: {(trip p.valid)}
 
           {(trip tx-display)}
@@ -1003,21 +1023,11 @@
     ?>  ?=(%show-tx -.cause)
     %-  (debug "show-tx: displaying transaction")
     =/  =transaction:wt  dat.cause
-    =/  transaction-name=@t  name.transaction
-    =/  =spends:transact  spends.transaction
-    =/  metadata=metadata:wt  metadata.transaction
-    =/  fees=@  (roll-fees:spends:v1:transact spends)
-    =/  =raw-tx:v1:transact  (new:raw-tx:v1:transact spends)
-    =/  =tx:v1:transact  (new:tx:v1:transact raw-tx height.balance.state)
-    =/  markdown-text=@t
-      %:  transaction:v1:display:utils
-          transaction-name
-          outputs.tx
-          fees
-          metadata
-          get-note:v
-          `witness-data.transaction
-      ==
+    =/  checked  (check-transaction:utils transaction get-note:v %.y)
+    ?:  ?=(%| -.checked)
+      (reject-transaction reason.checked)
+    =/  fees=@  (roll-fees:spends:v1:transact spends.transaction)
+    =/  markdown-text=@t  (render-transaction transaction groups.checked fees %.y)
     :_  state
     :~
       [%markdown markdown-text]
@@ -1626,10 +1636,10 @@
           """
           [%exit 0]
       ==
-    =/  [=transaction:wt lock-roots-to-watch=(z-set:zo [hash:transact (unit lock:transact)])]
+    =/  [=transaction:wt lock-roots-to-watch=(z-set:zo [hash:transact (unit lock:transact)]) groups=tx-outputs:utils]
       (build-create-tx tx-cause)
     =/  effects=(list effect:wt)
-      (save-transaction transaction save-raw-tx.tx-cause)
+      (save-transaction transaction groups save-raw-tx.tx-cause)
     ?:  ?=(~ lock-roots-to-watch)
       [effects state]
     :-  effects
@@ -1653,7 +1663,7 @@
     =/  built=(list [tx-ser=transaction:wt save-raw-tx=? roots=(z-set:zo [hash:transact (unit lock:transact)])])
       %+  turn  requests.cause
       |=  tx-cause=create-tx-cause:wt
-      =/  [tx-ser=transaction:wt roots=(z-set:zo [hash:transact (unit lock:transact)])]
+      =/  [tx-ser=transaction:wt roots=(z-set:zo [hash:transact (unit lock:transact)]) groups=tx-outputs:utils]
         (build-create-tx tx-cause)
       [tx-ser save-raw-tx.tx-cause roots]
     =/  effects=(list effect:wt)
@@ -1669,7 +1679,7 @@
   ::
   ++  build-create-tx
     |=  cause=create-tx-cause:wt
-    ^-  [transaction=transaction:wt lock-roots-to-watch=(z-set:zo [hash:transact (unit lock:transact)])]
+    ^-  [transaction=transaction:wt lock-roots-to-watch=(z-set:zo [hash:transact (unit lock:transact)]) groups=tx-outputs:utils]
     =/  names=(list nname:transact)
       (parse-create-tx-names names.cause)
     =/  orders=(list order:wt)  orders.cause
@@ -1703,9 +1713,16 @@
         selection-strategy.cause
         height.balance.state
       ==
+    ?.  (tx-shape-within-limits:utils transaction)
+      ~|('Transaction exceeds wallet file limits.' !!)
+    =/  groups=(unit tx-outputs:utils)  (group-tx-outputs:utils spends.transaction)
+    ?~  groups
+      ~|('Missing seeds or conflicting note-data on a merged transaction output.' !!)
+    ?.  (tx-output-metadata-valid:utils u.groups outputs.metadata.transaction)
+      ~|('Output metadata does not match committed transaction outputs.' !!)
     =/  lock-roots-to-watch=(z-set:zo [hash:transact (unit lock:transact)])
       (gather-watch-roots orders)
-    [transaction lock-roots-to-watch]
+    [transaction lock-roots-to-watch u.groups]
   ::
   ++  parse-create-tx-names
     |=  raw-names=(list [first=@t last=@t])
@@ -1719,14 +1736,22 @@
     ^-  @t
     (crip "./txs/{(trip name.tx-ser)}.tx")
   ::
+  ++  jam-transaction-file
+    |=  tx=transaction:wt
+    ^-  @
+    =/  encoded=@  (jam tx)
+    ?:  (gth (met 3 encoded) max-tx-file-bytes:utils)
+      ~|('Transaction exceeds the wallet file byte limit.' !!)
+    encoded
+  ::
   ++  transaction-write-files
     |=  [tx-ser=transaction:wt save-raw-tx=?]
     ^-  (list [path=@t contents=@])
-    =/  =raw-tx:v1:transact  (new:raw-tx:v1:transact spends.tx-ser)
-    =/  transaction-jam=@  (jam tx-ser)
+    =/  transaction-jam=@  (jam-transaction-file tx-ser)
     =/  tx-path=@t  (transaction-file-path tx-ser)
     ?.  save-raw-tx
       ~[[tx-path transaction-jam]]
+    =/  =raw-tx:v1:transact  (new:raw-tx:v1:transact spends.tx-ser)
     =/  hashable-path=@t
       %-  crip
       "./txs-debug/{(trip name.tx-ser)}-hashable.jam"
@@ -1739,28 +1764,17 @@
     ==
   ::
   ++  save-transaction
-    |=  [tx-ser=transaction:wt save-raw-tx=?]
+    |=  [tx-ser=transaction:wt groups=tx-outputs:utils save-raw-tx=?]
     ^-  (list effect:wt)
-    =/  =raw-tx:v1:transact  (new:raw-tx:v1:transact spends.tx-ser)
-    =/  =tx:v1:transact  (new:tx:v1:transact raw-tx height.balance.state)
-    =/  =witness-data:wt  witness-data.tx-ser
     =/  fees=@  (roll-fees:spends:v1:transact spends.tx-ser)
     =/  tx-path=@t  (transaction-file-path tx-ser)
-    =/  markdown-text=@t
-      %:  transaction:v1:display:utils
-          name.tx-ser
-          outputs.tx
-          fees
-          metadata.tx-ser
-          get-note:v
-          `witness-data
-      ==
+    =/  markdown-text=@t  (render-transaction tx-ser groups fees %.y)
     %-  (debug "saving transaction to {<tx-path>}")
     =/  files=(list [path=@t contents=@])
       (transaction-write-files tx-ser save-raw-tx)
     =/  write-effect=effect:wt
       ?.  save-raw-tx
-        [%file %write tx-path (jam tx-ser)]
+        [%file %write (head files)]
       [%file %batch-write files]
     =.  markdown-text
       ;:  (cury cat 3)
@@ -2154,7 +2168,6 @@
     |=  =cause:wt
     ?>  ?=(%sign-multisig-tx -.cause)
     |^
-    %-  (debug "sign-multisig-tx: {<name.dat.cause>}")
     ?~  active-master.state
       :_  state
       :~  :-  %markdown
@@ -2165,63 +2178,32 @@
           [%exit 1]
       ==
     =/  =transaction:wt  dat.cause
+    =/  checked  (check-transaction:utils transaction get-note:v %.y)
+    ?:  ?=(%| -.checked)
+      (reject-transaction reason.checked)
     =/  =witness-data:wt  witness-data.transaction
-    ?>  ?&  ?=(%1 -.witness-data)
+    ?.  ?&  ?=(%1 -.witness-data)
             ?=(%1 -.inputs.metadata.transaction)
         ==
+      (reject-transaction 'Co-signing requires v1 multisig spends.')
     =/  =spends:v1:transact  spends.transaction
-    ::  Verify multisig scope invariants before signing:
-    ::  every spend must be v1 with matching input metadata and LockMerkleProof,
-    ::  a multisig PKH threshold (m >= 2), and one shared input lock first-name.
-    =/  spend-entries=(list [name=nname:transact =spend:v1:transact])
-      ~(tap z-by:zo spends)
-    ?~  spend-entries
-      :_  state
-      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
-          [%exit 1]
-      ==
-    ?:  ?|  !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.inputs.metadata.transaction))
-            !=(~(wyt z-by:zo spends) ~(wyt z-by:zo p.witness-data))
-        ==
-      :_  state
-      :~  [%markdown '\0a## Error signing multisig\0a- Invalid or mismatched spend/metadata/witness input set.']
-          [%exit 1]
-      ==
-    =/  first-lock-name=hash:transact  -.name.i.spend-entries
-    =/  scope-valid=?
-      %+  levy  `(list [name=nname:transact =spend:v1:transact])`spend-entries
-      |=  [name=nname:transact =spend:v1:transact]
-      ?.  ?=(%1 -.spend)
-        %.n
-      ?.  =(-.name first-lock-name)
-        %.n
-      =/  meta-sc=(unit spend-condition:transact)
-        (~(get z-by:zo p.inputs.metadata.transaction) name)
-      =/  wd-entry=(unit witness:transact)
-        (~(get z-by:zo p.witness-data) name)
-      ?~  meta-sc  %.n
-      ?~  wd-entry  %.n
-      =/  lmp=lock-merkle-proof:v1:transact  lmp.witness.+.spend
-      =/  lmp-sc=spend-condition:transact
-        ?:  ?=([%full * * *] lmp)
-          =+  [ver sc ax mp]=lmp
-          sc
-        =+  [sc ax mp]=lmp
-        sc
-      ?&  =(lmp lmp.u.wd-entry)
-          =(u.meta-sc lmp-sc)
-          (check:lock-merkle-proof:v1:transact lmp -.name)
-          %+  lien  u.meta-sc
-          |=  lp=lock-primitive:transact
-          ?.  ?=(%pkh -.lp)
-            %.n
-          (gte m.+.lp 2)
-      ==
-    ?.  scope-valid
-      :_  state
-      :~  [%markdown '\0a## Error signing multisig\0a- Refusing to co-sign: all inputs must share one multisig (m >= 2) lock matching their LockMerkleProof.']
-          [%exit 1]
-      ==
+    ::  Proofs and witness data are bound above. Retain co-signing's narrower
+    ::  scope: every input must use the same multisig first-name.
+    =/  first-lock-name=hash:transact
+      ?>  ?=(^ spends)
+      -.-.n.spends
+    =/  initial=(unit (z-map:zo nname:transact pkh:v1:transact))  `~
+    =/  pkh-lps=(unit (z-map:zo nname:transact pkh:v1:transact))
+      %-  ~(rep z-by:zo p.inputs.metadata.transaction)
+      |=  [[nn=nname:transact sc=spend-condition:transact] acc=_initial]
+      ?~  acc  ~
+      ?.  =(-.nn first-lock-name)  ~
+      =/  pkh=(unit pkh:v1:transact)  (cosign-pkh sc)
+      ?~  pkh  ~
+      ?.  (gte m.u.pkh 2)  ~
+      `(~(put z-by:zo u.acc) nn u.pkh)
+    ?~  pkh-lps
+      (reject-transaction 'Refusing to co-sign: all inputs must share one multisig (m >= 2) lock.')
     ::  get sign-keys from wallet
     ::  if sign-keys is not provided, use master key
     =/  sign-keys=(list schnorr-seckey:transact)
@@ -2239,19 +2221,8 @@
       %-  from-sk:schnorr-pubkey:transact
       (to-atom:schnorr-seckey:transact sk)
     ::
-    ::  we assume that there is at most one pkh in a single-spend condition
-    =/  pkh-lps=(z-map:zo nname:transact pkh:v1:transact)
-      %-  ~(rep z-by:zo p.inputs.metadata.transaction)
-      |=  $:  [k=nname:transact v=spend-condition:transact]
-              acc=(z-map:zo nname:transact pkh:v1:transact)
-          ==
-      ?~  v
-        acc
-      ?:  ?=(%pkh -.i.v)
-        (~(put z-by:zo acc) k +.i.v)
-      $(v t.v)
     =/  not-required=(z-set:zo hash:transact)
-      %-  ~(rep z-by:zo pkh-lps)
+      %-  ~(rep z-by:zo u.pkh-lps)
       |=  $:  [k=* =pkh:v1:transact]
               acc=(z-set:zo hash:transact)
           ==
@@ -2287,9 +2258,9 @@
       ?>  ?=(%1 -.spend)
       =+  sig-hash=(sig-hash:spend-1:v1:transact +.spend)
       =+  curr-witness=(~(got z-by:zo p.witness-data) name)
-      =+  curr-pkh=(~(got z-by:zo pkh-lps) name)
+      =+  curr-pkh=(~(got z-by:zo u.pkh-lps) name)
       =+  num-signed=~(wyt z-by:zo pkh.curr-witness)
-      ?:  =(m.curr-pkh num-signed)
+      ?:  (gte num-signed m.curr-pkh)
         ~|  ^-  @t
             ;:  (cury cat 3)
                 'No more signatures are required to spend note: '
@@ -2314,13 +2285,28 @@
       (sign:witness:transact acc sk sig-hash)
     (save-signed-transaction transaction(witness-data witness-data) sign-keys)
     ::
+    ++  cosign-pkh
+      |=  sc=spend-condition:transact
+      ^-  (unit pkh:v1:transact)
+      =|  policy=(unit pkh:v1:transact)
+      |-
+      ?~  sc  policy
+      ?.  ?=(%pkh -.i.sc)  $(sc t.sc)
+      =/  pkh=pkh:v1:transact  +.i.sc
+      ?~  policy  $(sc t.sc, policy `pkh)
+      ::  Each PKH predicate checks the same witness signature map.
+      ?.  =(m.u.policy m.pkh)  ~
+      =/  allowed=(z-set:zo hash:transact)  (~(int z-in:zo h.u.policy) h.pkh)
+      ?.  (gte ~(wyt z-in:zo allowed) m.pkh)  ~
+      $(sc t.sc, policy `[m.pkh allowed])
+    ::
     ++  save-signed-transaction
       |=  [=transaction:wt sign-keys=(list schnorr-seckey:transact)]
       ^-  [(list effect:wt) state:wt]
-      =/  transaction-jam  (jam transaction)
-      =/  path=@t
-        %-  crip
-        "./txs/{(trip name.transaction)}.tx"
+      ?.  (tx-shape-within-limits:utils transaction)
+        (reject-transaction 'Transaction exceeds wallet file limits.')
+      =/  transaction-jam=@  (jam-transaction-file transaction)
+      =/  path=@t  (transaction-file-path transaction)
       %-  (debug "saving signed transaction to {<path>}")
       =/  =witness-data:wt  witness-data.transaction
       ?>  ?=(%1 -.witness-data)
@@ -2348,70 +2334,11 @@
         {(trip (witness-data:v1:display:utils witness-data))}
 
         """
-      =/  =effect:wt  [%file %write path transaction-jam]
       :_  state
       :~  [%file %write path transaction-jam]
           [%markdown markdown-text]
           [%exit 0]
       ==
     --
-  ::
-  ::++  do-show-multisig-tx
-  ::  |=  =cause:wt
-  ::  ?>  ?=(%show-multisig-tx -.cause)
-  ::  %-  (debug "show-multisig-tx: {<name.dat.cause>}")
-  ::  =/  =transaction:wt  dat.cause
-  ::  =/  =spends:transact  spends.transaction
-  ::  =/  metadata=metadata:wt  metadata.transaction
-  ::  =/  fees=@  (roll-fees:spends:v1:transact spends)
-  ::  =/  =raw-tx:v1:transact  (new:raw-tx:v1:transact spends)
-  ::  =/  =tx:v1:transact  (new:tx:v1:transact raw-tx height.balance.state)
-  ::  ::  count signatures
-  ::  =/  sig-count=@ud
-  ::    %+  roll  ~(val z-by:zo spends)
-  ::    |=  [spend=spend:v1:transact count=@ud]
-  ::    ?-    -.spend
-  ::        %0  count
-  ::        %1
-  ::      =/  sigs=(list *)  ~(tap z-in:zo pkh.witness.spend)
-  ::      (add count (lent sigs))
-  ::    ==
-  ::  ::  extract required m from lock (if possible)
-  ::  =/  required-m=(unit @ud)
-  ::    =/  first-spend=(unit [name=nname:transact spend=spend:v1:transact])
-  ::      %-  mole
-  ::      |.((head ~(tap z-by:zo spends)))
-  ::    ?~  first-spend  ~
-  ::    ?-    -.spend.u.first-spend
-  ::        %0  ~
-  ::        %1
-  ::      =/  first-seed=(unit seed:v1:transact)
-  ::        %-  mole
-  ::        |.
-  ::        (head ~(tap z-in:zo seeds.spend.u.first-spend))
-  ::      ?~  first-seed  ~
-  ::      ::  would need to decode lock from lock-root to get m
-  ::      ::  for now just show ~
-  ::      ~
-  ::    ==
-  ::  =/  markdown-text=@t
-  ::    %-  crip
-  ::    """
-  ::    # Multisig Transaction Details
-
-  ::    Transaction: {(trip name.transaction)}
-  ::    Total signatures: {<sig-count>}
-  ::    {?~(required-m "" "Required signatures: {<u.required-m>}\0a")}
-  ::    Fee: {(trip (format-ui:common:display:utils fees))} nicks
-
-  ::    ## Outputs
-
-  ::    {(trip (transaction:v1:display:utils name.transaction outputs.tx fees metadata.transaction))}
-  ::    """
-  ::  :_  state
-  ::  :~  [%markdown markdown-text]
-  ::      [%exit 0]
-  ::  ==
-  ::::
   --  ::+poke
 --

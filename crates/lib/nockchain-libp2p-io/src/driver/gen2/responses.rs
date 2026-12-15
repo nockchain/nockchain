@@ -1,197 +1,158 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
+use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use tracing::trace;
 
 use crate::driver::gen2::*;
 use crate::messages::{
-    BundledBlockWithTxs, EnvelopeKind, NockchainDataRequest, NockchainFact, NockchainRequest,
-    ResponseEnvelope,
+    BundledTxEnvelope, EnvelopeKind, NockchainDataRequest, NockchainFact, NockchainRequest,
+    ResponseEnvelope, NETWORK_CUE_MAX_NODES,
 };
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{BlockSource, OutboundRequestContext, P2PState};
 use crate::traffic_cop;
 
-/// Decompose a bundle envelope (`kind == HeardBlockWithTxs`) into its
-/// constituent block + tx facts, route each through `route_response_fact` in
-/// page-declared order, and record source hints for any tx-id the responder
-/// listed as unincluded.
-///
-/// Kind/id consistency is checked against the decoded inner facts; a block-id
-/// or tx-id that doesn't match the envelope metadata is surfaced as an error
-/// so the caller can mark the item for retry rather than silently accepting
-/// a crafted mismatch.
-async fn route_bundle_envelope_with_source_with_dispatcher(
-    peer: PeerId,
-    envelope: &ResponseEnvelope,
-    block_fact: NockchainFact,
-    traffic: &traffic_cop::TrafficCop,
-    metrics: &Arc<NockchainP2PMetrics>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    swarm_actions: &mut SwarmActionDispatcher<'_>,
-    block_source: BlockSource,
-) -> Result<(), NockAppError> {
-    envelope.validate()?;
-    if envelope.kind != EnvelopeKind::HeardBlockWithTxs {
-        return Err(NockAppError::OtherError(String::from(
-            "route_bundle_envelope called with non-bundle envelope",
-        )));
-    }
+// An individual bundle has the same allowance as a fact; a range may draw
+// from the larger batch pool, which is shared across all result items.
+pub(super) const BATCH_RESPONSE_CUE_MAX_NODES: usize = NETWORK_CUE_MAX_NODES * 4;
 
-    // Check the decoded block up front, but route the txs first below.
-    // If we poke the block first, the kernel processes it before the
-    // bundled txs reach mempool (dumbnet/inner.hoon:706-717),
-    // notices the referenced txs are missing, and emits
-    // `%request %raw-tx %by-id` effects, which the driver turns into fresh
-    // Gen2 tx requests that immediately duplicate every bundled tx on the
-    // wire. Routing txs ahead of the block keeps the kernel's mempool
-    // populated before it evaluates the block, so no redundant tx requests
-    // get generated and the bundle's whole point (one round-trip per block)
-    // holds. Verified via `missing_txs` recovery-event count dropping from
-    // ~47 to ~2 per sync with the reorder.
-    match &block_fact {
-        NockchainFact::HeardBlock(decoded_id, _) => {
-            if envelope.block_id.as_deref() != Some(decoded_id.as_str()) {
-                return Err(NockAppError::OtherError(format!(
-                    "bundle envelope block_id {:?} did not match decoded fact {}",
-                    envelope.block_id, decoded_id
-                )));
+pub(super) fn response_item_cue_budget(kind: EnvelopeKind, batch_remaining: usize) -> usize {
+    match kind {
+        EnvelopeKind::HeardBlockRangeWithTxs => batch_remaining,
+        _ => batch_remaining.min(NETWORK_CUE_MAX_NODES),
+    }
+}
+
+pub(crate) enum ValidatedResponse<'a> {
+    Fact(NockchainFact),
+    Bundle(ValidatedBundle<'a>),
+    Range(Vec<ValidatedBundle<'a>>),
+}
+
+pub(crate) struct ValidatedBundle<'a> {
+    pub(super) block_fact: NockchainFact,
+    height: u64,
+    tx_envelopes: &'a [BundledTxEnvelope],
+    unincluded_tx_ids: &'a [String],
+}
+
+impl ValidatedResponse<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route(
+        self,
+        peer: PeerId,
+        traffic: &traffic_cop::TrafficCop,
+        metrics: &Arc<NockchainP2PMetrics>,
+        driver_state: &Arc<Mutex<P2PState>>,
+        swarm_actions: &mut SwarmActionDispatcher<'_>,
+        remaining_nodes: &mut usize,
+        fallback_height: &mut Option<u64>,
+    ) -> Result<(), NockAppError> {
+        match self {
+            Self::Fact(fact) => {
+                route_response_fact_with_dispatcher(
+                    peer, fact, traffic, metrics, driver_state, swarm_actions,
+                )
+                .await
+            }
+            Self::Bundle(bundle) => {
+                bundle
+                    .route(
+                        peer,
+                        traffic,
+                        metrics,
+                        driver_state,
+                        swarm_actions,
+                        BlockSource::Gossip,
+                        remaining_nodes,
+                    )
+                    .await
+            }
+            Self::Range(blocks) => {
+                for bundle in blocks {
+                    *fallback_height = Some(bundle.height);
+                    bundle
+                        .route(
+                            peer,
+                            traffic,
+                            metrics,
+                            driver_state,
+                            swarm_actions,
+                            BlockSource::Prefetch,
+                            remaining_nodes,
+                        )
+                        .await?;
+                }
+                Ok(())
             }
         }
-        _ => {
-            return Err(NockAppError::OtherError(String::from(
-                "bundle envelope message did not decode as heard-block",
-            )));
-        }
     }
+}
 
-    let tx_envelopes = envelope.tx_envelopes.as_ref().ok_or_else(|| {
-        NockAppError::OtherError(String::from(
-            "bundle envelope missing tx_envelopes during routing",
-        ))
-    })?;
-    for bundled in tx_envelopes {
-        let tx_fact = response_fact_from_result_message(&bundled.message)?;
-        match &tx_fact {
-            NockchainFact::HeardTx(decoded_id, _) => {
-                if decoded_id != &bundled.tx_id {
+impl ValidatedBundle<'_> {
+    #[allow(clippy::too_many_arguments)]
+    async fn route(
+        self,
+        peer: PeerId,
+        traffic: &traffic_cop::TrafficCop,
+        metrics: &Arc<NockchainP2PMetrics>,
+        driver_state: &Arc<Mutex<P2PState>>,
+        swarm_actions: &mut SwarmActionDispatcher<'_>,
+        block_source: BlockSource,
+        remaining_nodes: &mut usize,
+    ) -> Result<(), NockAppError> {
+        // Stream txs rather than retaining every decoded slab. They must
+        // reach the kernel before the block, or it will request them again.
+        for bundled in self.tx_envelopes {
+            let tx_fact =
+                NockchainFact::from_message_bytes_with_budget(&bundled.message, remaining_nodes)?;
+            match &tx_fact {
+                NockchainFact::HeardTx(decoded_id, _) if decoded_id == &bundled.tx_id => {}
+                _ => {
                     return Err(NockAppError::OtherError(format!(
-                        "bundled tx envelope tx-id {} did not match decoded heard-tx {}",
-                        bundled.tx_id, decoded_id
+                        "bundled tx envelope id {} did not match decoded heard-tx",
+                        bundled.tx_id
                     )));
                 }
             }
-            _ => {
-                return Err(NockAppError::OtherError(format!(
-                    "bundled tx envelope {} did not decode as heard-tx",
-                    bundled.tx_id
-                )));
-            }
+            route_response_fact_with_dispatcher(
+                peer, tx_fact, traffic, metrics, driver_state, swarm_actions,
+            )
+            .await?;
         }
-        route_response_fact_with_dispatcher(
-            peer, tx_fact, traffic, metrics, driver_state, swarm_actions,
+
+        route_response_fact_with_source_with_dispatcher(
+            peer, self.block_fact, traffic, metrics, driver_state, swarm_actions, block_source,
         )
         .await?;
-    }
 
-    route_response_fact_with_source_with_dispatcher(
-        peer, block_fact, traffic, metrics, driver_state, swarm_actions, block_source,
-    )
-    .await?;
-
-    if let Some(unincluded) = envelope.unincluded_tx_ids.as_ref() {
-        if !unincluded.is_empty() {
-            let mut state_guard = driver_state.lock().await;
-            state_guard.track_tx_ids_and_peer(unincluded.iter().cloned(), peer);
+        if !self.unincluded_tx_ids.is_empty() {
+            driver_state
+                .lock()
+                .await
+                .track_tx_ids_and_peer(self.unincluded_tx_ids.iter().cloned(), peer);
             trace!(
                 peer = %peer,
-                unincluded_count = unincluded.len(),
+                unincluded_count = self.unincluded_tx_ids.len(),
                 "Recorded source hints for bundle remainder"
             );
         }
+        Ok(())
     }
-
-    Ok(())
-}
-
-pub(crate) async fn route_bundle_envelope(
-    peer: PeerId,
-    envelope: &ResponseEnvelope,
-    block_fact: NockchainFact,
-    traffic: &traffic_cop::TrafficCop,
-    metrics: &Arc<NockchainP2PMetrics>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    swarm_tx: &mpsc::Sender<SwarmAction>,
-) -> Result<(), NockAppError> {
-    let mut swarm_actions = SwarmActionDispatcher::Channel(swarm_tx);
-    route_bundle_envelope_with_source_with_dispatcher(
-        peer,
-        envelope,
-        block_fact,
-        traffic,
-        metrics,
-        driver_state,
-        &mut swarm_actions,
-        BlockSource::Gossip,
-    )
-    .await
-}
-
-/// Decompose a `HeardBlockRangeWithTxs` envelope into its constituent
-/// per-block bundles and route each as a prefetch. Each
-/// bundle becomes a synthetic `HeardBlockWithTxs` envelope so the existing
-/// txs-before-block ordering and unincluded-tx queueing apply unchanged.
-/// Phase 3 of catch-up prefetch.
-pub(crate) async fn route_block_range_envelope_with_dispatcher(
-    peer: PeerId,
-    envelope: &ResponseEnvelope,
-    traffic: &traffic_cop::TrafficCop,
-    metrics: &Arc<NockchainP2PMetrics>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    swarm_actions: &mut SwarmActionDispatcher<'_>,
-) -> Result<(), NockAppError> {
-    envelope.validate()?;
-    if envelope.kind != EnvelopeKind::HeardBlockRangeWithTxs {
-        return Err(NockAppError::OtherError(String::from(
-            "route_block_range_envelope called with non-range envelope",
-        )));
-    }
-    let blocks = envelope.range_blocks.as_ref().ok_or_else(|| {
-        NockAppError::OtherError(String::from(
-            "range envelope missing range_blocks during routing",
-        ))
-    })?;
-    for block in blocks {
-        let block_fact = response_fact_from_result_message(&block.block_message)?;
-        let inner = ResponseEnvelope::heard_block_with_txs(
-            block.block_id.clone(),
-            block.block_message.as_ref(),
-            block.tx_envelopes.clone(),
-            block.unincluded_tx_ids.clone(),
-        );
-        route_bundle_envelope_with_source_with_dispatcher(
-            peer,
-            &inner,
-            block_fact,
-            traffic,
-            metrics,
-            driver_state,
-            swarm_actions,
-            BlockSource::Prefetch,
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 pub(crate) fn response_envelope_from_result_message(
     message: &[u8],
 ) -> Result<ResponseEnvelope, NockAppError> {
-    let fact = response_fact_from_result_message(message)?;
+    // This jam is from a local kernel scry, not a peer's response.
+    let mut slab = NounSlab::new();
+    let mut remaining_nodes = NETWORK_CUE_MAX_NODES;
+    slab.cue_into_with_node_budget(message, &mut remaining_nodes, usize::MAX)?;
+    let fact = NockchainFact::from_owned_noun_slab(slab)?;
     let envelope = match fact {
         NockchainFact::HeardBlock(block_id, _) => ResponseEnvelope::heard_block(block_id, message),
         NockchainFact::HeardTx(tx_id, _) => ResponseEnvelope::heard_tx(tx_id, message),
@@ -200,16 +161,15 @@ pub(crate) fn response_envelope_from_result_message(
     envelope.validate()?;
     Ok(envelope)
 }
+
+#[cfg(test)]
 pub(crate) fn response_fact_from_result_message(
     message: &[u8],
 ) -> Result<NockchainFact, NockAppError> {
     NockchainFact::from_message_bytes(message)
 }
 
-pub(crate) fn response_envelope_matches_fact(
-    envelope: &ResponseEnvelope,
-    fact: &NockchainFact,
-) -> bool {
+fn response_envelope_matches_fact(envelope: &ResponseEnvelope, fact: &NockchainFact) -> bool {
     match fact {
         NockchainFact::HeardBlock(block_id, _) => {
             envelope.kind == EnvelopeKind::HeardBlock
@@ -228,11 +188,21 @@ pub(crate) fn response_envelope_matches_fact(
         }
     }
 }
+
+#[cfg(test)]
 pub(crate) fn response_fact_from_envelope(
     envelope: &ResponseEnvelope,
 ) -> Result<NockchainFact, NockAppError> {
     envelope.validate()?;
-    let fact = response_fact_from_result_message(&envelope.message)?;
+    let mut remaining_nodes = NETWORK_CUE_MAX_NODES;
+    decode_matching_fact(envelope, &mut remaining_nodes)
+}
+
+fn decode_matching_fact(
+    envelope: &ResponseEnvelope,
+    remaining_nodes: &mut usize,
+) -> Result<NockchainFact, NockAppError> {
+    let fact = NockchainFact::from_message_bytes_with_budget(&envelope.message, remaining_nodes)?;
     if !response_envelope_matches_fact(envelope, &fact) {
         return Err(NockAppError::OtherError(String::from(
             "response envelope metadata did not match payload",
@@ -241,7 +211,7 @@ pub(crate) fn response_fact_from_envelope(
     Ok(fact)
 }
 
-pub(crate) fn validate_response_fact_for_request(
+fn validate_response_fact_for_request(
     request: &NockchainDataRequest,
     fact: &NockchainFact,
 ) -> Result<(), NockAppError> {
@@ -285,13 +255,22 @@ fn response_kind_mismatch(request: &NockchainDataRequest) -> NockAppError {
     ))
 }
 
-/// Return the timed, validated fact for a singleton. A range is validated in
-/// full, but its decoded slabs are dropped one at a time before dispatch.
 pub(crate) fn validate_response_envelope_for_request(
     request: &NockchainDataRequest,
     envelope: &ResponseEnvelope,
-) -> Result<Option<(NockchainFact, Duration)>, NockAppError> {
+) -> Result<(), NockAppError> {
     envelope.validate()?;
+    let mut remaining_nodes = response_item_cue_budget(envelope.kind, BATCH_RESPONSE_CUE_MAX_NODES);
+    decode_response_envelope_for_request(request, envelope, &mut remaining_nodes).map(|_| ())
+}
+
+/// Decode and match an envelope whose container shape has already been
+/// validated. Retain block facts so height validation and routing share a cue.
+pub(crate) fn decode_response_envelope_for_request<'a>(
+    request: &NockchainDataRequest,
+    envelope: &'a ResponseEnvelope,
+    remaining_nodes: &mut usize,
+) -> Result<ValidatedResponse<'a>, NockAppError> {
     let expected_kind = expected_envelope_kind(request);
     if envelope.kind != expected_kind {
         return Err(NockAppError::OtherError(format!(
@@ -301,28 +280,57 @@ pub(crate) fn validate_response_envelope_for_request(
     }
 
     match request {
-        NockchainDataRequest::BlockByHeight(height)
-        | NockchainDataRequest::BlockWithTxsByHeight(height) => {
-            validate_block_envelope_height(envelope, *height).map(Some)
+        NockchainDataRequest::BlockWithTxsByHeight(height) => {
+            Ok(ValidatedResponse::Bundle(decode_bundle_block(
+                envelope.block_id.as_deref().ok_or_else(|| {
+                    NockAppError::OtherError(String::from(
+                        "heard-block-with-txs envelope missing block_id",
+                    ))
+                })?,
+                &envelope.message,
+                envelope.tx_envelopes.as_deref().ok_or_else(|| {
+                    NockAppError::OtherError(String::from(
+                        "heard-block-with-txs envelope missing tx_envelopes",
+                    ))
+                })?,
+                envelope.unincluded_tx_ids.as_deref().ok_or_else(|| {
+                    NockAppError::OtherError(String::from(
+                        "heard-block-with-txs envelope missing unincluded_tx_ids",
+                    ))
+                })?,
+                *height,
+                remaining_nodes,
+            )?))
         }
         NockchainDataRequest::BlockRangeWithTxs { start_height, len } => {
-            validate_range_envelope_for_request(envelope, *start_height, *len)?;
-            Ok(None)
+            let blocks = envelope.range_blocks.as_deref().ok_or_else(|| {
+                NockAppError::OtherError(String::from(
+                    "heard-block-range-with-txs envelope missing range_blocks",
+                ))
+            })?;
+            if blocks.len() > usize::from(*len) {
+                return Err(NockAppError::OtherError(format!(
+                    "range response length {} exceeded requested length {len}",
+                    blocks.len(),
+                )));
+            }
+            let mut validated = Vec::with_capacity(blocks.len());
+            for (offset, block) in blocks.iter().enumerate() {
+                // The validated wire list contains at most u8::MAX blocks.
+                let height = start_height.checked_add(offset as u64).ok_or_else(|| {
+                    NockAppError::OtherError(String::from("range response height overflowed"))
+                })?;
+                validated.push(decode_bundle_block(
+                    &block.block_id, &block.block_message, &block.tx_envelopes,
+                    &block.unincluded_tx_ids, height, remaining_nodes,
+                )?);
+            }
+            Ok(ValidatedResponse::Range(validated))
         }
-        NockchainDataRequest::RawTransactionById(expected_tx_id, _)
-            if envelope.tx_id.as_deref() != Some(expected_tx_id.as_str()) =>
-        {
-            Err(NockAppError::OtherError(format!(
-                "heard-tx response id {:?} did not match requested tx {}",
-                envelope.tx_id, expected_tx_id
-            )))
-        }
-        NockchainDataRequest::RawTransactionById(..) | NockchainDataRequest::EldersById(..) => {
-            let started = Instant::now();
-            let fact = response_fact_from_envelope(envelope)?;
-            let elapsed = started.elapsed();
+        _ => {
+            let fact = decode_matching_fact(envelope, remaining_nodes)?;
             validate_response_fact_for_request(request, &fact)?;
-            Ok(Some((fact, elapsed)))
+            Ok(ValidatedResponse::Fact(fact))
         }
     }
 }
@@ -337,84 +345,57 @@ fn expected_envelope_kind(request: &NockchainDataRequest) -> EnvelopeKind {
     }
 }
 
-fn validate_block_envelope_height(
-    envelope: &ResponseEnvelope,
-    expected_height: u64,
-) -> Result<(NockchainFact, Duration), NockAppError> {
-    let started = Instant::now();
-    let fact = response_fact_from_result_message(&envelope.message)?;
-    let elapsed = started.elapsed();
-    let NockchainFact::HeardBlock(decoded_block_id, fact_poke) = &fact else {
+fn decode_bundle_block<'a>(
+    block_id: &str,
+    message: &[u8],
+    tx_envelopes: &'a [BundledTxEnvelope],
+    unincluded_tx_ids: &'a [String],
+    height: u64,
+    remaining_nodes: &mut usize,
+) -> Result<ValidatedBundle<'a>, NockAppError> {
+    let block_fact = NockchainFact::from_message_bytes_with_budget(message, remaining_nodes)?;
+    let NockchainFact::HeardBlock(decoded_id, fact_poke) = &block_fact else {
         return Err(NockAppError::OtherError(String::from(
-            "block response envelope did not decode as heard-block",
+            "bundle block message did not decode as heard-block",
         )));
     };
-    if envelope.block_id.as_deref() != Some(decoded_block_id.as_str()) {
+    if decoded_id != block_id {
         return Err(NockAppError::OtherError(format!(
-            "block response id {:?} did not match decoded block id {}",
-            envelope.block_id, decoded_block_id
+            "bundle block id {block_id} did not match decoded block id {decoded_id}",
         )));
     }
     let actual_height = heard_block_height_from_fact_poke(fact_poke)?;
-    if actual_height != expected_height {
+    if actual_height != height {
         return Err(NockAppError::OtherError(format!(
-            "block response height {actual_height} did not match requested height {expected_height}",
+            "bundle block height {actual_height} did not match expected height {height}",
         )));
     }
-    Ok((fact, elapsed))
-}
-
-fn validate_range_envelope_for_request(
-    envelope: &ResponseEnvelope,
-    start_height: u64,
-    requested_len: u8,
-) -> Result<(), NockAppError> {
-    let blocks = envelope.range_blocks.as_ref().ok_or_else(|| {
-        NockAppError::OtherError(String::from("range envelope missing range_blocks"))
-    })?;
-    if blocks.len() > usize::from(requested_len) {
-        return Err(NockAppError::OtherError(format!(
-            "range response length {} exceeded requested length {}",
-            blocks.len(),
-            requested_len
-        )));
+    if !tx_envelopes.is_empty() || !unincluded_tx_ids.is_empty() {
+        let committed_tx_ids: BTreeSet<String> = heard_block_tx_ids_from_fact_poke(fact_poke)?
+            .into_iter()
+            .collect();
+        for bundled in tx_envelopes {
+            if !committed_tx_ids.contains(&bundled.tx_id) {
+                return Err(NockAppError::OtherError(format!(
+                    "bundled tx_id {} is not committed in block {block_id}",
+                    bundled.tx_id
+                )));
+            }
+        }
+        for tx_id in unincluded_tx_ids {
+            if !committed_tx_ids.contains(tx_id) {
+                return Err(NockAppError::OtherError(format!(
+                    "unincluded tx_id {tx_id} is not committed in block {block_id}"
+                )));
+            }
+        }
     }
-    for (offset, block) in blocks.iter().enumerate() {
-        let offset = u64::try_from(offset).map_err(|_| {
-            NockAppError::OtherError(String::from("range response offset exceeded u64"))
-        })?;
-        let expected_height = start_height.checked_add(offset).ok_or_else(|| {
-            NockAppError::OtherError(String::from("range response height overflowed"))
-        })?;
-        validate_bundled_block_for_height(block, expected_height)?;
-    }
-    Ok(())
-}
-
-fn validate_bundled_block_for_height(
-    block: &BundledBlockWithTxs,
-    expected_height: u64,
-) -> Result<(), NockAppError> {
-    let fact = response_fact_from_result_message(&block.block_message)?;
-    let NockchainFact::HeardBlock(decoded_block_id, fact_poke) = fact else {
-        return Err(NockAppError::OtherError(format!(
-            "range block {} did not decode as heard-block",
-            block.block_id
-        )));
-    };
-    if decoded_block_id != block.block_id {
-        return Err(NockAppError::OtherError(format!(
-            "range block id {} did not match decoded block id {}",
-            block.block_id, decoded_block_id
-        )));
-    }
-    let actual_height = heard_block_height_from_fact_poke(&fact_poke)?;
-    if actual_height != expected_height {
-        return Err(NockAppError::OtherError(format!(
-            "range block height {actual_height} did not match expected height {expected_height}",
-        )));
-    }
-    Ok(())
+    Ok(ValidatedBundle {
+        block_fact,
+        height,
+        tx_envelopes,
+        unincluded_tx_ids,
+    })
 }
 
 pub(crate) fn response_fact_trace_summary(response: &NockchainFact) -> String {

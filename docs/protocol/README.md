@@ -13,6 +13,10 @@ changes must be version-gated and reflected in this index. See the
 - Pearl merge-mining clarification in Logos: transaction-bearing Pearl blocks admit coinbase Merkle paths of up to 32 siblings; see its transaction commitment and compatibility sections before rollout.
 - Coordinated node, kernel, Rust verifier, miner, and wallet deployment: [operator guidance](../AI_POW_CUTOVER.md), including setup retention, recovery, and restricted mining access. Existing bridge withdrawals remain disabled.
 
+## Deployed Smart Contract Compatibility
+
+Off-chain bridge components must remain bit-for-bit compatible with deployed Base mainnet contracts (`MessageInbox.sol` and `Nock.sol`), including deposit hash preimages, ECDSA signature canonicality (`s > 0 && s <= SECP256K1_HALF_N`, `v in {27, 28}`), and ABI/event schemas. Do not change mainnet smart-contract compatibility without an explicit coordinated upgrade ceremony, cutover/activation procedure, and explicit signoff from Nock Community Co.
+
 ## Upgrade Index
 
 Legend:

@@ -723,7 +723,8 @@ mod tests {
         // must produce the same final state as the static wrapper
         // applied to the corresponding u64 buffer.
         let perm = Tip5Perm;
-        let initial_u64: [u64; 16] = std::array::from_fn(|i| (i as u64) * 0xdeadbeef_0badf00d);
+        let initial_u64: [u64; 16] =
+            std::array::from_fn(|i| (i as u64).wrapping_mul(0xdeadbeef_0badf00d));
         let initial_gl = from_u64s(&initial_u64);
 
         let mut via_trait = initial_gl;

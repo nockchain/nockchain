@@ -3,10 +3,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use libp2p::{request_response, PeerId};
+use nockapp::noun::slab::CueError;
 use nockapp::NockAppError;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, trace, warn};
 
+use super::responses::{
+    decode_response_envelope_for_request, response_item_cue_budget, ValidatedResponse,
+};
 use crate::driver::gen2::*;
 use crate::driver::{
     record_local_peer_abuse, LocalPeerAbuseAddress, LocalPeerAbuseKind, LocalPeerAbuseSeverity,
@@ -14,15 +18,16 @@ use crate::driver::{
 };
 use crate::ip_block::PeerExclusions;
 use crate::messages::{
-    block_by_height_message, BatchResultItem, BatchResultStatus, EnvelopeKind,
+    block_by_height_message, is_local_cue_limit, BatchResultItem, BatchResultStatus, EnvelopeKind,
     NockchainDataRequest, NockchainFact, NockchainRequest, NockchainResponse, ResponseEnvelope,
+    NETWORK_CUE_MAX_NODES,
 };
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{OutboundRequestContext, P2PState};
 use crate::traffic_cop;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_outbound_response(
+pub(in crate::driver) async fn handle_outbound_response(
     peer: PeerId,
     request_id: request_response::OutboundRequestId,
     response: NockchainResponse,
@@ -34,6 +39,7 @@ pub(super) async fn handle_outbound_response(
     metrics: Arc<NockchainP2PMetrics>,
     driver_state: Arc<Mutex<P2PState>>,
     peer_exclusions: PeerExclusions,
+    mut batch_cue_remaining: usize,
 ) -> Result<(), NockAppError> {
     let received_at = Instant::now();
     let request_context = {
@@ -79,6 +85,7 @@ pub(super) async fn handle_outbound_response(
     }
 
     let mut useful_response = false;
+    let mut locally_limited = false;
     let response_result: Result<u64, NockAppError> = async {
                 let mut semantic_failure_count = 0u64;
                 if let Err(err) = response.validate() {
@@ -194,8 +201,11 @@ pub(super) async fn handle_outbound_response(
                         }) && results.iter().any(|result| {
                             result.status == BatchResultStatus::Error
                                 && result.error == Some(BatchErrorClass::Internal)
-                                && block_height_batch_item(request_context.as_ref(), result.item_id)
-                                    .is_some()
+                                && block_height_batch_item_message(
+                                    request_context.as_ref(),
+                                    result.item_id,
+                                )
+                                .is_some()
                         }) {
                             driver_state.lock().await.record_exhausted_height_response(
                                 request_id, peer, received_at,
@@ -245,219 +255,116 @@ pub(super) async fn handle_outbound_response(
                                         retry_item_ids.insert(result.item_id);
                                         continue;
                                     };
-                                    let data_request =
-                                        data_request_batch_item(request_context.as_ref(), result.item_id);
-                                    let decoded = match &data_request {
-                                        Some(request) => validate_response_envelope_for_request(request, envelope),
-                                        None if envelope.kind == EnvelopeKind::HeardBlockRangeWithTxs => Ok(None),
-                                        None => {
-                                            // An undecodable local request has no height to check.
-                                            // Still check the response's own metadata when routing.
-                                            let started = Instant::now();
-                                            let fact = if envelope.kind == EnvelopeKind::HeardBlockWithTxs {
-                                                response_fact_from_result_message(&envelope.message)
-                                            } else {
-                                                response_fact_from_envelope(envelope)
-                                            };
-                                            fact.map(|fact| Some((fact, started.elapsed())))
-                                        }
+                                    let Some(data_request) =
+                                        data_request_batch_item(request_context.as_ref(), result.item_id)
+                                    else {
+                                        warn!(
+                                            peer = %peer,
+                                            request_id = %request_id,
+                                            item_id = result.item_id,
+                                            "Dropping response for an undecodable retained request item"
+                                        );
+                                        continue;
                                     };
-                                    let singleton = match decoded {
-                                        Ok(singleton) => singleton,
-                                        Err(err) => {
-                                            semantic_failure_count =
-                                                semantic_failure_count.saturating_add(1);
-                                            record_response_validation_abuse(
-                                                &swarm_tx,
-                                                &driver_state,
-                                                &metrics,
-                                                &peer_exclusions,
-                                                peer,
-                                                request_id,
-                                                request_context.as_ref(),
-                                            )
-                                            .await?;
-                                            warn!(
-                                                peer = %peer,
-                                                request_id = %request_id,
-                                                item_id = result.item_id,
-                                                error = %err,
-                                                "Retrying batch result item with mismatched response envelope"
-                                            );
-                                            if let Some(NockchainDataRequest::BlockRangeWithTxs {
-                                                start_height,
-                                                ..
-                                            }) = data_request
+                                    let mut fallback_height = match &data_request {
+                                        NockchainDataRequest::BlockWithTxsByHeight(height) => Some(*height),
+                                        NockchainDataRequest::BlockRangeWithTxs { start_height, .. } => {
+                                            Some(*start_height)
+                                        }
+                                        _ => None,
+                                    };
+                                    let is_range = matches!(&data_request, NockchainDataRequest::BlockRangeWithTxs { .. });
+                                    let is_elders = matches!(&data_request, NockchainDataRequest::EldersById(..));
+                                    let item_budget = response_item_cue_budget(
+                                        envelope.kind, batch_cue_remaining,
+                                    );
+                                    let mut remaining_nodes = item_budget;
+                                    let decode_started = Instant::now();
+                                    let validated = decode_response_envelope_for_request(
+                                        &data_request, envelope, &mut remaining_nodes,
+                                    );
+                                    let route_outcome = match validated {
+                                        Ok(validated) => {
+                                            let decode_elapsed = decode_started.elapsed();
+                                            // Stamp the entire validated range before any transaction
+                                            // or block can wait for kernel admission. Per-item route
+                                            // timestamps would count earlier pokes as network delay.
+                                            if let NockchainDataRequest::BlockRangeWithTxs {
+                                                start_height, ..
+                                            } = data_request
                                             {
-                                                driver_state
-                                                    .lock()
-                                                    .await
-                                                    .mark_peer_non_range_capable(peer);
-                                                queue_classic_block_by_height_fallback(
-                                                    &swarm_tx,
-                                                    peer,
-                                                    request_id,
-                                                    result.item_id,
-                                                    start_height,
-                                                    "invalid_range_response",
+                                                let range_validated_us = traffic_cop::observation_time_us();
+                                                for (index, block) in envelope
+                                                    .range_blocks
+                                                    .iter()
+                                                    .flatten()
+                                                    .enumerate()
+                                                {
+                                                    // Validation checked each height and overflow.
+                                                    info!(
+                                                        target: "nockchain::kernel_timing",
+                                                        peer = %peer,
+                                                        request_id = %request_id,
+                                                        item_id = result.item_id,
+                                                        range_validated_us,
+                                                        block_id = %block.block_id,
+                                                        block_height = ?Some(start_height + index as u64),
+                                                        "Decoded range block response fact"
+                                                    );
+                                                }
+                                            }
+                                            {
+                                                let fact = match &validated {
+                                                    ValidatedResponse::Fact(fact) => Some(fact),
+                                                    ValidatedResponse::Bundle(bundle) => Some(&bundle.block_fact),
+                                                    ValidatedResponse::Range(_) => None,
+                                                };
+                                                if let Some(fact) = fact {
+                                                    if let NockchainFact::HeardBlock(block_id, fact_poke) = fact {
+                                                        let message = if envelope.kind == EnvelopeKind::HeardBlockWithTxs {
+                                                            "Decoded bundle block response fact"
+                                                        } else {
+                                                            "Decoded req-res response fact"
+                                                        };
+                                                        info!(
+                                                            target: "nockchain::kernel_timing",
+                                                            peer = %peer,
+                                                            request_id = %request_id,
+                                                            item_id = result.item_id,
+                                                            block_id = %block_id,
+                                                            block_height = ?heard_block_height_from_fact_poke(fact_poke).ok(),
+                                                            decode_ms = decode_elapsed.as_secs_f64() * 1_000.0,
+                                                            bundled_tx_count = envelope.tx_envelopes.as_ref().map_or(0, Vec::len),
+                                                            "{message}"
+                                                        );
+                                                    }
+                                                    trace!(
+                                                        peer = %peer,
+                                                        request_id = %request_id,
+                                                        item_id = result.item_id,
+                                                        response = %response_fact_trace_summary(fact),
+                                                        "Decoded batch req-res result item fact"
+                                                    );
+                                                }
+                                            }
+                                            let mut swarm_actions = SwarmActionDispatcher::Channel(&swarm_tx);
+                                            let routed = validated
+                                                .route(
+                                                    peer, &traffic, &metrics, &driver_state, &mut swarm_actions,
+                                                    &mut remaining_nodes, &mut fallback_height,
+                                                )
+                                                .await;
+                                            if routed.is_ok() {
+                                                record_batch_result_response_hint(
+                                                    &driver_state, data_request, &result, envelope,
                                                 )
                                                 .await;
                                             }
-                                            retry_item_ids.insert(result.item_id);
-                                            continue;
+                                            routed
                                         }
+                                        Err(err) => Err(err),
                                     };
-                                    if let Some(data_request) = data_request {
-                                        // Stamp the entire validated range before any transaction
-                                        // or block can wait for kernel admission. Per-item route
-                                        // timestamps would count earlier pokes as network delay.
-                                        if let NockchainDataRequest::BlockRangeWithTxs {
-                                            start_height, ..
-                                        } = data_request
-                                        {
-                                            let range_validated_us = traffic_cop::observation_time_us();
-                                            for (index, block) in envelope
-                                                .range_blocks
-                                                .iter()
-                                                .flatten()
-                                                .enumerate()
-                                            {
-                                                // Validation checked each height and overflow.
-                                                info!(
-                                                    target: "nockchain::kernel_timing",
-                                                    peer = %peer,
-                                                    request_id = %request_id,
-                                                    item_id = result.item_id,
-                                                    range_validated_us,
-                                                    block_id = %block.block_id,
-                                                    block_height = ?Some(start_height + index as u64),
-                                                    "Decoded range block response fact"
-                                                );
-                                            }
-                                        }
-                                        record_batch_result_response_hint(
-                                            &driver_state,
-                                            data_request,
-                                            &result,
-                                            envelope,
-                                        )
-                                        .await;
-                                    }
-
-                                    let route_outcome = match singleton {
-                                        None => {
-                                            trace!(
-                                                peer = %peer,
-                                                request_id = %request_id,
-                                                item_id = result.item_id,
-                                                range_block_count = envelope
-                                                    .range_blocks
-                                                    .as_ref()
-                                                    .map(Vec::len)
-                                                    .unwrap_or(0),
-                                                "Unpacking block-range batch result item"
-                                            );
-                                            let mut range_swarm_actions =
-                                                SwarmActionDispatcher::Channel(&swarm_tx);
-                                            route_block_range_envelope_with_dispatcher(
-                                                peer,
-                                                envelope,
-                                                &traffic,
-                                                &metrics,
-                                                &driver_state,
-                                                &mut range_swarm_actions,
-                                            )
-                                            .await
-                                        }
-                                        Some((response, decode_elapsed))
-                                            if envelope.kind == EnvelopeKind::HeardBlockWithTxs =>
-                                        {
-                                            trace!(
-                                                peer = %peer,
-                                                request_id = %request_id,
-                                                item_id = result.item_id,
-                                                requested_block_height = ?block_height_batch_item(
-                                                    request_context.as_ref(),
-                                                    result.item_id
-                                                ),
-                                                block_id = ?envelope.block_id,
-                                                bundled_tx_count = envelope
-                                                    .tx_envelopes
-                                                    .as_ref()
-                                                    .map(Vec::len)
-                                                    .unwrap_or(0),
-                                                unincluded_tx_count = envelope
-                                                    .unincluded_tx_ids
-                                                    .as_ref()
-                                                    .map(Vec::len)
-                                                    .unwrap_or(0),
-                                                "Unpacking bundle batch result item"
-                                            );
-                                            if let NockchainFact::HeardBlock(_, fact_poke) = &response {
-                                                info!(
-                                                    target: "nockchain::kernel_timing",
-                                                    peer = %peer,
-                                                    request_id = %request_id,
-                                                    item_id = result.item_id,
-                                                    block_id = %envelope.block_id.as_deref().unwrap_or(""),
-                                                    block_height = ?heard_block_height_from_fact_poke(fact_poke).ok(),
-                                                    decode_ms = decode_elapsed.as_secs_f64() * 1_000.0,
-                                                    bundled_tx_count = envelope
-                                                        .tx_envelopes
-                                                        .as_ref()
-                                                        .map(Vec::len)
-                                                        .unwrap_or(0),
-                                                    "Decoded bundle block response fact"
-                                                );
-                                            }
-                                            route_bundle_envelope(
-                                                peer,
-                                                envelope,
-                                                response,
-                                                &traffic,
-                                                &metrics,
-                                                &driver_state,
-                                                &swarm_tx,
-                                            )
-                                            .await
-                                        }
-                                        Some((response, decode_elapsed)) => {
-                                            if let NockchainFact::HeardBlock(_, fact_poke) =
-                                                &response
-                                            {
-                                                info!(
-                                                    target: "nockchain::kernel_timing",
-                                                    peer = %peer,
-                                                    request_id = %request_id,
-                                                    item_id = result.item_id,
-                                                    block_id = %envelope.block_id.as_deref().unwrap_or(""),
-                                                    block_height = ?heard_block_height_from_fact_poke(fact_poke).ok(),
-                                                    decode_ms = decode_elapsed.as_secs_f64() * 1_000.0,
-                                                    "Decoded req-res response fact"
-                                                );
-                                            }
-                                            trace!(
-                                                peer = %peer,
-                                                request_id = %request_id,
-                                                item_id = result.item_id,
-                                                requested_block_height = ?block_height_batch_item(
-                                                    request_context.as_ref(),
-                                                    result.item_id
-                                                ),
-                                                response = %response_fact_trace_summary(&response),
-                                                "Decoded batch req-res result item fact"
-                                            );
-                                            route_response_fact(
-                                                peer,
-                                                response,
-                                                &traffic,
-                                                &metrics,
-                                                &driver_state,
-                                                &swarm_tx,
-                                            )
-                                            .await
-                                        }
-                                    };
+                                    batch_cue_remaining -= item_budget - remaining_nodes;
 
                                     match route_outcome {
                                         // A kernel Ack means it handled the response, even when
@@ -465,6 +372,33 @@ pub(super) async fn handle_outbound_response(
                                         // %block effect proves acceptance and clears this height's
                                         // attempted-peer history.
                                         Ok(()) => useful_response = true,
+                                        Err(err) if is_local_cue_limit(&err) => {
+                                            locally_limited = true;
+                                            warn!(
+                                                peer = %peer,
+                                                request_id = %request_id,
+                                                item_id = result.item_id,
+                                                error = %err,
+                                                "Skipping batch result item at local cue limit"
+                                            );
+                                            if is_elders {
+                                                driver_state.lock().await.clear_elders_inflight(&peer);
+                                            }
+                                            if let Some(height) = fallback_height {
+                                                queue_classic_block_by_height_fallback(
+                                                    &swarm_tx, peer, request_id, result.item_id,
+                                                    height, "local_cue_limit",
+                                                )
+                                                .await;
+                                            } else if matches!(
+                                                err,
+                                                NockAppError::CueError(CueError::NodeLimitExceeded { max_nodes })
+                                                    if max_nodes < NETWORK_CUE_MAX_NODES
+                                            ) {
+                                                // A smaller batch restores the allowance for standalone facts.
+                                                retry_item_ids.insert(result.item_id);
+                                            }
+                                        }
                                         Err(NockAppError::MPSCFullError(_)) => {
                                             semantic_failure_count =
                                                 semantic_failure_count.saturating_add(1);
@@ -501,6 +435,16 @@ pub(super) async fn handle_outbound_response(
                                                 error = %err,
                                                 "Retrying malformed batch result item"
                                             );
+                                            if is_range {
+                                                let start_height =
+                                                    fallback_height.expect("range request has a start height");
+                                                driver_state.lock().await.mark_peer_non_range_capable(peer);
+                                                queue_classic_block_by_height_fallback(
+                                                    &swarm_tx, peer, request_id, result.item_id,
+                                                    start_height, "invalid_range_response",
+                                                )
+                                                .await;
+                                            }
                                             retry_item_ids.insert(result.item_id);
                                             continue;
                                         }
@@ -662,6 +606,7 @@ pub(super) async fn handle_outbound_response(
                 response_bytes,
                 request_context.started_at.elapsed(),
                 *failure_count,
+                locally_limited,
             );
         }
     }

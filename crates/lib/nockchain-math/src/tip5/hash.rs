@@ -1,16 +1,26 @@
-use nockvm::jets::util::BAIL_FAIL;
+use nockvm::jets::util::{BAIL_EXIT, BAIL_FAIL};
 use nockvm::jets::JetErr;
 use nockvm::noun::{Noun, NounAllocator, NounSpace};
 use noun_serde::{NounDecode, NounEncode};
 
 use super::*;
-use crate::based;
-use crate::belt::{montify, Belt};
+use crate::belt::{based_check, montify, Belt};
 use crate::poly::Poly;
 
 // assert that input is made of base field elements
 pub fn assert_all_based(vecbelt: &Vec<Belt>) {
-    vecbelt.iter().for_each(|b| based!(b.0));
+    vecbelt.iter().for_each(|b| {
+        assert!(based_check(b.0), "element must be inside the field");
+    });
+}
+
+#[inline(always)]
+fn ensure_based_u64(value: u64) -> Result<(), JetErr> {
+    if based_check(value) {
+        Ok(())
+    } else {
+        Err(BAIL_EXIT)
+    }
 }
 
 // calc q and r for vecbelt, based on RATE
@@ -96,10 +106,10 @@ fn hash_ten_cell_mont(input: [u64; RATE]) -> [u64; DIGEST_LENGTH] {
 }
 
 #[inline(always)]
-pub fn hash_ten_cell(input: [u64; RATE]) -> [u64; DIGEST_LENGTH] {
+pub fn try_hash_ten_cell(input: [u64; RATE]) -> Result<[u64; DIGEST_LENGTH], JetErr> {
     let mut monted = [0; RATE];
     for i in 0..RATE {
-        based!(input[i]);
+        ensure_based_u64(input[i])?;
         monted[i] = montify(input[i]);
     }
 
@@ -107,16 +117,21 @@ pub fn hash_ten_cell(input: [u64; RATE]) -> [u64; DIGEST_LENGTH] {
     for item in &mut res {
         *item = mont_reduction(*item as u128);
     }
-    res
+    Ok(res)
 }
 
 #[inline(always)]
-pub fn hash_belts_slice(input: &[u64]) -> [u64; DIGEST_LENGTH] {
+pub fn hash_ten_cell(input: [u64; RATE]) -> [u64; DIGEST_LENGTH] {
+    try_hash_ten_cell(input).expect("element must be inside the field")
+}
+
+#[inline(always)]
+pub fn try_hash_belts_slice(input: &[u64]) -> Result<[u64; DIGEST_LENGTH], JetErr> {
     let q = input.len() / RATE;
     let mut padded = absorb_preprocess(input);
 
     for i in 0..input.len() {
-        based!(input[i]);
+        ensure_based_u64(input[i])?;
         padded[i] = montify(input[i]);
     }
 
@@ -128,16 +143,21 @@ pub fn hash_belts_slice(input: &[u64]) -> [u64; DIGEST_LENGTH] {
         padded_ref = &padded_ref[RATE..];
     }
 
-    tip5_calc_digest(&sponge)
+    Ok(tip5_calc_digest(&sponge))
 }
 
 #[inline(always)]
-pub fn absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) {
+pub fn hash_belts_slice(input: &[u64]) -> [u64; DIGEST_LENGTH] {
+    try_hash_belts_slice(input).expect("element must be inside the field")
+}
+
+#[inline(always)]
+pub fn try_absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) -> Result<(), JetErr> {
     let q = input.len() / RATE;
     let mut padded = absorb_preprocess(input);
 
     for i in 0..input.len() {
-        based!(input[i]);
+        ensure_based_u64(input[i])?;
         padded[i] = montify(input[i]);
     }
 
@@ -147,6 +167,12 @@ pub fn absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) {
         permute(sponge);
         padded_ref = &padded_ref[RATE..];
     }
+    Ok(())
+}
+
+#[inline(always)]
+pub fn absorb(sponge: &mut [u64; STATE_SIZE], input: &[u64]) {
+    try_absorb(sponge, input).expect("element must be inside the field");
 }
 
 #[inline(always)]
@@ -157,6 +183,11 @@ pub fn squeeze(sponge: &mut [u64; STATE_SIZE]) -> [u64; RATE] {
     }
     permute(sponge);
     res
+}
+
+pub fn try_hash_varlen(input_vec: &[Belt]) -> Result<[u64; 5], JetErr> {
+    let input = input_vec.iter().map(|belt| belt.0).collect::<Vec<_>>();
+    try_hash_belts_slice(&input)
 }
 
 pub fn hash_varlen(input_vec: &mut Vec<Belt>) -> [u64; 5] {
@@ -173,6 +204,18 @@ pub fn create_init_sponge_fixed() -> [u64; STATE_SIZE] {
         0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 4294967295u64, 4294967295u64,
         4294967295u64, 4294967295u64, 4294967295u64, 4294967295u64,
     ]
+}
+
+pub fn try_hash_10(input_vec: &[Belt]) -> Result<[u64; 5], JetErr> {
+    if input_vec.len() != RATE {
+        return Err(BAIL_EXIT);
+    }
+    let mut input = [0u64; RATE];
+    for (dst, belt) in input.iter_mut().zip(input_vec.iter()) {
+        ensure_based_u64(belt.0)?;
+        *dst = belt.0;
+    }
+    try_hash_ten_cell(input)
 }
 
 pub fn hash_10(input_vec: &mut Vec<Belt>) -> [u64; 5] {
@@ -214,7 +257,7 @@ pub fn hash_noun_varlen_digest<A: NounAllocator>(
     input.extend(leaf_vec);
     input.extend(dyck_vec);
 
-    Ok(hash_belts_slice(&input))
+    try_hash_belts_slice(&input)
 }
 
 pub fn hash_belts_list<A: NounAllocator>(
@@ -222,8 +265,8 @@ pub fn hash_belts_list<A: NounAllocator>(
     input: Noun,
     space: &NounSpace,
 ) -> Result<Noun, JetErr> {
-    let mut input_vec = <Vec<Belt>>::from_noun(&input, space)?;
-    let digest = hash_varlen(&mut input_vec);
+    let input_vec = <Vec<Belt>>::from_noun(&input, space).map_err(|_| BAIL_EXIT)?;
+    let digest = try_hash_varlen(&input_vec)?;
     let res = digest.to_noun(alloc);
     Ok(res)
 }
@@ -260,7 +303,14 @@ fn dfs_dyck(
         match task {
             Task::Walk(current) => {
                 if current.is_atom() {
-                    leaf_vec.push(current.in_space(space).as_atom()?.as_u64()?);
+                    let atom = current
+                        .in_space(space)
+                        .as_atom()
+                        .map_err(|_| BAIL_EXIT)?
+                        .as_u64()
+                        .map_err(|_| BAIL_EXIT)?;
+                    ensure_based_u64(atom)?;
+                    leaf_vec.push(atom);
                 } else {
                     let current_cell = current.in_space(space).as_cell()?;
                     dyck_vec.push(0);
@@ -395,5 +445,55 @@ mod tests {
             hash_noun_varlen_digest(stack, noun, &space).expect("hash noun"),
             hash_belts_slice(&[3, 2, 5, 0, 0, 1, 0, 1])
         );
+    }
+
+    #[test]
+    fn tip5_rejects_non_based_prime_and_wide_atoms() {
+        use ibig::ubig;
+        use nockvm::interpreter::{Error, Mote};
+        use nockvm::noun::Atom;
+
+        use crate::belt::PRIME;
+
+        let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+        let prime_noun = Atom::new(&mut stack, PRIME).as_noun();
+        let big = ubig!(1) << 80;
+        let big_noun = Atom::from_ubig(&mut stack, &big).as_noun();
+        let space = stack.noun_space();
+        let mut arena = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+
+        assert!(matches!(
+            hash_noun_varlen_digest(&mut arena, prime_noun, &space),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        assert!(matches!(
+            hash_noun_varlen_digest(&mut arena, big_noun, &space),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let mut ten = [0u64; RATE];
+        ten[RATE - 1] = PRIME;
+        assert!(matches!(
+            try_hash_ten_cell(ten),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        assert!(matches!(
+            try_hash_belts_slice(&[1, PRIME]),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        let mut sponge = create_init_sponge_variable();
+        assert!(matches!(
+            try_absorb(&mut sponge, &[PRIME]),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        let ten_belts = ten.map(Belt);
+        assert!(matches!(
+            try_hash_10(&ten_belts),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+        assert!(matches!(
+            try_hash_varlen(&[Belt(PRIME)]),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
     }
 }

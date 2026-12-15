@@ -41,6 +41,56 @@ const BLOCK_RECEIPT_CAP: usize = 65_536;
 const BLOCK_ECHO_SOURCE_CAP: usize = 65_536;
 const ELDERS_NEGATIVE_CACHE_CAP: usize = 8_192;
 const ELDERS_REQUEST_COOLDOWN_CAP: usize = 8_192;
+const RECENT_ADDRESS_CAP: usize = 16_384;
+const RECENT_ADDRESS_TTL: Duration = Duration::from_secs(120);
+const MAX_IDLE_IP_BUCKETS: usize = 16_384;
+const IP_BUCKET_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+fn record_bounded_recent_address<K: Ord + Copy>(
+    entries: &mut BTreeMap<K, (Multiaddr, Instant, u64)>,
+    order: &mut VecDeque<(u64, K)>,
+    next_generation: &mut u64,
+    key: K,
+    addr: &Multiaddr,
+    now: Instant,
+    ttl: Duration,
+    cap: usize,
+) {
+    let generation = *next_generation;
+    *next_generation = next_generation.wrapping_add(1);
+    entries.insert(key, (addr.clone(), now, generation));
+    order.push_back((generation, key));
+
+    while let Some(&(entry_gen, entry_key)) = order.front() {
+        let should_remove = match entries.get(&entry_key) {
+            None => {
+                order.pop_front();
+                continue;
+            }
+            Some((_, _, current_gen)) if *current_gen != entry_gen => {
+                order.pop_front();
+                continue;
+            }
+            Some((_, recorded_at, _)) => {
+                now.saturating_duration_since(*recorded_at) > ttl || entries.len() > cap
+            }
+        };
+        if should_remove {
+            order.pop_front();
+            entries.remove(&entry_key);
+        } else {
+            break;
+        }
+    }
+
+    if order.len() > cap.saturating_mul(2) {
+        order.retain(|(entry_gen, entry_key)| {
+            entries
+                .get(entry_key)
+                .is_some_and(|(_, _, current_gen)| current_gen == entry_gen)
+        });
+    }
+}
 /// Minimum spacing between identical outbound elders requests (same block
 /// id, same target peer). A repeat inside this window is always redundant:
 /// the previous response is either in flight or was just processed. During
@@ -121,7 +171,7 @@ fn refill_gossip_bucket(
     now: Instant,
 ) {
     const NANOS_PER_SECOND: u128 = 1_000_000_000;
-    let elapsed_nanos = now.duration_since(gossip.last_refill).as_nanos();
+    let elapsed_nanos = now.saturating_duration_since(gossip.last_refill).as_nanos();
     let accrued = elapsed_nanos
         .saturating_mul(u128::from(refill_per_second))
         .saturating_add(u128::from(gossip.refill_remainder));
@@ -135,7 +185,7 @@ fn refill_gossip_bucket(
     } else {
         (accrued % NANOS_PER_SECOND) as u32
     };
-    gossip.last_refill = now;
+    gossip.last_refill = gossip.last_refill.max(now);
 }
 
 #[derive(Default)]
@@ -143,6 +193,33 @@ struct IpBucketInfo {
     request_count: u64,
     connections: BTreeSet<ConnectionId>,
     gossip: Option<GossipBucketState>,
+    gossip_capacity: u32,
+    gossip_refill_per_second: u32,
+    last_activity: Option<Instant>,
+    idle_gen: u64,
+}
+
+fn clear_if_idle_and_full_gossip(info: &mut IpBucketInfo, now: Instant) {
+    if !info.connections.is_empty() {
+        return;
+    }
+    let Some(gossip) = info.gossip.as_mut() else {
+        return;
+    };
+    if info.gossip_capacity == 0 {
+        info.gossip = None;
+        return;
+    }
+    refill_gossip_bucket(
+        gossip, info.gossip_capacity, info.gossip_refill_per_second, now,
+    );
+    if gossip.tokens >= info.gossip_capacity {
+        info.gossip = None;
+    }
+}
+
+fn ip_bucket_is_evictable(info: &IpBucketInfo) -> bool {
+    info.connections.is_empty() && info.request_count == 0 && info.gossip.is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,10 +774,18 @@ pub struct P2PState {
     outbound_connections: BTreeMap<ConnectionId, PeerId>,
     pub(crate) peer_connections: BTreeMap<PeerId, BTreeMap<ConnectionId, Multiaddr>>,
     outbound_connection_aliases: BTreeMap<ConnectionId, Multiaddr>,
+    recent_connection_addresses: BTreeMap<ConnectionId, (Multiaddr, Instant, u64)>,
+    recent_connection_address_order: VecDeque<(u64, ConnectionId)>,
+    recent_peer_addresses: BTreeMap<PeerId, (Multiaddr, Instant, u64)>,
+    recent_peer_address_order: VecDeque<(u64, PeerId)>,
+    next_recent_address_generation: u64,
     configured_initial_peers: Arc<[Multiaddr]>,
     configured_backbone_peers: Arc<[Multiaddr]>,
     ip_info: BTreeMap<IpAddr, IpInfo>,
     ip_bucket_info: BTreeMap<IpBucket, IpBucketInfo>,
+    ip_bucket_idle_order: VecDeque<(u64, IpBucket)>,
+    ip_bucket_next_gen: u64,
+    last_ip_bucket_sweep: Option<Instant>,
     inbound_replay_by_peer: BTreeMap<PeerId, PeerReplayCache>,
     inbound_replay_order: VecDeque<(PeerId, RequestReplayKey)>,
     inbound_replay_total_count: usize,
@@ -845,10 +930,18 @@ impl P2PState {
             outbound_connections: BTreeMap::new(),
             peer_connections: BTreeMap::new(),
             outbound_connection_aliases: BTreeMap::new(),
+            recent_connection_addresses: BTreeMap::new(),
+            recent_connection_address_order: VecDeque::new(),
+            recent_peer_addresses: BTreeMap::new(),
+            recent_peer_address_order: VecDeque::new(),
+            next_recent_address_generation: 0,
             configured_initial_peers: Arc::default(),
             configured_backbone_peers: Arc::default(),
             ip_info: BTreeMap::new(),
             ip_bucket_info: BTreeMap::new(),
+            ip_bucket_idle_order: VecDeque::new(),
+            ip_bucket_next_gen: 0,
+            last_ip_bucket_sweep: None,
             inbound_replay_by_peer: BTreeMap::new(),
             inbound_replay_order: VecDeque::new(),
             inbound_replay_total_count: 0,
@@ -1012,16 +1105,104 @@ impl P2PState {
         if let Some(ip) = addr.canonical_ip_addr() {
             self.add_connection_ip(connection_id, ip);
         }
+        let now = Instant::now();
+        self.record_recent_addresses_at(connection_id, peer_id, addr, now);
         let peer_count = self.peer_connections.len() as f64;
         let _ = self.metrics.peer_count.swap(peer_count);
         let stats = self.ensure_peer_stats(peer_id);
         if stats.connected_at.is_none() {
-            stats.connected_at = Some(Instant::now());
+            stats.connected_at = Some(now);
         }
         self.refresh_peer_stats_snapshot();
     }
 
+    fn record_recent_addresses_at(
+        &mut self,
+        connection_id: ConnectionId,
+        peer_id: PeerId,
+        addr: &Multiaddr,
+        now: Instant,
+    ) {
+        record_bounded_recent_address(
+            &mut self.recent_connection_addresses, &mut self.recent_connection_address_order,
+            &mut self.next_recent_address_generation, connection_id, addr, now, RECENT_ADDRESS_TTL,
+            RECENT_ADDRESS_CAP,
+        );
+        record_bounded_recent_address(
+            &mut self.recent_peer_addresses, &mut self.recent_peer_address_order,
+            &mut self.next_recent_address_generation, peer_id, addr, now, RECENT_ADDRESS_TTL,
+            RECENT_ADDRESS_CAP,
+        );
+    }
+
+    fn touch_ip_bucket_activity(&mut self, bucket: IpBucket, now: Instant) {
+        let pushed_idle = if let Some(info) = self.ip_bucket_info.get_mut(&bucket) {
+            info.last_activity = Some(now);
+            if info.connections.is_empty() {
+                let generation = self.ip_bucket_next_gen;
+                self.ip_bucket_next_gen = self.ip_bucket_next_gen.wrapping_add(1);
+                info.idle_gen = generation;
+                self.ip_bucket_idle_order.push_back((generation, bucket));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if pushed_idle && self.ip_bucket_idle_order.len() > MAX_IDLE_IP_BUCKETS.saturating_mul(2) {
+            self.ip_bucket_idle_order
+                .retain(|(entry_gen, entry_bucket)| {
+                    self.ip_bucket_info.get(entry_bucket).is_some_and(|info| {
+                        info.connections.is_empty() && info.idle_gen == *entry_gen
+                    })
+                });
+        }
+    }
+
+    fn ensure_ip_bucket_capacity_at(&mut self, bucket: IpBucket, now: Instant) {
+        if self.ip_bucket_info.contains_key(&bucket)
+            || self.ip_bucket_info.len() < MAX_IDLE_IP_BUCKETS
+        {
+            return;
+        }
+        let should_sweep = self
+            .last_ip_bucket_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= IP_BUCKET_SWEEP_INTERVAL);
+        if should_sweep {
+            self.last_ip_bucket_sweep = Some(now);
+            self.ip_bucket_info.retain(|_, info| {
+                clear_if_idle_and_full_gossip(info, now);
+                !ip_bucket_is_evictable(info)
+            });
+        }
+        while self.ip_bucket_info.len() >= MAX_IDLE_IP_BUCKETS {
+            let Some((entry_gen, candidate)) = self.ip_bucket_idle_order.pop_front() else {
+                break;
+            };
+            let is_current_idle = self
+                .ip_bucket_info
+                .get(&candidate)
+                .is_some_and(|info| info.connections.is_empty() && info.idle_gen == entry_gen);
+            if is_current_idle {
+                self.ip_bucket_info.remove(&candidate);
+            }
+        }
+        if self.ip_bucket_info.len() >= MAX_IDLE_IP_BUCKETS && should_sweep {
+            let oldest_idle = self
+                .ip_bucket_info
+                .iter()
+                .filter(|(_, info)| info.connections.is_empty())
+                .min_by_key(|(_, info)| info.last_activity)
+                .map(|(candidate, _)| *candidate);
+            if let Some(evict) = oldest_idle {
+                self.ip_bucket_info.remove(&evict);
+            }
+        }
+    }
+
     fn add_connection_ip(&mut self, connection_id: ConnectionId, ip: IpAddr) {
+        let now = Instant::now();
         self.ip_info
             .entry(ip)
             .or_insert_with(|| IpInfo {
@@ -1030,14 +1211,18 @@ impl P2PState {
             })
             .connections
             .insert(connection_id);
+        let bucket = IpBucket::from_ip(ip);
+        self.ensure_ip_bucket_capacity_at(bucket, now);
         self.ip_bucket_info
-            .entry(IpBucket::from_ip(ip))
+            .entry(bucket)
             .or_default()
             .connections
             .insert(connection_id);
+        self.touch_ip_bucket_activity(bucket, now);
     }
 
     fn remove_connection_ip(&mut self, connection_id: ConnectionId, ip: IpAddr) {
+        let now = Instant::now();
         if let Some(info) = self.ip_info.get_mut(&ip) {
             info.connections.remove(&connection_id);
             if info.connections.is_empty() {
@@ -1045,11 +1230,18 @@ impl P2PState {
             }
         }
         let bucket = IpBucket::from_ip(ip);
+        let mut retained = false;
         if let Some(info) = self.ip_bucket_info.get_mut(&bucket) {
             info.connections.remove(&connection_id);
-            if info.connections.is_empty() && info.request_count == 0 {
+            clear_if_idle_and_full_gossip(info, now);
+            if ip_bucket_is_evictable(info) {
                 self.ip_bucket_info.remove(&bucket);
+            } else {
+                retained = true;
             }
+        }
+        if retained {
+            self.touch_ip_bucket_activity(bucket, now);
         }
     }
 
@@ -1076,6 +1268,8 @@ impl P2PState {
             return;
         }
         let previous = std::mem::replace(current, address.clone());
+        let now = Instant::now();
+        self.record_recent_addresses_at(connection_id, peer_id, address, now);
         let old_ip = previous.canonical_ip_addr();
         let new_ip = address.canonical_ip_addr();
         if old_ip != new_ip {
@@ -1109,6 +1303,9 @@ impl P2PState {
                     self.clear_peer_session_state(&peer_id, false);
                 }
                 if let Some(addr) = addr {
+                    // Refresh bounded attribution entries on disconnect so rapid
+                    // hit-and-run peers remain attributable to their IP/bucket.
+                    self.record_recent_addresses_at(connection_id, peer_id, &addr, Instant::now());
                     if let Some(ip) = addr.canonical_ip_addr() {
                         self.remove_connection_ip(connection_id, ip);
                     }
@@ -1382,25 +1579,39 @@ impl P2PState {
         connection_id: ConnectionId,
         limit: u64,
     ) -> IpBucketAdmission {
-        let Some(addr) = self.connection_address(connection_id) else {
+        self.admit_request_from_connection_at(connection_id, limit, Instant::now())
+    }
+
+    pub(crate) fn admit_request_from_connection_at(
+        &mut self,
+        connection_id: ConnectionId,
+        limit: u64,
+        now: Instant,
+    ) -> IpBucketAdmission {
+        let Some(addr) = self.connection_or_recent_address_at(connection_id, now) else {
             return IpBucketAdmission::UnknownConnection;
         };
         let Some(ip) = addr.canonical_ip_addr() else {
             return IpBucketAdmission::MissingIp;
         };
         let bucket = IpBucket::from_ip(ip);
-        let info = self.ip_bucket_info.entry(bucket).or_default();
-        info.request_count = info.request_count.saturating_add(1);
-        if limit != 0 && info.request_count > limit {
+        self.ensure_ip_bucket_capacity_at(bucket, now);
+        let count = {
+            let info = self.ip_bucket_info.entry(bucket).or_default();
+            info.request_count = info.request_count.saturating_add(1);
+            info.request_count
+        };
+        self.touch_ip_bucket_activity(bucket, now);
+        if limit != 0 && count > limit {
             IpBucketAdmission::Rejected {
                 bucket,
-                count: info.request_count,
+                count,
                 limit,
             }
         } else {
             IpBucketAdmission::Admitted {
                 bucket,
-                count: info.request_count,
+                count,
                 limit,
             }
         }
@@ -1412,7 +1623,22 @@ impl P2PState {
         capacity: u32,
         refill_per_second: u32,
     ) -> GossipBucketAdmission {
-        let Some(addr) = self.connection_address(connection_id) else {
+        self.admit_gossip_from_connection_at(
+            connection_id,
+            capacity,
+            refill_per_second,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn admit_gossip_from_connection_at(
+        &mut self,
+        connection_id: ConnectionId,
+        capacity: u32,
+        refill_per_second: u32,
+        now: Instant,
+    ) -> GossipBucketAdmission {
+        let Some(addr) = self.connection_or_recent_address_at(connection_id, now) else {
             return GossipBucketAdmission::UnknownConnection;
         };
         let Some(ip) = addr.canonical_ip_addr() else {
@@ -1426,24 +1652,30 @@ impl P2PState {
             };
         }
 
-        let now = Instant::now();
-        let info = self.ip_bucket_info.entry(bucket).or_default();
-        let gossip = info.gossip.get_or_insert(GossipBucketState {
-            tokens: capacity,
-            last_refill: now,
-            refill_remainder: 0,
-        });
-        refill_gossip_bucket(gossip, capacity, refill_per_second, now);
+        self.ensure_ip_bucket_capacity_at(bucket, now);
+        let admission = {
+            let info = self.ip_bucket_info.entry(bucket).or_default();
+            info.gossip_capacity = capacity;
+            info.gossip_refill_per_second = refill_per_second;
+            let gossip = info.gossip.get_or_insert(GossipBucketState {
+                tokens: capacity,
+                last_refill: now,
+                refill_remainder: 0,
+            });
+            refill_gossip_bucket(gossip, capacity, refill_per_second, now);
 
-        if gossip.tokens == 0 {
-            GossipBucketAdmission::Rejected { bucket }
-        } else {
-            gossip.tokens -= 1;
-            GossipBucketAdmission::Admitted {
-                bucket,
-                remaining_tokens: gossip.tokens,
+            if gossip.tokens == 0 {
+                GossipBucketAdmission::Rejected { bucket }
+            } else {
+                gossip.tokens -= 1;
+                GossipBucketAdmission::Admitted {
+                    bucket,
+                    remaining_tokens: gossip.tokens,
+                }
             }
-        }
+        };
+        self.touch_ip_bucket_activity(bucket, now);
+        admission
     }
 
     pub(crate) fn ip_bucket_connection_count(
@@ -1461,11 +1693,27 @@ impl P2PState {
     }
 
     pub(crate) fn reset_requests(&mut self) {
-        for (_ip, info) in self.ip_info.iter_mut() {
+        self.reset_requests_at(Instant::now());
+    }
+
+    pub(crate) fn reset_requests_at(&mut self, now: Instant) {
+        self.ip_info.retain(|_, info| {
             info.request_count = 0;
-        }
-        for info in self.ip_bucket_info.values_mut() {
+            !info.connections.is_empty()
+        });
+        self.last_ip_bucket_sweep = Some(now);
+        self.ip_bucket_info.retain(|_, info| {
             info.request_count = 0;
+            clear_if_idle_and_full_gossip(info, now);
+            !ip_bucket_is_evictable(info)
+        });
+        if self.ip_bucket_idle_order.len() > MAX_IDLE_IP_BUCKETS {
+            self.ip_bucket_idle_order
+                .retain(|(entry_gen, entry_bucket)| {
+                    self.ip_bucket_info.get(entry_bucket).is_some_and(|info| {
+                        info.connections.is_empty() && info.idle_gen == *entry_gen
+                    })
+                });
         }
     }
 
@@ -1740,6 +1988,47 @@ impl P2PState {
             .get(peer_id)
             .and_then(|connections| connections.values().next())
             .cloned()
+    }
+
+    pub(crate) fn connection_or_recent_address(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Option<Multiaddr> {
+        self.connection_or_recent_address_at(connection_id, Instant::now())
+    }
+
+    pub(crate) fn connection_or_recent_address_at(
+        &self,
+        connection_id: ConnectionId,
+        now: Instant,
+    ) -> Option<Multiaddr> {
+        self.connection_address(connection_id).or_else(|| {
+            self.recent_connection_addresses
+                .get(&connection_id)
+                .filter(|(_, recorded_at, _)| {
+                    now.saturating_duration_since(*recorded_at) <= RECENT_ADDRESS_TTL
+                })
+                .map(|(addr, _, _)| addr.clone())
+        })
+    }
+
+    pub(crate) fn peer_abuse_address(&self, peer_id: &PeerId) -> Option<Multiaddr> {
+        self.peer_abuse_address_at(peer_id, Instant::now())
+    }
+
+    pub(crate) fn peer_abuse_address_at(
+        &self,
+        peer_id: &PeerId,
+        now: Instant,
+    ) -> Option<Multiaddr> {
+        self.peer_first_address(peer_id).or_else(|| {
+            self.recent_peer_addresses
+                .get(peer_id)
+                .filter(|(_, recorded_at, _)| {
+                    now.saturating_duration_since(*recorded_at) <= RECENT_ADDRESS_TTL
+                })
+                .map(|(addr, _, _)| addr.clone())
+        })
     }
 
     pub(crate) fn track_block_id_str_and_peer(&mut self, block_id_str: String, peer_id: PeerId) {
@@ -3664,6 +3953,7 @@ impl P2PState {
         response_bytes: usize,
         round_trip: Duration,
         failure_count: u64,
+        locally_limited: bool,
     ) {
         let Some(request_count) = request_context.logical_request_count() else {
             return;
@@ -3671,12 +3961,12 @@ impl P2PState {
         // Bandwidth is charged at the SDK response event, before async routing
         // or disconnect can change the connection's address bookkeeping.
         if request_context.prefetch_range().is_some() {
-            if failure_count == 0 {
+            if failure_count != 0 {
+                self.record_prefetch_range_failure(request_context.peer_id, false, failure_count);
+            } else if !locally_limited {
                 self.record_prefetch_range_success(
                     request_context.peer_id, response_bytes, round_trip,
                 );
-            } else {
-                self.record_prefetch_range_failure(request_context.peer_id, false, failure_count);
             }
         }
         let stats = self.ensure_peer_stats(request_context.peer_id);
@@ -4878,7 +5168,7 @@ mod tests {
             },
         );
         state.record_outbound_request(request_id, request_context.clone());
-        state.record_outbound_response(&request_context, 256, Duration::from_millis(40), 1);
+        state.record_outbound_response(&request_context, 256, Duration::from_millis(40), 1, false);
         state.record_outbound_failure(&request_context, true, 1);
         state.record_block_received(peer_id, "block-1");
         state.record_block_received(peer_id, "block-1");
@@ -4989,7 +5279,7 @@ mod tests {
             },
         );
         state.record_outbound_request(request_id, request_context.clone());
-        state.record_outbound_response(&request_context, 128, Duration::from_millis(15), 0);
+        state.record_outbound_response(&request_context, 128, Duration::from_millis(15), 0, false);
 
         let snapshot = peer_stats_registry.snapshot();
         let entry = snapshot
@@ -8475,5 +8765,198 @@ mod tests {
         );
         assert!(state.advance_seen_frontier(14));
         assert_eq!(state.deferred_above_frontier(Instant::now()), None);
+    }
+
+    #[test]
+    fn recent_addresses_survive_lost_connection_within_ttl_and_respect_cap() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let peer = PeerId::random();
+        let conn = ConnectionId::new_unchecked(42_001);
+        let addr: Multiaddr = "/ip4/203.0.113.9/udp/3006/quic-v1"
+            .parse()
+            .expect("valid multiaddr");
+
+        state.track_connection(conn, peer, &addr, dialer_endpoint(addr.clone()));
+        assert!(matches!(
+            state.admit_request_from_connection(conn, 1),
+            IpBucketAdmission::Admitted { count: 1, .. }
+        ));
+        assert!(matches!(
+            state.admit_gossip_from_connection(conn, 1, 0),
+            GossipBucketAdmission::Admitted {
+                remaining_tokens: 0,
+                ..
+            }
+        ));
+
+        state.lost_connection(conn);
+        assert_eq!(state.connection_address(conn), None);
+        assert_eq!(state.connection_or_recent_address(conn), Some(addr.clone()));
+        assert_eq!(state.peer_abuse_address(&peer), Some(addr.clone()));
+        assert!(matches!(
+            state.admit_request_from_connection(conn, 1),
+            IpBucketAdmission::Rejected {
+                count: 2,
+                limit: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            state.admit_gossip_from_connection(conn, 1, 0),
+            GossipBucketAdmission::Rejected { .. }
+        ));
+
+        let expired_at = Instant::now() + RECENT_ADDRESS_TTL + Duration::from_secs(1);
+        assert_eq!(
+            state.connection_or_recent_address_at(conn, expired_at),
+            None
+        );
+        assert_eq!(state.peer_abuse_address_at(&peer, expired_at), None);
+
+        let now = Instant::now();
+        let overflow = 8usize;
+        for i in 0..(RECENT_ADDRESS_CAP + overflow) {
+            state.record_recent_addresses_at(
+                ConnectionId::new_unchecked(100_000 + i),
+                PeerId::random(),
+                &addr,
+                now,
+            );
+        }
+        assert_eq!(state.recent_connection_addresses.len(), RECENT_ADDRESS_CAP);
+        assert_eq!(state.recent_peer_addresses.len(), RECENT_ADDRESS_CAP);
+        assert_eq!(
+            state.connection_or_recent_address_at(ConnectionId::new_unchecked(100_000), now),
+            None
+        );
+        assert_eq!(
+            state.connection_or_recent_address_at(
+                ConnectionId::new_unchecked(100_000 + RECENT_ADDRESS_CAP + overflow - 1),
+                now,
+            ),
+            Some(addr)
+        );
+    }
+
+    #[test]
+    fn idle_ip_buckets_are_purged_when_refilled_and_bounded_at_cap() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let start = Instant::now();
+        let idle_ip = std::net::Ipv4Addr::new(198, 51, 100, 10);
+        let idle_bucket = IpBucket::from_ip(IpAddr::V4(idle_ip));
+        let idle_addr: Multiaddr = format!("/ip4/{idle_ip}/udp/3006/quic-v1")
+            .parse()
+            .expect("valid multiaddr");
+        let idle_conn = ConnectionId::new_unchecked(200_000);
+        state.track_connection(
+            idle_conn,
+            PeerId::random(),
+            &idle_addr,
+            dialer_endpoint(idle_addr.clone()),
+        );
+        for _ in 0..10 {
+            assert!(matches!(
+                state.admit_gossip_from_connection_at(idle_conn, 10, 1, start),
+                GossipBucketAdmission::Admitted { .. }
+            ));
+        }
+        state.lost_connection(idle_conn);
+        assert!(state.ip_bucket_info.contains_key(&idle_bucket));
+
+        // Still depleted halfway through refill: must remain tracked.
+        state.reset_requests_at(start + Duration::from_secs(5));
+        assert!(state.ip_bucket_info.contains_key(&idle_bucket));
+
+        // Fully refilled idle entry is evicted on reset.
+        state.reset_requests_at(start + Duration::from_secs(11));
+        assert!(!state.ip_bucket_info.contains_key(&idle_bucket));
+
+        // Active connected peer survives capacity eviction while oldest idle bucket is dropped.
+        let active_ip = std::net::Ipv4Addr::new(198, 51, 100, 1);
+        let active_bucket = IpBucket::from_ip(IpAddr::V4(active_ip));
+        let active_addr: Multiaddr = format!("/ip4/{active_ip}/udp/3006/quic-v1")
+            .parse()
+            .expect("valid multiaddr");
+        let active_conn = ConnectionId::new_unchecked(200_001);
+        state.track_connection(
+            active_conn,
+            PeerId::random(),
+            &active_addr,
+            dialer_endpoint(active_addr.clone()),
+        );
+
+        let base = Instant::now();
+        let gossip_count = MAX_IDLE_IP_BUCKETS - 2;
+        for i in 0..gossip_count {
+            let ip = std::net::Ipv4Addr::from(0x0a00_ffffu32 - i as u32);
+            let addr: Multiaddr = format!("/ip4/{ip}/udp/3006/quic-v1")
+                .parse()
+                .expect("valid multiaddr");
+            let conn = ConnectionId::new_unchecked(300_000 + i);
+            let ts = base + Duration::from_micros(i as u64);
+            state.record_recent_addresses_at(conn, PeerId::random(), &addr, ts);
+            if i == 0 {
+                // Partially drain a refilling bucket so the sweep stamps
+                // `gossip.last_refill = sweep_ts` without making it full; it
+                // must still be evicted first by `last_activity` order.
+                for _ in 0..50 {
+                    assert!(matches!(
+                        state.admit_gossip_from_connection_at(conn, 100, 1, ts),
+                        GossipBucketAdmission::Admitted { .. }
+                    ));
+                }
+            } else {
+                assert!(matches!(
+                    state.admit_gossip_from_connection_at(conn, 2, 0, ts),
+                    GossipBucketAdmission::Admitted { .. }
+                ));
+            }
+        }
+
+        let req_ip = std::net::Ipv4Addr::from(0x0a01_0000u32);
+        let recent_req_bucket = IpBucket::from_ip(IpAddr::V4(req_ip));
+        let req_addr: Multiaddr = format!("/ip4/{req_ip}/udp/3006/quic-v1")
+            .parse()
+            .expect("valid multiaddr");
+        let req_conn = ConnectionId::new_unchecked(400_000);
+        let req_ts = base + Duration::from_secs(1);
+        state.record_recent_addresses_at(req_conn, PeerId::random(), &req_addr, req_ts);
+        assert!(matches!(
+            state.admit_request_from_connection_at(req_conn, 1, req_ts),
+            IpBucketAdmission::Admitted {
+                count: 1,
+                limit: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            state.admit_request_from_connection_at(req_conn, 1, req_ts),
+            IpBucketAdmission::Rejected {
+                count: 2,
+                limit: 1,
+                ..
+            }
+        ));
+
+        let sweep_ts = base + IP_BUCKET_SWEEP_INTERVAL + Duration::from_secs(1);
+        for j in 0..8usize {
+            let ip = std::net::Ipv4Addr::from(0x0a00_0001u32 + j as u32);
+            let addr: Multiaddr = format!("/ip4/{ip}/udp/3006/quic-v1")
+                .parse()
+                .expect("valid multiaddr");
+            let conn = ConnectionId::new_unchecked(400_001 + j);
+            let ts = sweep_ts + Duration::from_micros(j as u64);
+            state.record_recent_addresses_at(conn, PeerId::random(), &addr, ts);
+            assert!(matches!(
+                state.admit_gossip_from_connection_at(conn, 2, 0, ts),
+                GossipBucketAdmission::Admitted { .. }
+            ));
+        }
+
+        assert!(state.ip_bucket_info.len() <= MAX_IDLE_IP_BUCKETS);
+        assert!(state.ip_bucket_info.contains_key(&active_bucket));
+        assert!(state.ip_bucket_info.contains_key(&recent_req_bucket));
+        let oldest_bucket = IpBucket::from_ip(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_ffffu32)));
+        assert!(!state.ip_bucket_info.contains_key(&oldest_bucket));
     }
 }

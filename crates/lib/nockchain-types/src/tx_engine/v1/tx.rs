@@ -1,12 +1,14 @@
 use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockchain_math::belt::Belt;
+use nockchain_math::belt::{based_check, Belt};
 use nockchain_math::noun_ext::NounMathExtHandle;
 use nockchain_math::owned_based_noun::{owned_based_noun_decode_error, OwnedBasedNoun};
 use nockchain_math::structs::{collect_zmap_entries_strict, HoonList};
-use nockchain_math::zoon::common::DefaultTipHasher;
+use nockchain_math::tip5;
+use nockchain_math::zoon::common::{dor_tip, lth_tip, DefaultTipHasher, OwnedZoonError};
 use nockchain_math::zoon::zmap::{self, ZMap};
 use nockchain_math::zoon::zset::ZSet;
 use nockvm::ext::make_tas;
+use nockvm::jets::JetErr;
 use nockvm::noun::{Noun, NounAllocator, NounSpace, D};
 use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 
@@ -85,7 +87,273 @@ impl NounDecode for RawTx {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("failed to encode v1 noun: {0}")]
+pub struct V1NounEncodeError(pub String);
+
+impl V1NounEncodeError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+fn ensure_u64_based(value: u64, field: &'static str) -> Result<(), V1NounEncodeError> {
+    if based_check(value) {
+        Ok(())
+    } else {
+        Err(V1NounEncodeError::new(format!(
+            "{field} atom is not based: {value}"
+        )))
+    }
+}
+
+fn ensure_hash_based(hash: &Hash, field: &'static str) -> Result<(), V1NounEncodeError> {
+    for belt in &hash.0 {
+        ensure_u64_based(belt.0, field)?;
+    }
+    Ok(())
+}
+
+fn ensure_name_based(name: &Name, field: &'static str) -> Result<(), V1NounEncodeError> {
+    ensure_hash_based(&name.first, field)?;
+    ensure_hash_based(&name.last, field)
+}
+
+fn ensure_pubkey_based(
+    pubkey: &SchnorrPubkey,
+    field: &'static str,
+) -> Result<(), V1NounEncodeError> {
+    for belt in pubkey.0.x.0.iter().chain(pubkey.0.y.0.iter()) {
+        ensure_u64_based(belt.0, field)?;
+    }
+    Ok(())
+}
+
+fn ensure_schnorr_sig_based(
+    sig: &SchnorrSignature,
+    field: &'static str,
+) -> Result<(), V1NounEncodeError> {
+    for belt in sig.chal.iter().chain(sig.sig.iter()) {
+        ensure_u64_based(belt.0, field)?;
+    }
+    Ok(())
+}
+
+struct HashedNounEntry {
+    key: Noun,
+    value: Option<Noun>,
+    tip: [u64; 5],
+    double_tip: [u64; 5],
+}
+
+struct CachedTreapNode {
+    entry: HashedNounEntry,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+fn hash_noun_entry<A: NounAllocator>(
+    allocator: &mut A,
+    key: Noun,
+    value: Option<Noun>,
+) -> Result<HashedNounEntry, JetErr> {
+    let space = allocator.noun_space();
+    let tip_digest = tip5::hash::hash_noun_varlen_digest(allocator, key, &space)?;
+    let mut ten_cell = [0u64; 10];
+    ten_cell[0..5].copy_from_slice(&tip_digest);
+    ten_cell[5..10].copy_from_slice(&tip_digest);
+    if !ten_cell
+        .iter()
+        .all(|&x| nockchain_math::belt::based_check(x))
+    {
+        return Err(nockvm::jets::util::BAIL_EXIT);
+    }
+    let double_tip = tip5::hash::hash_ten_cell(ten_cell);
+    Ok(HashedNounEntry {
+        key,
+        value,
+        tip: tip_digest,
+        double_tip,
+    })
+}
+
+fn digest_lt_or_dor<A: NounAllocator>(
+    allocator: &mut A,
+    a_digest: &[u64; 5],
+    mut a_key: Noun,
+    b_digest: &[u64; 5],
+    mut b_key: Noun,
+) -> Result<bool, JetErr> {
+    if a_digest == b_digest {
+        dor_tip(allocator, &mut a_key, &mut b_key)
+    } else {
+        Ok(lth_tip(a_digest, b_digest))
+    }
+}
+
+fn treap_insert<A: NounAllocator>(
+    allocator: &mut A,
+    nodes: &mut Vec<CachedTreapNode>,
+    root: Option<usize>,
+    mut candidate: HashedNounEntry,
+) -> Result<Option<usize>, JetErr> {
+    let mut path: Vec<(usize, bool)> = Vec::new();
+    let mut cursor = root;
+    while let Some(idx) = cursor {
+        let mut node_key = nodes[idx].entry.key;
+        let node_tip = nodes[idx].entry.tip;
+        if candidate.tip == node_tip
+            && unsafe { allocator.equals(&mut candidate.key, &mut node_key) }
+        {
+            nodes[idx].entry.key = node_key;
+            if let Some(new_val) = candidate.value {
+                nodes[idx].entry.key = candidate.key;
+                nodes[idx].entry.value = Some(new_val);
+            }
+            return Ok(root);
+        }
+        let go_left = digest_lt_or_dor(
+            allocator, &candidate.tip, candidate.key, &node_tip, node_key,
+        )?;
+        path.push((idx, go_left));
+        cursor = if go_left {
+            nodes[idx].left
+        } else {
+            nodes[idx].right
+        };
+    }
+
+    let mut subtree = nodes.len();
+    nodes.push(CachedTreapNode {
+        entry: candidate,
+        left: None,
+        right: None,
+    });
+
+    while let Some((parent_idx, went_left)) = path.pop() {
+        let parent_key = nodes[parent_idx].entry.key;
+        let parent_double = nodes[parent_idx].entry.double_tip;
+        let child_key = nodes[subtree].entry.key;
+        let child_double = nodes[subtree].entry.double_tip;
+        let heap_ok = digest_lt_or_dor(
+            allocator, &parent_double, parent_key, &child_double, child_key,
+        )?;
+        if went_left {
+            if heap_ok {
+                nodes[parent_idx].left = Some(subtree);
+                subtree = parent_idx;
+            } else {
+                let cr = nodes[subtree].right;
+                nodes[parent_idx].left = cr;
+                nodes[subtree].right = Some(parent_idx);
+            }
+        } else if heap_ok {
+            nodes[parent_idx].right = Some(subtree);
+            subtree = parent_idx;
+        } else {
+            let cl = nodes[subtree].left;
+            nodes[parent_idx].right = cl;
+            nodes[subtree].left = Some(parent_idx);
+        }
+    }
+
+    Ok(Some(subtree))
+}
+
+fn treap_to_noun<A: NounAllocator>(
+    allocator: &mut A,
+    nodes: &[CachedTreapNode],
+    root: Option<usize>,
+) -> Noun {
+    let Some(root_idx) = root else {
+        return D(0);
+    };
+    let mut built: Vec<Option<Noun>> = vec![None; nodes.len()];
+    let mut stack: Vec<(usize, bool)> = vec![(root_idx, false)];
+    while let Some((idx, children_done)) = stack.pop() {
+        let node = &nodes[idx];
+        if children_done {
+            let left = node.left.and_then(|i| built[i]).unwrap_or(D(0));
+            let right = node.right.and_then(|i| built[i]).unwrap_or(D(0));
+            let payload = match node.entry.value {
+                Some(value) => nockvm::noun::T(allocator, &[node.entry.key, value]),
+                None => node.entry.key,
+            };
+            built[idx] = Some(nockvm::noun::T(allocator, &[payload, left, right]));
+        } else {
+            stack.push((idx, true));
+            if let Some(right) = node.right {
+                stack.push((right, false));
+            }
+            if let Some(left) = node.left {
+                stack.push((left, false));
+            }
+        }
+    }
+    built[root_idx].unwrap_or(D(0))
+}
+
+pub(crate) fn build_cached_zset<A: NounAllocator>(
+    allocator: &mut A,
+    items: Vec<Noun>,
+    label: &'static str,
+) -> Result<Noun, V1NounEncodeError> {
+    let mut nodes = Vec::with_capacity(items.len());
+    let mut root = None;
+    for item in items {
+        let entry = hash_noun_entry(allocator, item, None)
+            .map_err(|err| V1NounEncodeError::new(format!("{label}: {err}")))?;
+        root = treap_insert(allocator, &mut nodes, root, entry)
+            .map_err(|err| V1NounEncodeError::new(format!("{label}: {err}")))?;
+    }
+    Ok(treap_to_noun(allocator, &nodes, root))
+}
+
+pub(crate) fn build_cached_zmap<A: NounAllocator>(
+    allocator: &mut A,
+    entries: Vec<(Noun, Noun)>,
+    label: &'static str,
+) -> Result<Noun, V1NounEncodeError> {
+    let mut nodes = Vec::with_capacity(entries.len());
+    let mut root = None;
+    for (key, value) in entries {
+        let entry = hash_noun_entry(allocator, key, Some(value))
+            .map_err(|err| V1NounEncodeError::new(format!("{label}: {err}")))?;
+        root = treap_insert(allocator, &mut nodes, root, entry)
+            .map_err(|err| V1NounEncodeError::new(format!("{label}: {err}")))?;
+    }
+    Ok(treap_to_noun(allocator, &nodes, root))
+}
+
+fn try_encode_signature<A: NounAllocator>(
+    allocator: &mut A,
+    signature: &Signature,
+) -> Result<Noun, V1NounEncodeError> {
+    for (pubkey, sig) in &signature.0 {
+        ensure_pubkey_based(pubkey, "signature.pubkey")?;
+        ensure_schnorr_sig_based(sig, "signature.sig")?;
+    }
+    let mut entries = Vec::with_capacity(signature.0.len());
+    for (pubkey, sig) in &signature.0 {
+        let key = pubkey.to_noun(allocator);
+        let value = sig.to_noun(allocator);
+        entries.push((key, value));
+    }
+    build_cached_zmap(allocator, entries, "signature z-map")
+}
+
 impl RawTx {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        ensure_hash_based(&self.id, "raw_tx.id")?;
+        let version = self.version.to_noun(allocator);
+        let id = self.id.to_noun(allocator);
+        let spends = self.spends.try_to_noun(allocator)?;
+        Ok(nockvm::noun::T(allocator, &[version, id, spends]))
+    }
+
     pub fn compute_id(&self) -> Result<TxId, RawTxIdError> {
         self.hash_digest()
     }
@@ -273,6 +541,24 @@ impl Transaction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spends(pub Vec<(Name, Spend)>);
 
+impl Spends {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        for (name, _) in &self.0 {
+            ensure_name_based(name, "spends.name")?;
+        }
+        let mut entries = Vec::with_capacity(self.0.len());
+        for (name, spend) in &self.0 {
+            let key = name.to_noun(allocator);
+            let value = spend.try_to_noun(allocator)?;
+            entries.push((key, value));
+        }
+        build_cached_zmap(allocator, entries, "spends z-map")
+    }
+}
+
 impl NounEncode for Spends {
     fn to_noun<A: NounAllocator>(&self, allocator: &mut A) -> Noun {
         ZMap::try_from_entries(self.0.clone())
@@ -311,8 +597,94 @@ pub struct Spend1 {
     pub fee: Nicks,
 }
 
+impl Spend {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        match self {
+            Spend::Legacy(legacy) => {
+                let payload = legacy.try_to_noun(allocator)?;
+                Ok(nockvm::noun::T(allocator, &[D(0), payload]))
+            }
+            Spend::Witness(witness) => {
+                let payload = witness.try_to_noun(allocator)?;
+                Ok(nockvm::noun::T(allocator, &[D(1), payload]))
+            }
+        }
+    }
+}
+
+impl Spend0 {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        let fee_u64 = u64::try_from(self.fee.0)
+            .map_err(|_| V1NounEncodeError::new("spend0.fee exceeded u64"))?;
+        ensure_u64_based(fee_u64, "spend0.fee")?;
+        let signature = try_encode_signature(allocator, &self.signature)?;
+        let seeds = self.seeds.try_to_noun(allocator)?;
+        let fee = self.fee.to_noun(allocator);
+        Ok(nockvm::noun::T(allocator, &[signature, seeds, fee]))
+    }
+}
+
+impl Spend1 {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        let fee_u64 = u64::try_from(self.fee.0)
+            .map_err(|_| V1NounEncodeError::new("spend1.fee exceeded u64"))?;
+        ensure_u64_based(fee_u64, "spend1.fee")?;
+        let witness = self.witness.try_to_noun(allocator)?;
+        let seeds = self.seeds.try_to_noun(allocator)?;
+        let fee = self.fee.to_noun(allocator);
+        Ok(nockvm::noun::T(allocator, &[witness, seeds, fee]))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seeds(pub Vec<Seed>);
+
+impl Seeds {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        let mut items = Vec::with_capacity(self.0.len());
+        for seed in &self.0 {
+            items.push(seed.try_to_noun(allocator)?);
+        }
+        build_cached_zset(allocator, items, "seeds z-set")
+    }
+}
+
+impl Seed {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        if let Some(source) = &self.output_source {
+            ensure_hash_based(&source.hash, "seed.output_source.hash")?;
+        }
+        ensure_hash_based(&self.lock_root, "seed.lock_root")?;
+        let gift_u64 = u64::try_from(self.gift.0)
+            .map_err(|_| V1NounEncodeError::new("seed.gift exceeded u64"))?;
+        ensure_u64_based(gift_u64, "seed.gift")?;
+        ensure_hash_based(&self.parent_hash, "seed.parent_hash")?;
+        let output_source = self.output_source.to_noun(allocator);
+        let lock_root = self.lock_root.to_noun(allocator);
+        let note_data = self.note_data.try_to_noun(allocator)?;
+        let gift = self.gift.to_noun(allocator);
+        let parent_hash = self.parent_hash.to_noun(allocator);
+        Ok(nockvm::noun::T(
+            allocator,
+            &[output_source, lock_root, note_data, gift, parent_hash],
+        ))
+    }
+}
 
 impl NounEncode for Seeds {
     fn to_noun<A: NounAllocator>(&self, allocator: &mut A) -> Noun {
@@ -358,6 +730,28 @@ impl Witness {
             hax,
             tim: 0,
         }
+    }
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        let tim_u64 = u64::try_from(self.tim)
+            .map_err(|_| V1NounEncodeError::new("witness.tim exceeded u64"))?;
+        ensure_u64_based(tim_u64, "witness.tim")?;
+        let lmp = self.lock_merkle_proof.try_to_noun(allocator)?;
+        let pkh = self.pkh_signature.try_to_noun(allocator)?;
+        for entry in &self.hax {
+            ensure_hash_based(&entry.hash, "witness.hax.hash")?;
+        }
+        let mut hax_entries = Vec::with_capacity(self.hax.len());
+        for entry in &self.hax {
+            let key = entry.hash.to_noun(allocator);
+            let value_noun = entry.value.to_noun(allocator);
+            hax_entries.push((key, value_noun));
+        }
+        let hax = build_cached_zmap(allocator, hax_entries, "witness hax z-map")?;
+        let tim = self.tim.to_noun(allocator);
+        Ok(nockvm::noun::T(allocator, &[lmp, pkh, hax, tim]))
     }
 }
 
@@ -430,6 +824,24 @@ pub struct PkhSignature(pub Vec<PkhSignatureEntry>);
 impl PkhSignature {
     pub fn new(entries: Vec<PkhSignatureEntry>) -> Self {
         Self(entries)
+    }
+
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        for entry in &self.0 {
+            ensure_hash_based(&entry.pkh, "pkh_signature.pkh")?;
+            ensure_pubkey_based(&entry.pubkey, "pkh_signature.pubkey")?;
+            ensure_schnorr_sig_based(&entry.signature, "pkh_signature.signature")?;
+        }
+        let mut entries = Vec::with_capacity(self.0.len());
+        for entry in &self.0 {
+            let key = entry.pkh.to_noun(allocator);
+            let value = entry.to_noun(allocator);
+            entries.push((key, value));
+        }
+        build_cached_zmap(allocator, entries, "pkh-signature z-map")
     }
 }
 
@@ -560,6 +972,32 @@ impl LockMerkleProof {
             Self::Stub(proof) => (proof.spend_condition, proof.axis, proof.proof),
         }
     }
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        match self {
+            Self::Full(full) => {
+                ensure_u64_based(full.version, "lock_merkle_proof.version")?;
+                ensure_u64_based(full.axis, "lock_merkle_proof.axis")?;
+                let version = full.version.to_noun(allocator);
+                let spend_condition = full.spend_condition.try_to_noun(allocator)?;
+                let axis = full.axis.to_noun(allocator);
+                let proof = full.proof.try_to_noun(allocator)?;
+                Ok(nockvm::noun::T(
+                    allocator,
+                    &[version, spend_condition, axis, proof],
+                ))
+            }
+            Self::Stub(stub) => {
+                ensure_u64_based(stub.axis, "lock_merkle_proof.axis")?;
+                let spend_condition = stub.spend_condition.try_to_noun(allocator)?;
+                let axis = stub.axis.to_noun(allocator);
+                let proof = stub.proof.try_to_noun(allocator)?;
+                Ok(nockvm::noun::T(allocator, &[spend_condition, axis, proof]))
+            }
+        }
+    }
 }
 
 impl NounDecode for LockMerkleProof {
@@ -580,6 +1018,19 @@ impl NounDecode for LockMerkleProof {
 pub struct MerkleProof {
     pub root: Hash,
     pub path: Vec<Hash>,
+}
+
+impl MerkleProof {
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        ensure_hash_based(&self.root, "merkle_proof.root")?;
+        for hash in &self.path {
+            ensure_hash_based(hash, "merkle_proof.path")?;
+        }
+        Ok(self.to_noun(allocator))
+    }
 }
 
 impl NounEncode for MerkleProof {
@@ -709,6 +1160,16 @@ impl Lock {
     pub fn hash(&self) -> Result<Hash, LockHashError> {
         self.hash_digest()
     }
+
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        for sc in self.flatten_spend_conditions() {
+            sc.validate_for_noun()?;
+        }
+        Ok(self.to_noun(allocator))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -746,6 +1207,37 @@ impl SpendCondition {
             }
         }
         None
+    }
+    fn validate_for_noun(&self) -> Result<(), V1NounEncodeError> {
+        for primitive in &self.0 {
+            match primitive {
+                LockPrimitive::Pkh(pkh) => ensure_u64_based(pkh.m, "pkh.m")?,
+                LockPrimitive::Tim(tim) => {
+                    if let Some(min) = &tim.rel.min {
+                        ensure_u64_based(min.0 .0, "tim.rel.min")?;
+                    }
+                    if let Some(max) = &tim.rel.max {
+                        ensure_u64_based(max.0 .0, "tim.rel.max")?;
+                    }
+                    if let Some(min) = &tim.abs.min {
+                        ensure_u64_based(min.0 .0, "tim.abs.min")?;
+                    }
+                    if let Some(max) = &tim.abs.max {
+                        ensure_u64_based(max.0 .0, "tim.abs.max")?;
+                    }
+                }
+                LockPrimitive::Hax(_) | LockPrimitive::Burn => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        self.validate_for_noun()?;
+        Ok(self.to_noun(allocator))
     }
 }
 
@@ -845,14 +1337,21 @@ pub struct Pkh {
 }
 
 impl Pkh {
+    pub fn try_new<I>(m: u64, hashes: I) -> Result<Self, OwnedZoonError>
+    where
+        I: IntoIterator<Item = Hash>,
+    {
+        Ok(Self {
+            m,
+            hashes: ZSet::try_from_items(hashes)?,
+        })
+    }
+
     pub fn new<I>(m: u64, hashes: I) -> Self
     where
         I: IntoIterator<Item = Hash>,
     {
-        Self {
-            m,
-            hashes: ZSet::try_from_items(hashes).expect("pkh hash z-set should build"),
-        }
+        Self::try_new(m, hashes).expect("pkh hash z-set should build")
     }
 }
 
@@ -890,11 +1389,18 @@ pub struct LockTimeBounds {
 pub struct Hax(pub ZSet<Hash>);
 
 impl Hax {
+    pub fn try_new<I>(hashes: I) -> Result<Self, OwnedZoonError>
+    where
+        I: IntoIterator<Item = Hash>,
+    {
+        Ok(Self(ZSet::try_from_items(hashes)?))
+    }
+
     pub fn new<I>(hashes: I) -> Self
     where
         I: IntoIterator<Item = Hash>,
     {
-        Self(ZSet::try_from_items(hashes).expect("hax z-set should build"))
+        Self::try_new(hashes).expect("hax z-set should build")
     }
 }
 
@@ -2006,5 +2512,126 @@ mod tests {
         let decoded = Lock::from_noun(&noun, &space).expect("lock should decode");
         assert_eq!(decoded.spend_condition_count(), 4);
         assert_eq!(decoded.flatten_spend_conditions().len(), 4);
+    }
+
+    #[test]
+    fn raw_tx_try_to_noun_rejects_invalid_note_data_key_without_panicking() {
+        use nockchain_math::owned_based_noun::OwnedBasedNoun;
+
+        use super::super::note::{NoteData, NoteDataEntry};
+        use super::{PkhSignature, Seed, Seeds, Spend1, Spends};
+
+        let hash = Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let make_tx = |key: &str| RawTx {
+            version: Version::V1,
+            id: hash.clone(),
+            spends: Spends(vec![(
+                Name::new(hash.clone(), hash.clone()),
+                Spend::Witness(Spend1 {
+                    witness: Witness::new(
+                        LockMerkleProof::new_stub(
+                            SpendCondition::new(vec![LockPrimitive::Burn]),
+                            1,
+                            MerkleProof {
+                                root: hash.clone(),
+                                path: vec![],
+                            },
+                        ),
+                        PkhSignature(vec![]),
+                        vec![],
+                    ),
+                    seeds: Seeds(vec![Seed {
+                        output_source: None,
+                        lock_root: hash.clone(),
+                        note_data: NoteData::new(vec![NoteDataEntry::new(
+                            key.to_string(),
+                            OwnedBasedNoun::atom(Belt(7)),
+                        )]),
+                        gift: Nicks(10),
+                        parent_hash: hash.clone(),
+                    }]),
+                    fee: Nicks(1),
+                }),
+            )]),
+        };
+
+        let mut slab: NounSlab<NockJammer> = NounSlab::new();
+        assert!(make_tx("ok").try_to_noun(&mut slab).is_ok());
+        assert!(make_tx("123456789").try_to_noun(&mut slab).is_err());
+        assert!(make_tx("ok\0").try_to_noun(&mut slab).is_err());
+    }
+
+    #[test]
+    fn seeds_and_spends_try_to_noun_match_to_noun() {
+        use nockchain_math::owned_based_noun::OwnedBasedNoun;
+
+        use super::super::note::{NoteData, NoteDataEntry};
+        use super::{PkhSignature, Seed, Seeds, Spend1, Spends};
+
+        let make_seed = |n: u64| Seed {
+            output_source: None,
+            lock_root: Hash::from_limbs(&[n, n + 1, n + 2, n + 3, n + 4]),
+            note_data: NoteData::new(vec![
+                NoteDataEntry::new("alpha".to_string(), OwnedBasedNoun::atom(Belt(n))),
+                NoteDataEntry::new("beta".to_string(), OwnedBasedNoun::atom(Belt(n + 100))),
+            ]),
+            gift: Nicks(n as usize * 10 + 1),
+            parent_hash: Hash::from_limbs(&[n + 10, n + 11, n + 12, n + 13, n + 14]),
+        };
+
+        let mut slab: NounSlab<NockJammer> = NounSlab::new();
+        let empty = Seeds(vec![]);
+        let mut empty_actual = empty
+            .try_to_noun(&mut slab)
+            .expect("empty seeds should encode");
+        let mut empty_expected = empty.to_noun(&mut slab);
+        assert!(unsafe { slab.equals(&mut empty_actual, &mut empty_expected) });
+
+        let seeds = Seeds(vec![
+            make_seed(5),
+            make_seed(1),
+            make_seed(4),
+            make_seed(2),
+            make_seed(1),
+            make_seed(6),
+            make_seed(3),
+        ]);
+        let mut actual = seeds
+            .try_to_noun(&mut slab)
+            .expect("multi-seed z-set should encode");
+        let mut expected = seeds.to_noun(&mut slab);
+        assert!(unsafe { slab.equals(&mut actual, &mut expected) });
+
+        let make_spend = |n: u64, fee: usize| {
+            let root = Hash::from_limbs(&[n, 2, 3, 4, 5]);
+            (
+                Name::new(root.clone(), Hash::from_limbs(&[9, 8, 7, 6, n])),
+                Spend::Witness(Spend1 {
+                    witness: Witness::new(
+                        LockMerkleProof::new_stub(
+                            SpendCondition::new(vec![LockPrimitive::Burn]),
+                            1,
+                            MerkleProof { root, path: vec![] },
+                        ),
+                        PkhSignature(vec![]),
+                        vec![],
+                    ),
+                    seeds: Seeds(vec![make_seed(n), make_seed(n + 50)]),
+                    fee: Nicks(fee),
+                }),
+            )
+        };
+        let spends = Spends(vec![
+            make_spend(3, 10),
+            make_spend(1, 20),
+            make_spend(4, 30),
+            make_spend(1, 99),
+            make_spend(2, 40),
+        ]);
+        let mut actual_spends = spends
+            .try_to_noun(&mut slab)
+            .expect("multi-spend z-map should encode");
+        let mut expected_spends = spends.to_noun(&mut slab);
+        assert!(unsafe { slab.equals(&mut actual_spends, &mut expected_spends) });
     }
 }

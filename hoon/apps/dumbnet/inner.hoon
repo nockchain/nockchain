@@ -1130,7 +1130,7 @@
       =/  cause  ((soft cause:dk) dat)
       ?~  cause
         ~>  %slog.[1 [%leaf "Error: badly formatted cause, should never occur."]]
-        ~&  ;;([thing=@t ver=@ type=@t] [-.dat +<.dat +>-.dat])
+        ~&  ?:(?=([@ @ @ *] dat) [thing=`@t`-.dat ver=`@`+<.dat type=`@t`+>-.dat] %malformed-cause)
         =/  peer-id  (get-peer-id wir)
         ?~  peer-id
           `k
@@ -1199,7 +1199,7 @@
         ::  is not a genesis block, throw it out and inform the king. note this
         ::  must be a %liar effect since genesis blocks have no powork and are
         ::  thus cheap to make, so we cannot trust their block-id.
-        [[(liar-effect wir %not-a-genesis-block)]~ k]
+        [(liar-effect wir %not-a-genesis-block) k]
       ::  heard valid genesis block
       ~>  %slog.[0 leaf+"heard-genesis-block: Validated genesis block!"]
       (accept-block now eny pag *tx-acc:t)
@@ -1221,7 +1221,7 @@
         (legacy-v4-proof-artifact:con u.pow)
       ?:  legacy-v4
         :_  k
-        [(liar-effect wir %legacy-v4-proof-artifact)]~
+        (liar-effect wir %legacy-v4-proof-artifact)
       ::
       ?~  heaviest-block.c.k
         =/  peer-id=(unit @)  (get-peer-id wir)
@@ -1260,7 +1260,7 @@
       ?.  (check-digest:page:t pag)
         ~>  %slog.[1 leaf+"heard-block: Digest is not valid"]
         :_  k
-        [(liar-effect wir %page-digest-invalid)]~
+        (liar-effect wir %page-digest-invalid)
       ::
       ::  since we know the digest is valid, we want to tell the runtime
       ::  to start tracking that block-id.
@@ -1300,7 +1300,7 @@
           ::  ID. The exact v5 envelope failed, not necessarily the semantic
           ::  block represented by object 0.
           :_  k
-          [(liar-effect wir %failed-pow-witness)]~
+          (liar-effect wir %failed-pow-witness)
         :_  k
         %+  snoc  block-effs
         [%liar-block-id ~(digest get:page:t pag) %failed-pow-check]
@@ -1348,6 +1348,10 @@
       ?~  peer-id
         ~|("heard-elders: Unsupported wire: {<wir>}" !!)
       =/  ids-lent  (lent ids)
+      ?:  =(0 ids-lent)
+        ~>  %slog.[1 'heard-elders: Empty parent hashes list received']
+        :_  k
+        [%liar-peer u.peer-id %empty-parent-hashes]~
       ?:  (gth ids-lent 24)
         ~>  %slog.[1 'heard-elders: More than 24 parent hashes received']
         :_  k
@@ -1527,7 +1531,7 @@
       ::  check if the raw-tx contents are in base field
       ?.  (based:raw-tx:t raw)
         :_  k
-        [(liar-effect wir %raw-tx-not-based)]~
+        (liar-effect wir %raw-tx-not-based)
       ::
       ::  Mempool admission includes the empty-page overhead in the transaction
       ::  size and rejects transactions that cannot fit within max-block-size.
@@ -1552,63 +1556,27 @@
           ==
         ~>  %slog.[1 log-message]
         :_  k
-        [(liar-effect wir %tx-id-invalid)]~
+        (liar-effect wir %tx-id-invalid)
       ?.  (valid-stub-axes:raw-tx:t raw)
         `k
+      =/  has-heaviest=?  !=(~ heaviest-block.c.k)
+      ?.  has-heaviest
+        ~>  %slog.[1 'heard-tx: No heaviest block yet, discarding transaction']
+        `k
+      ::
       =/  id-b58  (to-b58:hash:t computed-id)
-      ~>  %slog.[0 (cat 3 'heard-tx: Raw transaction id: ' id-b58)]
-      ::
-      ::  A retained transaction follows resend policy, not today's fee floor.
-      ::  For new bodies, the fee depends only on the typed spends and height.
-      ::  A fee failure discards without effects, just like a body failure.
-      ::  Check it before verifying signatures or constructing merged outputs.
-      =/  retained=?  (has-raw-tx:con computed-id)
-      =/  fee-valid=?
-        ?:  retained  %.y
-        ?^  -.raw  %.y
-        (meets-min-fee:spends:t [spends.raw get-cur-height:con])
-      ?.  fee-valid
-        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
-        `k
-      ::  Only an unsolicited new spend needs inputs at our tip. A pending
-      ::  page can spend on another branch, and a retained tx can already be
-      ::  mined. Neither may bypass body validation on the strength of its ID.
-      =/  pending=?  ?&(!retained (needed-by-block:con computed-id))
-      ?:  ?&  ?=(@ -.raw)
-              !retained
-              !pending
-              !(inputs-in-heaviest-balance:con raw)
-          ==
-        ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
-        `k
-      =/  body-valid=?
-        ?^  -.raw
-          (validate:raw-tx:t raw)
-        ::  Basedness and ID were checked above; validate the v1 spends once.
-        (validate:spends:v1:t spends.raw)
-      ?.  body-valid
-        ~>  %slog.[1 'heard-tx: Transaction invalid, discarding']
-        `k
-      =/  cand-height=page-number:t
-        +(get-cur-height:con)
-      ::  Merged output sources depend only on the body's seeds, not the
-      ::  input balance, activation height, or output origin-page.
-      =/  outputs-valid=?
-        ?^  -.raw
-          %.y
-        =/  built=tx:t  (new:tx:t raw cand-height)
-        (validate:outputs:t ~(outputs get:tx:t built))
-      ?.  outputs-valid
-        ~>  %slog.[1 'heard-tx: Transaction outputs invalid, discarding']
-        `k
-      ::
-      ::  check if we already have raw-tx
-      ?:  retained
+      ::  check if we already have raw-tx before expensive spend verification
+      ?:  (has-raw-tx:con computed-id)
+        =/  stored=raw-tx:t  (got-raw-tx:con computed-id)
+        ?.  =(raw stored)
+          ~>  %slog.[1 'heard-tx: Ignoring variant payload for known tx-id']
+          `k
         ::  Duplicate txs are never re-added to the mempool. Peer-origin
         ::  duplicates emit only %seen; echoing them would create gossip loops.
         ::  Local grpc duplicates are operator re-submissions and are gossiped
-        ::  immediately. New-heaviest events also announce retained txs, but
-        ::  wallet resends should not wait for block progress.
+        ::  immediately using the already-validated stored raw-tx. New-heaviest
+        ::  events also announce retained txs, but wallet resends should not
+        ::  wait for block progress.
         =/  re-gossip=?  (local-tx-submission wir)
         =/  log-message
           %^  cat  3
@@ -1621,13 +1589,23 @@
           [%seen %tx computed-id]~
         :_  k
         ?.  re-gossip  seen
-        [[%gossip [%local %local-resend ~] %0 %heard-tx raw] seen]
+        [[%gossip [%local %local-resend ~] %0 %heard-tx stored] seen]
       ::
+      =/  cur-height=page-number:t
+        get-cur-height:con
+      =/  cand-height=page-number:t
+        +(cur-height)
+      ::  A transaction explicitly requested by a pending block must bypass
+      ::  heaviest-tip pre-filters (including v0 cutover and next-height fee
+      ::  gating) so competing or boundary-height pending blocks cannot
+      ::  deadlock waiting on a valid missing transaction.
+      =/  is-needed=?  (needed-by-block:con computed-id)
       ::  v0 transactions are unmineable when the next candidate height is
       ::  at/after the v1 cutover (tx-acc rejects them with
       ::  %v0-tx-after-cutoff). Discard them on receipt so they cannot lock
       ::  inputs or be re-gossipped forever.
       =/  v0-valid=?
+        ?:  is-needed  %.y
         ?^  -.raw
           (lth cand-height v1-phase.constants.k)
         %.y
@@ -1635,26 +1613,58 @@
         ~>  %slog.[1 'heard-tx: v0 transaction cannot be mined at next height, discarding']
         `k
       ::
-      ::  check if raw-tx is part of a pending block
+      ::  reject v1 transactions that cannot pass the same minimum-fee gate
+      ::  used at block inclusion (checked at cand-height, the next block).
+      ::  Retaining them would lock their inputs and repeatedly re-gossip
+      ::  transactions that can never be mined.
+      =/  fee-valid=?
+        ?:  is-needed  %.y
+        ?^  -.raw
+          %.y
+        (meets-min-fee:spends:t [spends.raw cand-height])
+      ?.  fee-valid
+        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
+        `k
       ::
-      ?:  pending
+      ::  cheap read-only balance/spent pre-filters before spend validation
+      ?.  ?:(is-needed %.y (inputs-in-heaviest-balance:con raw))
+        ::  input(s) in tx not in balance, discard tx
+        ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
+        `k
+      ?:  ?:(is-needed %.n (inputs-spent:con raw))
+        ::  inputs present in spent-by, discard tx
+        ~>  %slog.[1 'heard-tx: Inputs present in spent-by, discarding transaction']
+        `k
+      ::
+      =/  body-valid=?
+        ?^  -.raw
+          (validate:raw-tx:t raw)
+        ::  Basedness, ID, and cheap admission pre-filters were checked above;
+        ::  validate the v1 spends once.
+        (validate:spends:v1:t spends.raw)
+      ?.  body-valid
+        ~>  %slog.[1 'heard-tx: Transaction invalid, discarding']
+        `k
+      ::  Merged output sources depend only on the body's seeds, not the
+      ::  input balance, activation height, or output origin-page.
+      =/  outputs-valid=?
+        ?^  -.raw
+          %.y
+        =/  built=tx:t  (new:tx:t raw cand-height)
+        (validate:outputs:t ~(outputs get:tx:t built))
+      ?.  outputs-valid
+        ~>  %slog.[1 'heard-tx: Transaction outputs invalid, discarding']
+        `k
+      ::
+      ~>  %slog.[0 (cat 3 'heard-tx: Raw transaction id: ' id-b58)]
+      ::
+      ?:  is-needed
         ::  pending blocks are waiting on tx
         ::  Body-local validation precedes all shared-ID state changes.
         =^  work  c.k  (add-raw-tx:con raw)
         ~>  %slog.[0 'heard-tx: Processing ready blocks']
         (process-ready-blocks now eny work raw)
-      ::  V0 keeps its original validation and cutoff before the balance check.
-      ?:  ?&(?=(^ -.raw) !(inputs-in-heaviest-balance:con raw))
-        ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
-        `k
-      ::  all inputs in balance
-      ::
-      ::  check if any inputs are in spent-by
-      ?:  (inputs-spent:con raw)
-        ::  inputs present in spent-by, discard tx
-        ~>  %slog.[1 'heard-tx: Inputs present in spent-by, discarding transaction']
-        `k
-      ::  inputs not present in spent-by
+      ::  no pending blocks waiting on tx; inputs already verified in balance and unspent
       ::  for v1 transactions, validate against current context so
       ::  timelocks and lock requirements are enforced at receipt
       =/  ctx-valid=(reason:t ~)
@@ -1908,10 +1918,14 @@
     ++  liar-effect
       ~/  %liar-effect
       |=  [wir=wire r=term]
-      ^-  effect:dk
+      ^-  (list effect:dk)
       ?+    wir  ~|("liar-effect: Bad wire for liar effect! {<wir>}" !!)
           [%poke %libp2p ver=@ typ=?(%gossip %response) %peer-id id=@ *]
-        [%liar-peer (need (get-peer-id wir)) r]
+        [%liar-peer (need (get-peer-id wir)) r]~
+      ::
+          [%poke %grpc ver=@ %public *]
+        ~>  %slog.[1 (cat 3 'liar-effect: Ignoring invalid public grpc poke: ' r)]
+        ~
       ::
           [%poke %grpc ver=@ *]
         ~|  'liar-effect: ATTN: received a bad block or tx via grpc driver'

@@ -7138,8 +7138,20 @@ async fn route_block_range_marks_future_deferred_blocks_as_prefetch() {
 
     let mut buffered_swarm_actions = VecDeque::new();
     let mut swarm_actions = SwarmActionDispatcher::Buffered(&mut buffered_swarm_actions);
-    route_block_range_envelope_with_dispatcher(
-        peer, &envelope, &scripted_traffic.traffic, &metrics, &state_arc, &mut swarm_actions,
+    envelope.validate().expect("range fixture must validate");
+    let mut remaining_nodes = crate::messages::NETWORK_CUE_MAX_NODES;
+    decode_response_envelope_for_request(
+        &NockchainDataRequest::BlockRangeWithTxs {
+            start_height: 11,
+            len: 2,
+        },
+        &envelope,
+        &mut remaining_nodes,
+    )
+    .expect("range blocks should match the request")
+    .route(
+        peer, &scripted_traffic.traffic, &metrics, &state_arc, &mut swarm_actions,
+        &mut remaining_nodes, &mut None,
     )
     .await
     .expect("future range blocks should defer cleanly");
@@ -9760,6 +9772,15 @@ async fn malformed_authenticated_gossip_pow_is_rejected_before_kernel_work() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
+    driver_state.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     let scripted_traffic =
         build_scripted_traffic_cop(transcript.clone(), Vec::new(), vec![PokeResult::Ack]).await;
     let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(4);
@@ -9785,6 +9806,14 @@ async fn malformed_authenticated_gossip_pow_is_rejected_before_kernel_work() {
     .await
     .expect("malformed authenticated gossip proof should be handled without error");
 
+    match recv_swarm_action(&mut swarm_rx).await {
+        SwarmAction::RecordExclusionOutcome { related_peers, .. } => {
+            assert!(related_peers.contains(&requester_peer_id));
+        }
+        other => panic!(
+            "expected malformed authenticated gossip to record address exclusion, got {other:?}"
+        ),
+    }
     match recv_swarm_action(&mut swarm_rx).await {
         SwarmAction::BlockPeer { peer_id } => assert_eq!(peer_id, requester_peer_id),
         other => panic!("expected malformed authenticated gossip to block peer, got {other:?}"),
@@ -9839,6 +9868,15 @@ async fn authenticated_gossip_routes_to_kernel() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
+    driver_state.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     let scripted_traffic =
         build_scripted_traffic_cop(transcript.clone(), Vec::new(), vec![PokeResult::Ack]).await;
     let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(4);
@@ -14756,7 +14794,7 @@ fn bundle_response_rejects_wrong_height_and_mismatched_block_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() {
+async fn decoded_bundle_routes_block_txs_and_records_unincluded_hints() {
     use tokio::sync::mpsc;
 
     let transcript = DriverTranscript::default();
@@ -14786,14 +14824,17 @@ async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() 
     let (swarm_tx, mut swarm_rx) = mpsc::channel(16);
     let peer = PeerId::random();
 
-    let (block_fact, _) = validate_response_envelope_for_request(
+    let mut remaining_nodes = crate::messages::NETWORK_CUE_MAX_NODES;
+    let mut swarm_actions = SwarmActionDispatcher::Channel(&swarm_tx);
+    decode_response_envelope_for_request(
         &NockchainDataRequest::BlockWithTxsByHeight(height),
         &envelope,
+        &mut remaining_nodes,
     )
-    .expect("bundle should match the request")
-    .expect("singleton should yield its block");
-    route_bundle_envelope(
-        peer, &envelope, block_fact, &scripted_traffic.traffic, &metrics, &driver_state, &swarm_tx,
+    .expect("bundle block should match the request")
+    .route(
+        peer, &scripted_traffic.traffic, &metrics, &driver_state, &mut swarm_actions,
+        &mut remaining_nodes, &mut None,
     )
     .await
     .expect("bundle unpack should succeed");
@@ -16289,6 +16330,15 @@ async fn req_res_driver_inbound_gen2_batch_request_updates_receive_counters() {
 
     let (peer, connection_id, message) =
         recv_request_event(&mut requester, &mut responder, &transcript).await;
+    state_arc.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     run_driver_with_timeout(
         &transcript,
         "driver should process inbound gen2 batch request for receive counter proof",
@@ -18614,6 +18664,15 @@ async fn req_res_driver_responder_fit_stops_before_executing_tail_item() {
         ),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
+    state_arc.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     {
         let mut state = state_arc.lock().await;
         let data_request = decode_request_item_message(&item1_message)
@@ -18764,6 +18823,15 @@ async fn req_res_driver_wholesale_inbound_backpressure_reject_recovers_on_same_c
 
     let (peer, connection_id, message) =
         recv_request_event(&mut requester, &mut responder, &transcript).await;
+    state_arc.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     run_driver_with_timeout(
         &transcript,
         "driver should reject inbound batch before execution when inflight gate is full",
@@ -18958,6 +19026,15 @@ async fn req_res_driver_rejects_replayed_inbound_batch_before_execution() {
         .send_request(&responder_peer_id, request.clone());
     let (peer, connection_id, message) =
         recv_request_event(&mut requester, &mut responder, &transcript).await;
+    state_arc.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
     run_driver_with_timeout(
         &transcript,
         "driver should accept first inbound batch",
@@ -19099,6 +19176,15 @@ async fn req_res_driver_releases_inbound_slot_after_admitted_request_error() {
     let (peer, connection_id, message) =
         recv_request_event(&mut requester, &mut responder, &transcript).await;
     assert_eq!(peer, requester_peer_id);
+    state_arc.lock().await.track_connection(
+        connection_id,
+        peer,
+        &_requester_addr,
+        libp2p::core::ConnectedPoint::Listener {
+            local_addr: responder_addr.clone(),
+            send_back_addr: _requester_addr.clone(),
+        },
+    );
 
     run_driver_with_timeout(
         &transcript,
@@ -19491,6 +19577,167 @@ async fn req_res_driver_bundle_too_large_error_queues_classic_fallback() {
         !state_arc.lock().await.is_peer_non_bundle_capable(&peer),
         "capability downgrade is connection-session metadata, not a permanent identity blacklist"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_res_driver_honest_range_cue_budget_preserves_classic_fallback() {
+    let start_height = 50;
+    let blocks: Vec<_> = [500, 501]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, seed)| {
+            let (envelope, block_id, _, _) =
+                build_bundle_envelope(start_height + offset as u64, &[seed], &[]);
+            BundledBlockWithTxs {
+                block_id,
+                block_message: envelope.message,
+                tx_envelopes: envelope.tx_envelopes.unwrap(),
+                unincluded_tx_ids: envelope.unincluded_tx_ids.unwrap(),
+            }
+        })
+        .collect();
+    // Measure this tiny fixture and vary the local budget, not the wire data.
+    let mut remaining = crate::messages::NETWORK_CUE_MAX_NODES;
+    for block in &blocks {
+        NockchainFact::from_message_bytes_with_budget(&block.block_message, &mut remaining)
+            .expect("fixture block fact");
+        for tx in &block.tx_envelopes {
+            NockchainFact::from_message_bytes_with_budget(&tx.message, &mut remaining)
+                .expect("fixture tx fact");
+        }
+    }
+    let cue_nodes = crate::messages::NETWORK_CUE_MAX_NODES - remaining;
+    let envelope = ResponseEnvelope::heard_block_range_with_txs(blocks);
+
+    for over_budget in [false, true] {
+        let metrics = isolated_test_metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(
+            metrics.clone(),
+            LIBP2P_CONFIG.seen_tx_clear_interval,
+        )));
+        state.lock().await.first_negative = start_height - 1;
+        // A live session retains the deferred blocks after response cleanup.
+        let (mut client, mut server, peer, connection_id) =
+            connected_fallback_test_peer(&state).await;
+        let local_peer = *client.local_peer_id();
+        let request = NockchainRequest::BatchRequest {
+            pow: [0; 16],
+            nonce: 1,
+            items: vec![BatchRequestItem {
+                item_id: 1,
+                message: block_range_with_txs_request_message(start_height, 2).unwrap(),
+            }],
+        };
+
+        let response = NockchainResponse::BatchResult {
+            results: vec![BatchResultItem {
+                item_id: 1,
+                status: BatchResultStatus::Result,
+                error: None,
+                envelope: Some(envelope.clone()),
+            }],
+        };
+        let (request_id, response_message) = fallback_test_wire_response(
+            &mut client,
+            &mut server,
+            &state,
+            &metrics,
+            OutboundRequestContext::new(peer, request),
+            response,
+            connection_id,
+        )
+        .await;
+        let request_response::Message::Response { response, .. } = response_message else {
+            panic!("expected wire response for the range request");
+        };
+        let transcript = DriverTranscript::default();
+        let scripted_traffic = build_scripted_traffic_cop(
+            transcript.clone(),
+            Vec::new(),
+            vec![PokeResult::Ack, PokeResult::Ack],
+        )
+        .await;
+        let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(4);
+        let mut equix_builder = equix::EquiXBuilder::new();
+        run_driver_with_timeout(
+            &transcript,
+            "driver routes an ordinary range up to its local cue budget",
+            handle_outbound_response(
+                peer,
+                request_id,
+                response.message,
+                response.received_bytes.unwrap(),
+                swarm_tx.clone(),
+                &mut equix_builder,
+                local_peer,
+                scripted_traffic.traffic.clone(),
+                metrics.clone(),
+                state.clone(),
+                PeerExclusions::default(),
+                cue_nodes - over_budget as usize,
+            ),
+        )
+        .await
+        .expect("local overflow should be handled without an exchange error");
+
+        let last_retained = if over_budget {
+            start_height
+        } else {
+            start_height + 1
+        };
+        let retained = start_height..=last_retained;
+        {
+            let guard = state.lock().await;
+            assert_eq!(
+                guard.deferred_heard_block_heights(),
+                retained.clone().collect::<Vec<_>>()
+            );
+            assert!(!guard.is_peer_non_range_capable(&peer));
+        }
+        let block_count = retained.clone().count();
+        assert_eq!(
+            scripted_traffic.poke_count.load(Ordering::SeqCst),
+            block_count,
+            "only the admitted blocks' bundled txs should have been poked before height demand"
+        );
+        if over_budget {
+            match swarm_rx.try_recv().expect("queue classic fallback") {
+                SwarmAction::QueueKernelRequest {
+                    peer_id,
+                    request_message,
+                } => {
+                    assert_eq!(peer_id, peer);
+                    assert!(matches!(
+                        decode_request_item_message(&request_message).unwrap(),
+                        NockchainDataRequest::BlockByHeight(height) if height == start_height + 1
+                    ));
+                }
+                other => panic!("expected a classic singleton fallback, got {other:?}"),
+            }
+        }
+        assert_eq!(metrics.local_peer_abuse_recorded.fetch_add(0), 0);
+        assert_eq!(metrics.prefetch_peer_cooldown_total.fetch_add(0), 0);
+        assert!(swarm_rx.try_recv().is_err());
+
+        for height in retained {
+            {
+                let mut guard = state.lock().await;
+                guard.first_negative = height;
+                guard.note_kernel_block_height_requested(height);
+            }
+            assert_eq!(
+                flush_ready_deferred_heard_blocks(&scripted_traffic.traffic, &metrics, &state)
+                    .await
+                    .expect("demand should flush the retained block"),
+                1,
+            );
+        }
+        assert_eq!(
+            scripted_traffic.poke_count.load(Ordering::SeqCst),
+            2 * block_count
+        );
+        assert!(state.lock().await.deferred_heard_block_heights().is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

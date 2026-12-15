@@ -884,8 +884,14 @@
   =.  sp  sp(witness witness.sp(lmp (build-lock-merkle-proof-stub:lock:t lk 1)))
   =.  sp  (sign:spend-1:v1:t sp s:default-keys-1:dhel)
   =/  sps=spends:t  (~(put z-by:zo *spends:t) name.note [%1 sp])
+  =/  inputs=input-metadata:wt
+    [%1 (~(put z-by:zo *(z-map:zo nname:t spend-condition:t)) name.note sc)]
+  =/  outputs=output-lock-map:wt
+    (~(put z-by:zo *output-lock-map:wt) (first:nname:t root) [%1 %lock-root root])
+  =/  wd=witness-data:wt
+    [%1 (~(put z-by:zo *(z-map:zo nname:t witness:t)) name.note witness.sp)]
   =/  dat=transaction:wt
-    [%1 'candidate-maturity' sps *metadata:wt [%1 (~(put z-by:zo *(z-map:zo nname:t witness:t)) name.note witness.sp)]]
+    [%1 'candidate-maturity' sps [inputs outputs] wd]
   =/  state=state:wt  gen-spend-test-state:hel
   =.  state
     state(balance [tip *hash:t (~(put z-by:zo *(z-map:zo nname:t nnote:t)) name.note note)])

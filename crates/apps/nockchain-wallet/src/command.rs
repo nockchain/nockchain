@@ -388,8 +388,13 @@ pub enum Commands {
         #[arg(short = 's', long = "seedphrase")]
         seedphrase: bool,
 
-        /// Master key version to use when generating from seed phrase
-        #[arg(long = "version", value_name = "VERSION", requires = "seedphrase")]
+        /// Master key version to use when generating from seed phrase (0 or 1)
+        #[arg(
+            long = "version",
+            value_name = "VERSION",
+            requires = "seedphrase",
+            value_parser = clap::value_parser!(u64).range(0..=1)
+        )]
         version: Option<u64>,
     },
 
@@ -1219,5 +1224,29 @@ mod tests {
             "another-key",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn import_keys_seedphrase_version_only_accepts_zero_or_one() {
+        for valid in ["0", "1"] {
+            let cli = WalletCli::try_parse_from([
+                "nockchain-wallet", "import-keys", "--seedphrase", "--version", valid,
+            ])
+            .expect("version 0 and 1 must be accepted");
+            let Commands::ImportKeys { version, .. } = cli.command else {
+                panic!("expected import-keys command");
+            };
+            assert_eq!(version, Some(valid.parse::<u64>().unwrap()));
+        }
+
+        for invalid in ["2", "3", "-1", "v1"] {
+            assert!(
+                WalletCli::try_parse_from([
+                    "nockchain-wallet", "import-keys", "--seedphrase", "--version", invalid,
+                ])
+                .is_err(),
+                "version {invalid:?} must be rejected"
+            );
+        }
     }
 }

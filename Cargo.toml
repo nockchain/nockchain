@@ -135,14 +135,14 @@ criterion = { git = "https://github.com/vlovich/criterion.rs.git", rev = "9b485a
     "html_reports",
 ] }
 crossterm = "0.29"
-curve25519-dalek = { version = "4.1.1", default-features = false }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 dashmap = "6.1.0"
-deadpool-diesel = { version = "0.6.1", features = ["rt_tokio_1", "sqlite"] }
-diesel = { version = "2.1.4", features = ["sqlite"] }
-diesel_migrations = { version = "2.3.2", features = ["sqlite"] }
+deadpool-diesel = { version = "0.7.0", features = ["rt_tokio_1", "sqlite"] }
+diesel = { version = "2.4.1", features = ["sqlite"] }
+diesel_migrations = { version = "2.4.0", features = ["sqlite"] }
 dirs = "6.0.0"
 divan = "0.1.21"
-ed25519-dalek = { version = "2.1.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 either = "1.9.0"
 equix = "0.2.2"
 flate2 = "1.1.5"
@@ -163,7 +163,7 @@ intmap = "3.1.0"
 lazy_static = "1.4.0"
 libc = "0.2.171"
 libp2p = "0.57.1"
-libsqlite3-sys = { version = "0.35.0", features = ["bundled"] }
+libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 memmap2 = "^0.9.5"
 nu-ansi-term = "0.50"
 num-bigint = "0.4.6"
@@ -211,16 +211,14 @@ reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
 ] }
 rkyv = "0.8.13"
-rusqlite = { version = "0.37.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustix = { version = "0.38", features = ["fs", "mm"] }
 rustls = "0.23.0"
-rustls-pemfile = "2.0.0"
 rustls-pki-types = "1.13.1"
 serde = "1.0.217"
 serde_bytes = { version = "0.11.15", features = ["alloc"] }
-serde_cbor = "0.11"
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0.104"
-serde_yaml = "0.9.34"
 sha1 = { version = "0.10.6", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }
 sha3 = "0.10.8"
@@ -237,7 +235,7 @@ tempfile = "3.3"
 termcolor = "1.4"
 termimad = "0.33.0"
 test-log = "0.2.18"
-testcontainers = "0.27.3"
+testcontainers = "0.29.2"
 thiserror = "2.0.11"
 tikv-jemallocator = { version = "0.6" }
 tiny-keccak = { version = "2", features = ["keccak"] }
@@ -282,7 +280,7 @@ void = "1.0.2"
 walkdir = "2.5.0"
 webpki-roots = "1.0.2"
 which = "8.0"
-x25519-dalek = { version = "2.0.0", features = [
+x25519-dalek = { version = "3.0.0", features = [
     "static_secrets",
 ], default-features = false }
 x509-parser = "0.17.0"
@@ -408,6 +406,9 @@ codegen-units = 1
 
 [profile.test]
 inherits = "dev"
+# Catch silent integer wraparound across all unit and integration tests without
+# slowing down normal [profile.dev] prover/miner runs.
+overflow-checks = true
 
 [profile.release]
 lto = "thin"

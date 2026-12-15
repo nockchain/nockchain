@@ -1509,14 +1509,21 @@ fn madvise_drop_file_backed_pages(ptr: *mut libc::c_void, len: usize) -> io::Res
 impl ibig::Stack for Pma {
     unsafe fn alloc_layout(&mut self, layout: std::alloc::Layout) -> *mut u64 {
         // Convert bytes to words, rounding up
-        let words = (layout.size() + 7) >> 3;
+        let words = layout
+            .size()
+            .checked_add(7)
+            .expect("nockvm allocation size overflow")
+            >> 3;
         self.raw_alloc(words)
     }
 }
 
 impl NounAllocator for Pma {
     unsafe fn alloc_indirect(&mut self, words: usize) -> *mut u64 {
-        self.raw_alloc(words + 2)
+        let total_words = words
+            .checked_add(2)
+            .expect("nockvm allocation size overflow");
+        self.raw_alloc(total_words)
     }
 
     unsafe fn alloc_cell(&mut self) -> *mut CellMemory {
@@ -1524,7 +1531,10 @@ impl NounAllocator for Pma {
     }
 
     unsafe fn alloc_struct<T>(&mut self, count: usize) -> *mut T {
-        self.raw_alloc(word_size_of::<T>() * count) as *mut T
+        let total_words = word_size_of::<T>()
+            .checked_mul(count)
+            .expect("nockvm allocation size overflow");
+        self.raw_alloc(total_words) as *mut T
     }
 
     unsafe fn equals(&mut self, a: *mut Noun, b: *mut Noun) -> bool {
