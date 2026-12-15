@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 
-use nockchain_math::belt::Belt;
+use nockchain_math::belt::{based_check, Belt};
 use nockchain_math::convert::poly_noun_has_exact_shape;
 use nockchain_math::felt::Felt;
 use nockchain_math::mary::Mary;
@@ -121,10 +121,14 @@ impl NounDecode for Proof {
                 "hardened proof contains a noncanonical array encoding".to_string(),
             ));
         }
+        let hashes = Vec::<[u64; 5]>::from_noun(&hashes_noun, space)?;
+        for digest in &hashes {
+            ensure_based_slice(digest, "proof cached hash")?;
+        }
         Ok(Self {
             version,
             objects: Vec::<ProofData>::from_noun(&objects_noun, space)?,
-            hashes: Vec::<[u64; 5]>::from_noun(&hashes_noun, space)?,
+            hashes,
             read_index: u32::from_noun(&read_index_noun, space)?,
         })
     }
@@ -1234,6 +1238,7 @@ impl<'a> ProofStream<'a> {
         Ok(item)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn commit_consumed(&mut self) {
         while self.committed < self.cursor {
             let object = &self.proof.objects[self.committed];
@@ -1245,7 +1250,13 @@ impl<'a> ProofStream<'a> {
     }
 
     pub fn transcript_rng(&mut self) -> Result<crate::form::tog::Tog, JetErr> {
-        self.commit_consumed();
+        while self.committed < self.cursor {
+            let object = &self.proof.objects[self.committed];
+            self.proof
+                .hashes
+                .push(crate::form::tog::try_hash_proof_data(object)?);
+            self.committed += 1;
+        }
         crate::form::tog::verifier_fiat_shamir(self.proof)
     }
 }
@@ -1338,6 +1349,36 @@ impl NounEncode for ProofSnapshot {
     }
 }
 
+fn ensure_based_slice(values: &[u64], field: &str) -> Result<(), NounDecodeError> {
+    if values.iter().copied().all(based_check) {
+        Ok(())
+    } else {
+        Err(NounDecodeError::Custom(format!(
+            "{field} contains a non-based field element"
+        )))
+    }
+}
+
+fn ensure_based_bpoly(poly: &BPolyVec, field: &str) -> Result<(), NounDecodeError> {
+    if poly.0.iter().all(|b| based_check(b.0)) {
+        Ok(())
+    } else {
+        Err(NounDecodeError::Custom(format!(
+            "{field} contains a non-based field element"
+        )))
+    }
+}
+
+fn ensure_based_fpoly(poly: &FPolyVec, field: &str) -> Result<(), NounDecodeError> {
+    if poly.0.iter().all(|f| f.0.iter().all(|b| based_check(b.0))) {
+        Ok(())
+    } else {
+        Err(NounDecodeError::Custom(format!(
+            "{field} contains a non-based field element"
+        )))
+    }
+}
+
 impl NounDecode for ProofData {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
         let noun = noun
@@ -1353,6 +1394,7 @@ impl NounDecode for ProofData {
         {
             tas!(b"m-root") => {
                 let p = <[u64; 5]>::from_noun(&tail, space)?;
+                ensure_based_slice(&p, "m-root")?;
                 Ok(ProofData::MRoot { p })
             }
             tas!(b"puzzle") => {
@@ -1360,11 +1402,19 @@ impl NounDecode for ProofData {
                 let com = <[u64; 5]>::from_noun(&com, space)?;
                 let nonce = <[u64; 5]>::from_noun(&nonce, space)?;
                 let len = len.in_space(space).as_atom()?.as_u64()?;
+                ensure_based_slice(&com, "puzzle commitment")?;
+                ensure_based_slice(&nonce, "puzzle nonce")?;
+                ensure_based_slice(&[len], "puzzle length")?;
 
                 let mut leaf = Vec::new();
                 do_leaf_sequence(p, &mut leaf, space)
                     .map_err(|_| NounDecodeError::Custom("leaf sequence failed".to_string()))?;
-                let dyck = dyck_word(p, space);
+                ensure_based_slice(&leaf, "puzzle leaf sequence")?;
+                let mut dyck = Vec::new();
+                try_do_dyck_word(p, &mut dyck, space).map_err(|_| {
+                    NounDecodeError::Custom("dyck word node budget exceeded".to_string())
+                })?;
+                ensure_based_slice(&dyck, "puzzle dyck word")?;
 
                 Ok(ProofData::Puzzle {
                     com,
@@ -1374,19 +1424,55 @@ impl NounDecode for ProofData {
                     dyck,
                 })
             }
-            tas!(b"codeword") => Ok(ProofData::Codeword(FPolyVec::from_noun(&tail, space)?)),
-            tas!(b"terms") => Ok(ProofData::Terms(BPolyVec::from_noun(&tail, space)?)),
-            tas!(b"m-path") => Ok(ProofData::MPath(ProofPath::from_noun(&tail, space)?)),
-            tas!(b"m-pathbf") => Ok(ProofData::MPathBf(ProofPathBf::from_noun(&tail, space)?)),
+            tas!(b"codeword") => {
+                let poly = FPolyVec::from_noun(&tail, space)?;
+                ensure_based_fpoly(&poly, "codeword")?;
+                Ok(ProofData::Codeword(poly))
+            }
+            tas!(b"terms") => {
+                let poly = BPolyVec::from_noun(&tail, space)?;
+                ensure_based_bpoly(&poly, "terms")?;
+                Ok(ProofData::Terms(poly))
+            }
+            tas!(b"m-path") => {
+                let mpath = ProofPath::from_noun(&tail, space)?;
+                ensure_based_fpoly(&mpath.leaf, "m-path leaf")?;
+                for digest in &mpath.path {
+                    ensure_based_slice(digest, "m-path digest")?;
+                }
+                Ok(ProofData::MPath(mpath))
+            }
+            tas!(b"m-pathbf") => {
+                let mpath = ProofPathBf::from_noun(&tail, space)?;
+                ensure_based_bpoly(&mpath.leaf, "m-pathbf leaf")?;
+                for digest in &mpath.path {
+                    ensure_based_slice(digest, "m-pathbf digest")?;
+                }
+                Ok(ProofData::MPathBf(mpath))
+            }
             tas!(b"comp-m") => {
                 let [p, num] = tail.uncell(space)?;
                 let p = <[u64; 5]>::from_noun(&p, space)?;
                 let num = num.in_space(space).as_atom()?.as_u64()?;
+                ensure_based_slice(&p, "comp-m")?;
+                ensure_based_slice(&[num], "comp-m num")?;
                 Ok(ProofData::CompM { p, num })
             }
-            tas!(b"evals") => Ok(ProofData::Evals(FPolyVec::from_noun(&tail, space)?)),
-            tas!(b"heights") => Ok(ProofData::Heights(Vec::<u64>::from_noun(&tail, space)?)),
-            tas!(b"poly") => Ok(ProofData::Poly(BPolyVec::from_noun(&tail, space)?)),
+            tas!(b"evals") => {
+                let poly = FPolyVec::from_noun(&tail, space)?;
+                ensure_based_fpoly(&poly, "evals")?;
+                Ok(ProofData::Evals(poly))
+            }
+            tas!(b"heights") => {
+                let heights = Vec::<u64>::from_noun(&tail, space)?;
+                ensure_based_slice(&heights, "heights")?;
+                Ok(ProofData::Heights(heights))
+            }
+            tas!(b"poly") => {
+                let poly = BPolyVec::from_noun(&tail, space)?;
+                ensure_based_bpoly(&poly, "poly")?;
+                Ok(ProofData::Poly(poly))
+            }
             _ => Err(NounDecodeError::InvalidEnumVariant),
         }
     }
@@ -1489,19 +1575,57 @@ impl NounEncode for ProofVersion {
     }
 }
 
+const MAX_DYCK_NODES: usize = 1 << 22;
+
+enum DyckStep {
+    Visit(Noun),
+    EmitOne,
+}
+
+enum ReassembleStep {
+    Parse,
+    ExpectOneThenTail,
+    BuildCell,
+}
+
 pub fn dyck_word(noun: Noun, space: &NounSpace) -> Vec<u64> {
     let mut dyck = Vec::new();
     do_dyck_word(noun, &mut dyck, space);
     dyck
 }
 
-fn do_dyck_word(noun: Noun, dyck: &mut Vec<u64>, space: &NounSpace) {
-    if let Ok(cell) = noun.in_space(space).as_cell() {
-        dyck.push(0);
-        do_dyck_word(cell.head().noun(), dyck, space);
-        dyck.push(1);
-        do_dyck_word(cell.tail().noun(), dyck, space);
+fn try_do_dyck_word(
+    noun: Noun,
+    dyck: &mut Vec<u64>,
+    space: &NounSpace,
+) -> Result<(), ReassembleNounError> {
+    let mut stack = vec![DyckStep::Visit(noun)];
+    let mut visited: usize = 0;
+    while let Some(step) = stack.pop() {
+        match step {
+            DyckStep::EmitOne => dyck.push(1),
+            DyckStep::Visit(cur) => {
+                visited = visited
+                    .checked_add(1)
+                    .ok_or(ReassembleNounError::InvalidDyck)?;
+                if visited > MAX_DYCK_NODES {
+                    return Err(ReassembleNounError::InvalidDyck);
+                }
+                if let Ok(cell) = cur.in_space(space).as_cell() {
+                    dyck.push(0);
+                    // Push in reverse order so traversal emits: 0, head, 1, tail.
+                    stack.push(DyckStep::Visit(cell.tail().noun()));
+                    stack.push(DyckStep::EmitOne);
+                    stack.push(DyckStep::Visit(cell.head().noun()));
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+fn do_dyck_word(noun: Noun, dyck: &mut Vec<u64>, space: &NounSpace) {
+    try_do_dyck_word(noun, dyck, space).expect("dyck word node budget exceeded");
 }
 
 pub fn reassemble_noun<A: NounAllocator>(
@@ -1509,43 +1633,77 @@ pub fn reassemble_noun<A: NounAllocator>(
     leaf: &[u64],
     dyck: &[u64],
 ) -> Result<Noun, ReassembleNounError> {
-    fn rec<A: NounAllocator>(
-        allocator: &mut A,
-        leaf: &[u64],
-        dyck: &[u64],
-        leaf_index: usize,
-        dyck_index: usize,
-    ) -> Result<(Noun, usize, usize), ReassembleNounError> {
-        match dyck.get(dyck_index) {
-            Some(0) => {
-                let (head, leaf_index, dyck_index) =
-                    rec(allocator, leaf, dyck, leaf_index, dyck_index + 1)?;
+    let total_nodes = leaf
+        .len()
+        .checked_add(dyck.len() / 2)
+        .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
+    if total_nodes > MAX_DYCK_NODES {
+        return Err(ReassembleNounError::InvalidLeafOrDyckWord);
+    }
+
+    let mut work = vec![ReassembleStep::Parse];
+    let mut values: Vec<Noun> = Vec::new();
+    let mut leaf_index: usize = 0;
+    let mut dyck_index: usize = 0;
+    let mut visited: usize = 0;
+
+    while let Some(step) = work.pop() {
+        match step {
+            ReassembleStep::Parse => {
+                visited = visited
+                    .checked_add(1)
+                    .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
+                if visited > MAX_DYCK_NODES {
+                    return Err(ReassembleNounError::InvalidLeafOrDyckWord);
+                }
+                match dyck.get(dyck_index) {
+                    Some(0) => {
+                        dyck_index = dyck_index
+                            .checked_add(1)
+                            .ok_or(ReassembleNounError::InvalidDyck)?;
+                        work.push(ReassembleStep::BuildCell);
+                        work.push(ReassembleStep::ExpectOneThenTail);
+                        work.push(ReassembleStep::Parse);
+                    }
+                    Some(1) | None => {
+                        let atom = leaf
+                            .get(leaf_index)
+                            .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
+                        leaf_index = leaf_index
+                            .checked_add(1)
+                            .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
+                        values.push(Atom::new(allocator, *atom).as_noun());
+                    }
+                    Some(_) => return Err(ReassembleNounError::InvalidDyck),
+                }
+            }
+            ReassembleStep::ExpectOneThenTail => {
                 if dyck.get(dyck_index) != Some(&1) {
                     return Err(ReassembleNounError::InvalidDyck);
                 }
-                let (tail, leaf_index, dyck_index) =
-                    rec(allocator, leaf, dyck, leaf_index, dyck_index + 1)?;
-                Ok((T(allocator, &[head, tail]), leaf_index, dyck_index))
+                dyck_index = dyck_index
+                    .checked_add(1)
+                    .ok_or(ReassembleNounError::InvalidDyck)?;
+                work.push(ReassembleStep::Parse);
             }
-            Some(1) | None => {
-                let atom = leaf
-                    .get(leaf_index)
+            ReassembleStep::BuildCell => {
+                let tail = values
+                    .pop()
                     .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
-                Ok((
-                    Atom::new(allocator, *atom).as_noun(),
-                    leaf_index + 1,
-                    dyck_index,
-                ))
+                let head = values
+                    .pop()
+                    .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)?;
+                values.push(T(allocator, &[head, tail]));
             }
-            Some(_) => Err(ReassembleNounError::InvalidDyck),
         }
     }
 
-    let (noun, leaf_index, dyck_index) = rec(allocator, leaf, dyck, 0, 0)?;
-    if leaf_index != leaf.len() || dyck_index != dyck.len() {
+    if leaf_index != leaf.len() || dyck_index != dyck.len() || values.len() != 1 {
         return Err(ReassembleNounError::InvalidLeafOrDyckWord);
     }
-    Ok(noun)
+    values
+        .pop()
+        .ok_or(ReassembleNounError::InvalidLeafOrDyckWord)
 }
 
 #[cfg(test)]
@@ -1637,5 +1795,31 @@ mod tests {
             let space = stack.noun_space();
             assert!(Proof::from_noun(&noun, &space).is_err());
         }
+    }
+
+    #[test]
+    fn dyck_word_and_reassemble_noun_handle_deep_tree_iteratively() {
+        let mut stack = NockStack::new(1 << 21, 0);
+        let depth = 20_000usize;
+        let mut noun = D(7);
+        for i in 0..depth {
+            noun = T(&mut stack, &[noun, D((i as u64) + 1)]);
+        }
+        let space = stack.noun_space();
+        let dyck = super::dyck_word(noun, &space);
+        assert_eq!(dyck.len(), depth * 2);
+
+        let mut leaves = Vec::with_capacity(depth + 1);
+        leaves.push(7u64);
+        for i in 0..depth {
+            leaves.push((i as u64) + 1);
+        }
+        let rebuilt = super::reassemble_noun(&mut stack, &leaves, &dyck)
+            .expect("deep left-nested dyck word should reassemble iteratively");
+        let space2 = stack.noun_space();
+        assert!(nockvm::ext::noun_equality(
+            noun.in_space(&space2),
+            rebuilt.in_space(&space2),
+        ));
     }
 }

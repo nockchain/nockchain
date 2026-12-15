@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, Signature as AlloySignature, B256};
+use alloy::primitives::{Address, B256};
 use hex::encode;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
@@ -8,62 +8,28 @@ use crate::deposit::cache::{
 };
 use crate::deposit::types::DepositId;
 use crate::observability::metrics;
-use crate::observability::tui::types::{AlertSeverity, Proposal, ProposalStatus};
+use crate::observability::tui::types::AlertSeverity;
 use crate::shared::ingress::proto::{
     DepositConfirmationBroadcast, DepositConfirmationBroadcastResponse,
     DepositProposalStatusRequest, DepositProposalStatusResponse, DepositSignatureBroadcast,
     DepositSignatureBroadcastResponse,
 };
 use crate::shared::ingress::IngressService;
+use crate::shared::signing::recover_canonical_eth_signer;
 
-/// Verifies an Ethereum signature and recovers the deposit signer address.
+/// Verifies a canonical low-`s` Ethereum signature and recovers the deposit signer address.
 pub(crate) fn verify_deposit_signature(
     proposal_hash: &[u8; 32],
     signature: &[u8],
 ) -> Option<Address> {
-    if signature.len() != 65 {
-        warn!(
-            target: "bridge.ingress",
-            sig_len = signature.len(),
-            "invalid signature length, expected 65 bytes"
-        );
-        return None;
-    }
-
-    let mut r = [0u8; 32];
-    let mut s = [0u8; 32];
-    r.copy_from_slice(&signature[0..32]);
-    s.copy_from_slice(&signature[32..64]);
-    let v = signature[64];
-
-    if v != 27 && v != 28 {
-        warn!(
-            target: "bridge.ingress",
-            v = v,
-            "invalid signature v value, expected 27 or 28"
-        );
-        return None;
-    }
-
-    let y_parity = v == 28;
-    let sig = AlloySignature::new(
-        alloy::primitives::U256::from_be_bytes(r),
-        alloy::primitives::U256::from_be_bytes(s),
-        y_parity,
-    );
-
-    let hash = B256::from_slice(proposal_hash);
-    match sig.recover_address_from_msg(hash.as_slice()) {
+    match recover_canonical_eth_signer(proposal_hash, signature) {
         Ok(addr) => Some(addr),
         Err(err) => {
             warn!(
                 target: "bridge.ingress",
                 error = %err,
-                sig_r = %hex::encode(r),
-                sig_s = %hex::encode(s),
-                sig_v = v,
                 hash = %hex::encode(proposal_hash),
-                "failed to recover address from signature"
+                "failed to verify canonical deposit signature"
             );
             None
         }
@@ -167,6 +133,54 @@ pub(crate) async fn broadcast_deposit_signature(
         metrics
             .ingress_broadcast_signature_unknown_signer
             .increment();
+        warn!(
+            target: "bridge.ingress",
+            signer = %signer_address,
+            "rejecting deposit signature from unauthorized signer"
+        );
+        return Ok(Response::new(DepositSignatureBroadcastResponse {
+            accepted: false,
+            error: "unauthorized signer address".to_string(),
+        }));
+    }
+
+    let recovered = match recover_canonical_eth_signer(&proposal_hash, &req.signature) {
+        Ok(addr) => addr,
+        Err(err) => {
+            metrics
+                .ingress_broadcast_signature_result_invalid
+                .increment();
+            warn!(
+                target: "bridge.ingress",
+                deposit_id = %encode(&req.deposit_id),
+                signer = %signer_address,
+                error = %err,
+                "rejecting invalid or non-canonical deposit signature"
+            );
+            return Ok(Response::new(DepositSignatureBroadcastResponse {
+                accepted: false,
+                error: err,
+            }));
+        }
+    };
+    if recovered != signer_address {
+        metrics
+            .ingress_broadcast_signature_result_invalid
+            .increment();
+        warn!(
+            target: "bridge.ingress",
+            deposit_id = %encode(&req.deposit_id),
+            expected = %signer_address,
+            recovered = %recovered,
+            "rejecting deposit signature with mismatched signer address"
+        );
+        return Ok(Response::new(DepositSignatureBroadcastResponse {
+            accepted: false,
+            error: format!(
+                "signature address mismatch: expected {}, recovered {}",
+                signer_address, recovered
+            ),
+        }));
     }
 
     info!(
@@ -195,11 +209,6 @@ pub(crate) async fn broadcast_deposit_signature(
         metrics
             .ingress_broadcast_signature_known_proposal
             .increment();
-        if !signer_is_known {
-            metrics
-                .ingress_broadcast_signature_unknown_signer_known_proposal
-                .increment();
-        }
         if state.proposal_hash != proposal_hash {
             metrics
                 .ingress_broadcast_signature_hash_mismatch
@@ -214,18 +223,24 @@ pub(crate) async fn broadcast_deposit_signature(
                 received_hash = %received_hex,
                 "peer signature proposal hash mismatch, possible nonce divergence"
             );
-            service.bridge_status().push_alert(
-                AlertSeverity::Error,
-                "Nonce Divergence Suspected".to_string(),
-                format!(
-                    "Peer signature proposal hash mismatch for deposit {}. expected={}, received={}, signer={}",
-                    encode(&req.deposit_id),
-                    expected_hex,
-                    received_hex,
-                    signer_address
-                ),
-                "nonce-divergence".to_string(),
-            );
+            if service.record_nonce_divergence_alert(
+                deposit_id.clone(),
+                signer_address,
+                proposal_hash,
+            ) {
+                service.bridge_status().push_alert(
+                    AlertSeverity::Error,
+                    "Nonce Divergence Suspected".to_string(),
+                    format!(
+                        "Peer signature proposal hash mismatch for deposit {}. expected={}, received={}, signer={}",
+                        encode(&req.deposit_id),
+                        expected_hex,
+                        received_hex,
+                        signer_address
+                    ),
+                    "nonce-divergence".to_string(),
+                );
+            }
             return Ok(Response::new(DepositSignatureBroadcastResponse {
                 accepted: false,
                 error: "proposal hash mismatch (possible nonce divergence)".to_string(),
@@ -418,7 +433,9 @@ pub(crate) async fn get_deposit_proposal_status(
                 status: status_str.to_string(),
                 signature_count,
                 signers,
-                tx_hash: None,
+                tx_hash: state
+                    .confirmed_receipt
+                    .map(|receipt| receipt.tx_hash.to_vec()),
             }))
         }
         None => {
@@ -437,105 +454,54 @@ pub(crate) async fn get_deposit_proposal_status(
     }
 }
 
-/// Handles confirmation broadcasts from the node that posted to BASE.
+/// Checks a peer hint against the locally committed proposal and confirmed Base receipt.
 pub(crate) async fn broadcast_deposit_confirmation(
     service: &IngressService,
     request: Request<DepositConfirmationBroadcast>,
 ) -> Result<Response<DepositConfirmationBroadcastResponse>, Status> {
     let req = request.into_inner();
-
-    let deposit_id = match DepositId::from_bytes(&req.deposit_id) {
-        Ok(id) => id,
-        Err(err) => {
-            warn!(
-                target: "bridge.ingress",
-                error = %err,
-                "failed to parse deposit_id from confirmation broadcast"
-            );
-            return Ok(Response::new(DepositConfirmationBroadcastResponse {
-                accepted: false,
-            }));
-        }
-    };
-
-    let proposal_hash = hex::encode(&req.proposal_hash);
-    let tx_hash = hex::encode(&req.tx_hash);
-
-    info!(
-        target: "bridge.ingress",
-        deposit_id = ?deposit_id,
-        proposal_hash = %proposal_hash,
-        tx_hash = %tx_hash,
-        block_number = req.block_number,
-        "received confirmation broadcast"
-    );
-
-    match service.deposit_proposal_cache().mark_confirmed(&deposit_id) {
-        Ok(()) => {
-            info!(
-                target: "bridge.ingress",
-                deposit_id = ?deposit_id,
-                proposal_hash = %proposal_hash,
-                "marked proposal as confirmed from broadcast"
-            );
-
-            if let Some(mut tui_proposal) = service.bridge_status().find_proposal(&proposal_hash) {
-                tui_proposal.status = ProposalStatus::Executed;
-                tui_proposal.tx_hash = Some(tx_hash.clone());
-                tui_proposal.executed_at_block = Some(req.block_number);
-                service.bridge_status().update_proposal(tui_proposal);
-                info!(
-                    target: "bridge.ingress",
-                    proposal_hash = %proposal_hash,
-                    "updated TUI proposal to Executed status"
-                );
-            } else {
-                let placeholder = Proposal {
-                    id: proposal_hash.clone(),
-                    proposal_type: "deposit".to_string(),
-                    description: "Confirmed via peer broadcast".to_string(),
-                    signatures_collected: 3,
-                    signatures_required: 3,
-                    signers: vec![],
-                    created_at: std::time::SystemTime::now(),
-                    status: ProposalStatus::Executed,
-                    data_hash: proposal_hash.clone(),
-                    submitted_at_block: Some(req.block_number),
-                    submitted_at: Some(std::time::SystemTime::now()),
-                    tx_hash: Some(tx_hash.clone()),
-                    time_to_submit_ms: None,
-                    executed_at_block: Some(req.block_number),
-                    source_block: None,
-                    amount: None,
-                    recipient: None,
-                    nonce: None,
-                    source_tx_id: None,
-                    current_proposer: None,
-                    is_my_turn: false,
-                    time_until_takeover: None,
-                };
-                service.bridge_status().update_proposal(placeholder);
-                info!(
-                    target: "bridge.ingress",
-                    proposal_hash = %proposal_hash,
-                    "created placeholder TUI proposal for early confirmation"
-                );
+    let mut accepted = false;
+    if let (Ok(deposit_id), Ok(proposal_hash), Some(tx_hash)) = (
+        DepositId::from_bytes(&req.deposit_id),
+        <[u8; 32]>::try_from(req.proposal_hash.as_slice()),
+        deposit_tx_hash_hint(&req.tx_hash),
+    ) {
+        let cache = service.deposit_proposal_cache();
+        if let Some((proposal, confirmed_receipt)) = cache
+            .proposal_for_settlement(&deposit_id, &proposal_hash)
+            .map_err(Status::internal)?
+        {
+            // The peer's block number and timestamp do not establish inclusion
+            // or finality. The hash is only a locator for our own Base provider.
+            if let Some(receipt) = confirmed_receipt {
+                accepted = receipt.tx_hash == tx_hash;
+            } else if let Some(receipt) = service
+                .check_base_deposit_receipt(&proposal, tx_hash)
+                .await?
+            {
+                accepted = cache
+                    .mark_confirmed(&deposit_id, &proposal_hash, receipt)
+                    .map_err(Status::internal)?
+                    .is_some();
+                if accepted {
+                    service
+                        .bridge_status()
+                        .confirm_deposit_proposal(&hex::encode(proposal_hash), receipt);
+                }
             }
-
-            Ok(Response::new(DepositConfirmationBroadcastResponse {
-                accepted: true,
-            }))
-        }
-        Err(err) => {
-            warn!(
-                target: "bridge.ingress",
-                error = %err,
-                deposit_id = ?deposit_id,
-                "failed to mark proposal as confirmed"
-            );
-            Ok(Response::new(DepositConfirmationBroadcastResponse {
-                accepted: false,
-            }))
         }
     }
+    Ok(Response::new(DepositConfirmationBroadcastResponse {
+        accepted,
+    }))
+}
+
+fn deposit_tx_hash_hint(bytes: &[u8]) -> Option<B256> {
+    if let Ok(raw) = <[u8; 32]>::try_from(bytes) {
+        return Some(B256::from(raw));
+    }
+    // Existing senders also use the ASCII hex form of the Base hash.
+    let mut hash = [0; 32];
+    hex::decode_to_slice(bytes.strip_prefix(b"0x").unwrap_or(bytes), &mut hash).ok()?;
+    Some(B256::from(hash))
 }

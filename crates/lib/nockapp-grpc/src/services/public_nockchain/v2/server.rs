@@ -9,6 +9,8 @@ use nockapp::driver::{NativeOwnPokeResult, NativePokeObserver, NockAppHandle, Po
 use nockapp::nockapp::NockAppExit;
 use nockapp::noun::slab::NounSlab;
 use nockapp::wire::WireRepr;
+use nockapp_grpc_proto::common::ConversionError;
+use nockapp_grpc_proto::v2::convert::decode_raw_transaction;
 use nockchain_libp2p_io::metrics::NockchainP2PMetrics;
 use nockchain_libp2p_io::peer_stats::{
     global_peer_stats_registry, PeerReqResGeneration as TransportPeerReqResGeneration,
@@ -42,6 +44,9 @@ use crate::pb::public::v2::nockchain_metrics_service_server::{
 };
 use crate::pb::public::v2::nockchain_service_server::{NockchainService, NockchainServiceServer};
 use crate::pb::public::v2::*;
+use crate::public_nockchain::send_tx::{
+    set_transaction_payload, PrepareTxError, SendTxLimits, MAX_PUBLIC_REQUEST_BYTES,
+};
 use crate::public_nockchain::v2::cache::{
     CachedBalanceEntryAddress, CachedBalanceEntryFirstName, FirstNameBalanceCache,
 };
@@ -357,6 +362,7 @@ pub struct PublicNockchainGrpcServer {
     heaviest_chain: Arc<RwLock<Option<HeaviestChainSnapshot>>>,
     balance_inflight: BalanceInflight,
     send_tx_cooldown: SendTxCooldown,
+    send_tx_limits: SendTxLimits,
 }
 
 #[derive(Clone)]
@@ -381,6 +387,7 @@ impl PublicNockchainGrpcServer {
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
             send_tx_cooldown: SendTxCooldown::default(),
+            send_tx_limits: SendTxLimits::shared(),
         }
     }
 
@@ -398,6 +405,7 @@ impl PublicNockchainGrpcServer {
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
             send_tx_cooldown: SendTxCooldown::default(),
+            send_tx_limits: SendTxLimits::default(),
         }
     }
 
@@ -434,19 +442,22 @@ impl PublicNockchainGrpcServer {
         // For now, we'll initialize in the background task
         self.start_block_explorer_refresh(health_reporter.clone());
 
-        let nockchain_api = NockchainServiceServer::new(self.clone());
+        let nockchain_api = NockchainServiceServer::new(self.clone())
+            .max_decoding_message_size(MAX_PUBLIC_REQUEST_BYTES);
 
         // Create block explorer service
         let block_explorer_api = NockchainBlockServiceServer::new(NockchainBlockServer::new(
             self.handle.clone(),
             self.block_explorer_cache.clone(),
             self.metrics.clone(),
-        ));
+        ))
+        .max_decoding_message_size(MAX_PUBLIC_REQUEST_BYTES);
         let metrics_api = NockchainMetricsServiceServer::new(NockchainMetricsServer::new(
             self.handle.clone(),
             self.block_explorer_cache.clone(),
             self.metrics.clone(),
-        ));
+        ))
+        .max_decoding_message_size(MAX_PUBLIC_REQUEST_BYTES);
         // Restrict browser CORS to an explicit allowlist from
         // NOCKCHAIN_API_CORS_ALLOWED_ORIGINS (comma/whitespace separated).
         // Empty/unset => no browser origins allowed; native gRPC clients send
@@ -1372,7 +1383,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                             NockAppGrpcError::InvalidRequest("invalid first name hash".into()),
                         );
                         return timed_return(
-                            &metrics.send_tx_error,
+                            &metrics.balance_update_error,
                             request_start,
                             Ok(Response::new(WalletGetBalanceResponse {
                                 result: Some(wallet_get_balance_response::Result::Error(err)),
@@ -1595,19 +1606,25 @@ impl NockchainService for PublicNockchainGrpcServer {
     ) -> std::result::Result<Response<WalletSendTransactionResponse>, Status> {
         use wallet_send_transaction_response::Result::Ack;
 
+        let request_start = Instant::now();
+        let metrics = &self.metrics;
+        let admitted = self
+            .send_tx_limits
+            .admit()
+            .or_else(|status| timed_return(&metrics.send_tx_error, request_start, Err(status)))?;
+
         let remote_addr = request.remote_addr();
         let x_forwarded_for = request
             .metadata()
             .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let req = request.into_inner();
-        let request_start = Instant::now();
-        let metrics = &self.metrics;
+            .and_then(|v| v.to_str().ok());
         debug!(
             "WalletSendTransaction tx_id={:?} client_ip={:?} x_forwarded_for={:?}",
-            req.tx_id, remote_addr, x_forwarded_for
+            request.get_ref().tx_id,
+            remote_addr,
+            x_forwarded_for
         );
+        let req = request.into_inner();
         let tx_id_pb = match req.tx_id {
             Some(id) => id,
             None => {
@@ -1665,14 +1682,44 @@ impl NockchainService for PublicNockchainGrpcServer {
             }
         };
 
-        let raw_tx: v1::RawTx = match raw_tx_pb.try_into() {
+        let limits = self.send_tx_limits.transaction;
+        let (_admitted, prepared) = self
+            .send_tx_limits
+            .prepare(admitted, move || {
+                let raw_tx = decode_raw_transaction(raw_tx_pb, limits)?;
+                if raw_tx.id != tx_id_domain {
+                    return Err(PrepareTxError::IdMismatch);
+                }
+                let mut slab = NounSlab::new();
+                let raw_noun = raw_tx.try_to_noun(&mut slab).map_err(|err| {
+                    debug!(%err, "rejected v1 raw transaction during noun encoding");
+                    PrepareTxError::Conversion(ConversionError::Invalid("raw_tx"))
+                })?;
+                drop(raw_tx);
+                let key = send_tx_body_key(raw_noun.in_space(&slab.noun_space()));
+                slab.set_root(raw_noun);
+                Ok((tx_id_domain, slab, key))
+            })
+            .await
+            .or_else(|status| timed_return(&metrics.send_tx_error, request_start, Err(status)))?;
+        let (tx_id_domain, mut payload_slab, key) = match prepared {
             Ok(tx) => tx,
-            Err(e) => {
-                self.metrics
-                    .send_tx_error_invalid_request_raw_tx_invalid
-                    .increment();
+            Err(error) => {
+                match &error {
+                    PrepareTxError::IdMismatch => self
+                        .metrics
+                        .send_tx_error_invalid_request_tx_id_mismatch
+                        .increment(),
+                    PrepareTxError::Conversion(_) => self
+                        .metrics
+                        .send_tx_error_invalid_request_raw_tx_invalid
+                        .increment(),
+                };
+                if let Some(status) = error.limit_status() {
+                    return timed_return(&metrics.send_tx_error, request_start, Err(status));
+                }
                 let err = self.build_error_response::<ErrorStatus>(
-                    NockAppGrpcError::InvalidRequest(format!("invalid raw_tx: {}", e)),
+                    NockAppGrpcError::InvalidRequest(error.to_string()),
                 );
                 return timed_return(
                     &metrics.send_tx_error,
@@ -1683,27 +1730,6 @@ impl NockchainService for PublicNockchainGrpcServer {
                 );
             }
         };
-
-        if raw_tx.id != tx_id_domain {
-            self.metrics
-                .send_tx_error_invalid_request_tx_id_mismatch
-                .increment();
-            let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
-                "tx_id does not match raw_tx.id".to_string(),
-            ));
-            return timed_return(
-                &metrics.send_tx_error,
-                request_start,
-                Ok(Response::new(WalletSendTransactionResponse {
-                    result: Some(wallet_send_transaction_response::Result::Error(err)),
-                })),
-            );
-        }
-
-        let mut payload_slab = NounSlab::new();
-        let raw_noun = raw_tx.to_noun(&mut payload_slab);
-        drop(raw_tx);
-        let key = send_tx_body_key(raw_noun.in_space(&payload_slab.noun_space()));
         let response = match self.send_tx_cooldown.acquire(key) {
             Ok(SendTxAdmission::Cached(ack)) => Ok(WalletSendTransactionResponse {
                 result: Some(Ack(ack)),
@@ -1722,11 +1748,8 @@ impl NockchainService for PublicNockchainGrpcServer {
                     .map_err(|_| Status::unavailable("transaction submission was cancelled; retry"))
             }
             Ok(SendTxAdmission::Leader(claim)) => {
-                let fact = nockapp::utils::make_tas(&mut payload_slab, "fact").as_noun();
-                let heard_tx = nockapp::utils::make_tas(&mut payload_slab, "heard-tx").as_noun();
-                let heard_cell = nockvm::noun::T(&mut payload_slab, &[heard_tx, raw_noun]);
-                let cause = nockvm::noun::T(&mut payload_slab, &[fact, SIG, heard_cell]);
-                payload_slab.set_root(cause);
+                let raw_noun = unsafe { *payload_slab.root() };
+                set_transaction_payload(&mut payload_slab, raw_noun);
 
                 let response = self
                     .poke_wallet_transaction(tx_id_domain, payload_slab)
@@ -1784,6 +1807,21 @@ impl NockchainService for PublicNockchainGrpcServer {
                 .increment();
             let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
                 "tx_id is required".into(),
+            ));
+            return timed_return(
+                &metrics.tx_accepted_error,
+                request_start,
+                Ok(Response::new(TransactionAcceptedResponse {
+                    result: Some(transaction_accepted_response::Result::Error(err)),
+                })),
+            );
+        }
+        if v1::Hash::from_base58(&tx_id).is_err() {
+            self.metrics
+                .tx_accepted_error_invalid_request_invalid_tx_id
+                .increment();
+            let err = self.build_error_response::<ErrorStatus>(NockAppGrpcError::InvalidRequest(
+                "invalid tx_id hash".into(),
             ));
             return timed_return(
                 &metrics.tx_accepted_error,
@@ -2371,7 +2409,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use futures::FutureExt;
+    use bytes::Bytes;
     use nockapp_grpc_proto::pb::common::v1::Base58Hash;
     use nockchain_libp2p_io::peer_stats::{
         PeerReqResGeneration as TransportPeerReqResGeneration,
@@ -2385,7 +2423,9 @@ mod tests {
 
     use super::*;
     use crate::pb::common::v1 as pb_common_v1;
-    use crate::public_nockchain::v1::fixtures as fixtures_v1;
+    use crate::pb::public::v1 as legacy_rpc;
+    use crate::pb::public::v1::nockchain_service_server::NockchainService as _;
+    use crate::public_nockchain::v1::{fixtures as fixtures_v1, server as legacy_server};
     use crate::public_nockchain::v2::block_explorer::tests::ReorgHandle;
     use crate::public_nockchain::v2::fixtures;
     use crate::v2::pagination::cmp_name;
@@ -3983,7 +4023,42 @@ mod tests {
         );
     }
 
-    struct ControlledPokeHandle(mpsc::UnboundedSender<oneshot::Sender<PokeResult>>);
+    struct PendingPoke {
+        payload: NounSlab,
+        result: oneshot::Sender<PokeResult>,
+    }
+
+    impl PendingPoke {
+        fn reply(self, result: PokeResult) {
+            self.result
+                .send(result)
+                .expect("request is waiting on the poke");
+        }
+
+        #[track_caller]
+        fn assert_raw_tx(&mut self, canonical_jam: &'static [u8]) {
+            let actual = {
+                let space = self.payload.noun_space();
+                let fact = unsafe { self.payload.root() }
+                    .in_space(&space)
+                    .as_cell()
+                    .unwrap();
+                let heard = fact.tail().as_cell().unwrap().tail().as_cell().unwrap();
+                heard.tail().noun()
+            };
+            let expected = self
+                .payload
+                .cue_into(Bytes::from_static(canonical_jam))
+                .unwrap();
+            let space = self.payload.noun_space();
+            assert!(nockvm::ext::noun_equality(
+                actual.in_space(&space),
+                expected.in_space(&space),
+            ));
+        }
+    }
+
+    struct ControlledPokeHandle(mpsc::UnboundedSender<PendingPoke>);
 
     #[async_trait]
     impl BalanceHandle for ControlledPokeHandle {
@@ -3997,24 +4072,223 @@ mod tests {
         async fn poke(
             &self,
             _wire: WireRepr,
-            _payload: NounSlab,
+            payload: NounSlab,
             _observer: Option<NativePokeObserver>,
         ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError> {
             let (result, wait_for_result) = oneshot::channel();
-            self.0.send(result).expect("test poke receiver");
+            assert!(
+                self.0.send(PendingPoke { payload, result }).is_ok(),
+                "test poke receiver"
+            );
             Ok(wait_for_result.await.expect("test poke result"))
         }
     }
 
+    #[async_trait]
+    impl legacy_server::BalanceHandle for ControlledPokeHandle {
+        async fn peek(
+            &self,
+            path: NounSlab,
+        ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError> {
+            <Self as BalanceHandle>::peek(self, path).await
+        }
+
+        async fn poke(
+            &self,
+            wire: WireRepr,
+            payload: NounSlab,
+            observer: Option<NativePokeObserver>,
+        ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError> {
+            <Self as BalanceHandle>::poke(self, wire, payload, observer).await
+        }
+    }
+
+    const TX_V0_JAM: &[u8] = include_bytes!("../../../../../nockchain-types/jams/v0/raw-tx.jam");
+    const TX_V1_JAM: &[u8] = include_bytes!("../../../../../nockchain-types/jams/v1/raw-tx.jam");
+
+    fn raw_tx_fixture<T: NounDecode>(jam: &'static [u8]) -> T {
+        let mut slab: NounSlab = NounSlab::new();
+        let noun = slab.cue_into(Bytes::from_static(jam)).unwrap();
+        T::from_noun(&noun, &slab.noun_space()).unwrap()
+    }
+
+    fn legacy_wallet_send_request() -> legacy_rpc::WalletSendTransactionRequest {
+        let raw_tx: v0::RawTx = raw_tx_fixture(TX_V0_JAM);
+        legacy_rpc::WalletSendTransactionRequest {
+            tx_id: Some(raw_tx.id.clone().into()),
+            raw_tx: Some(raw_tx.into()),
+        }
+    }
+
+    async fn next_poke(pokes: &mut mpsc::UnboundedReceiver<PendingPoke>) -> PendingPoke {
+        time::timeout(Duration::from_secs(3), pokes.recv())
+            .await
+            .expect("request did not reach the kernel")
+            .expect("kernel poke handle closed")
+    }
+
     fn wallet_send_test_server() -> (
         PublicNockchainGrpcServer,
-        mpsc::UnboundedReceiver<oneshot::Sender<PokeResult>>,
+        mpsc::UnboundedReceiver<PendingPoke>,
     ) {
         let (sender, receiver) = mpsc::unbounded_channel();
         (
             PublicNockchainGrpcServer::with_handle(Arc::new(ControlledPokeHandle(sender))),
             receiver,
         )
+    }
+
+    fn submit(
+        server: &PublicNockchainGrpcServer,
+        request: WalletSendTransactionRequest,
+    ) -> tokio::task::JoinHandle<std::result::Result<Response<WalletSendTransactionResponse>, Status>>
+    {
+        let server = server.clone();
+        tokio::spawn(async move { server.wallet_send_transaction(Request::new(request)).await })
+    }
+
+    async fn wait_for_send_tx_follower(server: &PublicNockchainGrpcServer) {
+        time::timeout(Duration::from_secs(3), async {
+            loop {
+                let subscribed = server
+                    .send_tx_cooldown
+                    .state
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .values()
+                    .flatten()
+                    .any(|sender| sender.receiver_count() != 0);
+                if subscribed {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("follower did not join the pending poke");
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_shares_admission_and_preserves_hoon_encoding() {
+        let (sender, mut pokes) = mpsc::unbounded_channel();
+        let handle = Arc::new(ControlledPokeHandle(sender));
+        let limits = SendTxLimits::new(1, 1);
+        let legacy_request = legacy_wallet_send_request();
+        let mut legacy_limits = limits.clone();
+        legacy_limits.transaction.collection_items =
+            legacy_request.raw_tx.as_ref().unwrap().named_inputs.len();
+        let legacy = legacy_server::PublicNockchainGrpcServer::with_handle_and_send_limits(
+            handle.clone(),
+            legacy_limits,
+        );
+        let mut modern = PublicNockchainGrpcServer::with_handle(handle);
+        modern.send_tx_limits = limits;
+
+        let leader = tokio::spawn(async move {
+            legacy
+                .wallet_send_transaction(Request::new(legacy_request))
+                .await
+        });
+        let mut legacy_poke = next_poke(&mut pokes).await;
+        legacy_poke.assert_raw_tx(TX_V0_JAM);
+
+        let raw_tx: v1::RawTx = raw_tx_fixture(TX_V1_JAM);
+        let modern_request = WalletSendTransactionRequest {
+            tx_id: Some(raw_tx.id.clone().into()),
+            raw_tx: Some(raw_tx.into()),
+        };
+        let busy = time::timeout(
+            Duration::from_secs(3),
+            modern.wallet_send_transaction(Request::new(modern_request.clone())),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+        assert!(matches!(
+            pokes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        legacy_poke.reply(PokeResult::Ack);
+        assert!(matches!(
+            leader.await.unwrap().unwrap().into_inner().result,
+            Some(legacy_rpc::wallet_send_transaction_response::Result::Ack(_))
+        ));
+        // Retry after the other API version releases the shared slot.
+        let retry = submit(&modern, modern_request);
+        let mut modern_poke = next_poke(&mut pokes).await;
+        modern_poke.assert_raw_tx(TX_V1_JAM);
+        modern_poke.reply(PokeResult::Ack);
+        assert_eq!(retry.await.unwrap().unwrap().into_inner(), send_tx_ack());
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_reports_busy_conversion_and_allows_retry() {
+        let (mut server, mut pokes) = wallet_send_test_server();
+        let limits = SendTxLimits::new(2, 1);
+        server.send_tx_limits = limits.clone();
+        let (started, converting) = oneshot::channel();
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let worker = tokio::spawn(async move {
+            let admitted = limits.admit().unwrap();
+            limits
+                .prepare(admitted, move || {
+                    started.send(()).unwrap();
+                    let _ = wait_for_release.recv();
+                })
+                .await
+                .unwrap()
+        });
+        time::timeout(Duration::from_secs(3), converting)
+            .await
+            .unwrap()
+            .unwrap();
+        let request = wallet_send_request(Vec::new());
+        let busy = time::timeout(
+            Duration::from_secs(3),
+            server.wallet_send_transaction(Request::new(request.clone())),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+        assert!(matches!(
+            pokes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        release.send(()).unwrap();
+        drop(worker.await.unwrap());
+        let retry = submit(&server, request);
+        next_poke(&mut pokes).await.reply(PokeResult::Ack);
+        assert_eq!(retry.await.unwrap().unwrap().into_inner(), send_tx_ack());
+    }
+
+    #[tokio::test]
+    async fn wallet_send_transaction_rejects_legacy_collection_over_limit_before_poke() {
+        let request = legacy_wallet_send_request();
+        let mut limits = SendTxLimits::new(1, 1);
+        limits.transaction.collection_items =
+            request.raw_tx.as_ref().unwrap().named_inputs.len() - 1;
+        let (sender, mut pokes) = mpsc::unbounded_channel();
+        let server = legacy_server::PublicNockchainGrpcServer::with_handle_and_send_limits(
+            Arc::new(ControlledPokeHandle(sender)),
+            limits,
+        );
+        let status = time::timeout(
+            Duration::from_secs(3),
+            server.wallet_send_transaction(Request::new(request)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(matches!(
+            pokes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -4024,31 +4298,19 @@ mod tests {
         let (server, mut pokes) = wallet_send_test_server();
         let request = wallet_send_request(Vec::new());
         for outcome in [PokeResult::Nack, PokeResult::Ack] {
-            let mut leader =
-                std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
-            assert!(futures::poll!(leader.as_mut()).is_pending());
-            let poke = pokes.try_recv().expect("leader submitted a poke");
-
-            let mut follower =
-                std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
-            assert!(futures::poll!(follower.as_mut()).is_pending());
+            let leader = submit(&server, request.clone());
+            let poke = next_poke(&mut pokes).await;
+            let follower = submit(&server, request.clone());
+            wait_for_send_tx_follower(&server).await;
             assert!(matches!(
                 pokes.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
             ));
 
             let expect_ack = matches!(&outcome, PokeResult::Ack);
-            poke.send(outcome).expect("leader is waiting on the poke");
-            let leader = leader
-                .now_or_never()
-                .expect("leader received poke result")
-                .expect("leader returned a response")
-                .into_inner();
-            let follower = follower
-                .now_or_never()
-                .expect("follower received leader result")
-                .expect("follower returned a response")
-                .into_inner();
+            poke.reply(outcome);
+            let leader = leader.await.unwrap().unwrap().into_inner();
+            let follower = follower.await.unwrap().unwrap().into_inner();
             assert_eq!(follower, leader);
             match leader.result {
                 Some(Ack(_)) if expect_ack => {}
@@ -4064,32 +4326,21 @@ mod tests {
     async fn wallet_send_transaction_releases_cancelled_leader_and_wakes_follower() {
         let (server, mut pokes) = wallet_send_test_server();
         let request = wallet_send_request(Vec::new());
-        let mut leader = Box::pin(server.wallet_send_transaction(Request::new(request.clone())));
-        assert!(futures::poll!(leader.as_mut()).is_pending());
-        let _pending_poke = pokes.try_recv().expect("leader submitted a poke");
-
-        let mut follower =
-            std::pin::pin!(server.wallet_send_transaction(Request::new(request.clone())));
-        assert!(futures::poll!(follower.as_mut()).is_pending());
-        drop(leader);
+        let leader = submit(&server, request.clone());
+        let _pending_poke = next_poke(&mut pokes).await;
+        let follower = submit(&server, request.clone());
+        wait_for_send_tx_follower(&server).await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
         let status = follower
-            .now_or_never()
-            .expect("cancellation resolved the follower")
-            .expect_err("follower should receive a retryable status");
+            .await
+            .unwrap()
+            .expect_err("follower should be able to retry");
         assert_eq!(status.code(), tonic::Code::Unavailable);
 
-        let mut retry = std::pin::pin!(server.wallet_send_transaction(Request::new(request)));
-        assert!(futures::poll!(retry.as_mut()).is_pending());
-        pokes
-            .try_recv()
-            .expect("cancellation released the claim for a new poke")
-            .send(PokeResult::Ack)
-            .expect("retry is waiting on the poke");
-        let response = retry
-            .now_or_never()
-            .expect("retry received poke result")
-            .expect("retry returned a response")
-            .into_inner();
+        let retry = submit(&server, request);
+        next_poke(&mut pokes).await.reply(PokeResult::Ack);
+        let response = retry.await.unwrap().unwrap().into_inner();
         assert!(matches!(
             response.result,
             Some(wallet_send_transaction_response::Result::Ack(_))
@@ -4122,42 +4373,26 @@ mod tests {
             )
         };
         let first = wallet_send_request(vec![spend(1, 2), spend(2, 2)]);
-        let mut first = std::pin::pin!(server.wallet_send_transaction(Request::new(first)));
-        assert!(futures::poll!(first.as_mut()).is_pending());
-        pokes
-            .try_recv()
-            .expect("first body submitted a poke")
-            .send(PokeResult::Ack)
-            .expect("first body is waiting on the poke");
-        let ack = first
-            .now_or_never()
-            .expect("first body received poke result")
-            .expect("first body returned a response")
-            .into_inner();
+        let first = submit(&server, first);
+        next_poke(&mut pokes).await.reply(PokeResult::Ack);
+        let ack = first.await.unwrap().unwrap().into_inner();
 
         let reordered = wallet_send_request(vec![spend(2, 2), spend(1, 2)]);
-        let cached = server
-            .wallet_send_transaction(Request::new(reordered))
-            .now_or_never()
-            .expect("reordered map must use the same cooldown entry")
-            .expect("cached response")
-            .into_inner();
+        let cached = time::timeout(
+            Duration::from_secs(3),
+            server.wallet_send_transaction(Request::new(reordered)),
+        )
+        .await
+        .expect("reordered map must use the same cooldown entry")
+        .expect("cached response")
+        .into_inner();
         assert_eq!(cached, ack);
 
         // The same advertised ID and a changed stub axis must not share an Ack.
         let changed = wallet_send_request(vec![spend(1, 3), spend(2, 2)]);
-        let mut changed = std::pin::pin!(server.wallet_send_transaction(Request::new(changed)));
-        assert!(futures::poll!(changed.as_mut()).is_pending());
-        pokes
-            .try_recv()
-            .expect("different body submitted a new poke")
-            .send(PokeResult::Nack)
-            .expect("different body is waiting on the poke");
-        let response = changed
-            .now_or_never()
-            .expect("different body received poke result")
-            .expect("different body returned a response")
-            .into_inner();
+        let changed = submit(&server, changed);
+        next_poke(&mut pokes).await.reply(PokeResult::Nack);
+        let response = changed.await.unwrap().unwrap().into_inner();
         assert!(matches!(
             response.result,
             Some(wallet_send_transaction_response::Result::Error(err))
@@ -4247,5 +4482,50 @@ mod tests {
             cooldown.acquire(overflow),
             Ok(SendTxAdmission::Cached(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn transaction_accepted_rejects_invalid_and_oversized_tx_id_before_peeking() {
+        struct PanicOnPeekHandle;
+
+        #[async_trait]
+        impl BalanceHandle for PanicOnPeekHandle {
+            async fn peek(
+                &self,
+                _path: NounSlab,
+            ) -> std::result::Result<Option<NounSlab>, nockapp::nockapp::error::NockAppError>
+            {
+                panic!("peek must not be called for invalid tx_id");
+            }
+
+            async fn poke(
+                &self,
+                _wire: WireRepr,
+                _payload: NounSlab,
+                _observer: Option<NativePokeObserver>,
+            ) -> std::result::Result<PokeResult, nockapp::nockapp::error::NockAppError>
+            {
+                Ok(PokeResult::Ack)
+            }
+        }
+
+        let server = PublicNockchainGrpcServer::with_handle(Arc::new(PanicOnPeekHandle));
+        for bad_tx_id in ["not-a-valid-base58-hash", &"z".repeat(65_536)] {
+            let resp = server
+                .transaction_accepted(Request::new(TransactionAcceptedRequest {
+                    tx_id: Some(crate::pb::common::v1::Base58Hash {
+                        hash: bad_tx_id.to_string(),
+                    }),
+                }))
+                .await
+                .expect("invalid tx_id should return error payload")
+                .into_inner();
+            match resp.result {
+                Some(transaction_accepted_response::Result::Error(err)) => {
+                    assert_eq!(err.code, ErrorCode::InvalidRequest as i32);
+                }
+                other => panic!("expected InvalidRequest error, got {other:?}"),
+            }
+        }
     }
 }

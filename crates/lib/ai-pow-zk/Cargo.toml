@@ -71,11 +71,11 @@ nockchain-math = { workspace = true }
 # branch, so Cargo resolution is reproducible even as the fork branch advances.
 # Off by default — the default `ai-pow-zk` build pulls none of these;
 # `--features recursion` enables them.
-p3-recursion = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "238b827b99f6a92849cac159f733a2fb4583afd3", optional = true }
-p3-circuit = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "238b827b99f6a92849cac159f733a2fb4583afd3", optional = true }
-p3-circuit-prover = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "238b827b99f6a92849cac159f733a2fb4583afd3", optional = true }
-p3-tip5-circuit-air = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "238b827b99f6a92849cac159f733a2fb4583afd3", optional = true }
-postcard = { version = "1.1.3", features = ["alloc"], optional = true }
+p3-recursion = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "326ff2fda58360a13ab402046c4433f107c3e476", optional = true }
+p3-circuit = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "326ff2fda58360a13ab402046c4433f107c3e476", optional = true }
+p3-circuit-prover = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "326ff2fda58360a13ab402046c4433f107c3e476", optional = true }
+p3-tip5-circuit-air = { git = "https://github.com/nockchain/Plonky3-recursion.git", rev = "326ff2fda58360a13ab402046c4433f107c3e476", optional = true }
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"], optional = true }
 
 [features]
 # Rayon-parallel prover (Plonky3 README §"Benchmarks"/"CPU
@@ -124,7 +124,7 @@ recursion = [
 
 [dev-dependencies]
 proptest = { workspace = true }
-postcard = { version = "1.1.3", features = ["alloc"] }
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

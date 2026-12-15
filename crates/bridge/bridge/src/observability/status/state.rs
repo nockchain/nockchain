@@ -10,9 +10,10 @@ use std::time::Duration;
 use alloy::primitives::Address;
 
 use crate::deposit::cache::{ProposalState as CacheProposalState, SIGNATURE_THRESHOLD};
+use crate::deposit::ports::ConfirmedDepositReceipt;
 use crate::observability::health::{NodeHealthSnapshot, SharedHealthState};
 use crate::observability::tui::types::{
-    AlertState, MetricsState, NetworkState, ProposalState, TransactionState,
+    AlertState, MetricsState, NetworkState, ProposalState, ProposalStatus, TransactionState,
     WithdrawalStateSnapshot,
 };
 
@@ -135,7 +136,27 @@ impl BridgeStatus {
 
     pub fn update_proposal(&self, proposal: crate::observability::tui::types::Proposal) {
         if let Ok(mut guard) = self.proposals.write() {
+            if proposal.proposal_type == "deposit"
+                && proposal.status != ProposalStatus::Executed
+                && guard
+                    .find_by_id(&proposal.id)
+                    .is_some_and(|p| p.status == ProposalStatus::Executed)
+            {
+                return;
+            }
             guard.update_or_insert(proposal);
+        }
+    }
+
+    pub(crate) fn confirm_deposit_proposal(&self, id: &str, receipt: ConfirmedDepositReceipt) {
+        if let Ok(mut guard) = self.proposals.write() {
+            if let Some(mut proposal) = guard.find_by_id(id).cloned() {
+                proposal.status = ProposalStatus::Executed;
+                proposal.tx_hash = Some(receipt.tx_hash.to_string());
+                proposal.submitted_at_block = Some(receipt.block_number);
+                proposal.executed_at_block = Some(receipt.block_number);
+                guard.update_or_insert(proposal);
+            }
         }
     }
 

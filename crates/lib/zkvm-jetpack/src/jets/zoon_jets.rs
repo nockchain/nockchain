@@ -40,12 +40,12 @@ use std::collections::HashMap;
 
 use nockchain_math::belt::Belt;
 use nockchain_math::noun_ext::NounMathExt;
-use nockchain_math::tip5::hash::{hash_10, hash_noun_varlen_digest};
+use nockchain_math::tip5::hash::{hash_noun_varlen_digest, try_hash_10};
 use nockchain_math::zoon::common::{dor_tip, lth_tip, DefaultTipHasher};
 use nockchain_math::zoon::zmap::{z_map_put, z_map_rep};
 use nockchain_math::zoon::zset::{z_set_bif, z_set_dif, z_set_put};
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT, BAIL_FAIL};
 use nockvm::jets::JetErr;
 use nockvm::noun::{Cell, CellMemory, Noun, NounAllocator, NounSpace, D, NO, T, YES};
 use nockvm_macros::tas;
@@ -736,36 +736,44 @@ fn collect_z_map_entries(
     space: &NounSpace,
     entries: &mut Vec<ZMapEntry>,
 ) -> Result<(), JetErr> {
-    if unsafe { tree.raw_equals(&D(0)) } {
-        return Ok(());
-    }
-    if tree.is_atom() {
-        return Err(BAIL_FAIL);
-    }
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        if unsafe { node.raw_equals(&D(0)) } {
+            continue;
+        }
+        if node.is_atom() {
+            return Err(BAIL_FAIL);
+        }
 
-    let [entry, left, right] = tree.uncell(space)?;
-    let [key, value] = entry.uncell(space)?;
-    entries.push(ZMapEntry {
-        noun: entry,
-        key,
-        value,
-    });
-    collect_z_map_entries(left, space, entries)?;
-    collect_z_map_entries(right, space, entries)
+        let [entry, left, right] = node.uncell(space)?;
+        let [key, value] = entry.uncell(space)?;
+        entries.push(ZMapEntry {
+            noun: entry,
+            key,
+            value,
+        });
+        pending.push(right);
+        pending.push(left);
+    }
+    Ok(())
 }
 
 fn collect_z_set_items(tree: Noun, space: &NounSpace, items: &mut Vec<Noun>) -> Result<(), JetErr> {
-    if unsafe { tree.raw_equals(&D(0)) } {
-        return Ok(());
-    }
-    if tree.is_atom() {
-        return Err(BAIL_FAIL);
-    }
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        if unsafe { node.raw_equals(&D(0)) } {
+            continue;
+        }
+        if node.is_atom() {
+            return Err(BAIL_FAIL);
+        }
 
-    let [value, left, right] = tree.uncell(space)?;
-    items.push(value);
-    collect_z_set_items(left, space, items)?;
-    collect_z_set_items(right, space, items)
+        let [value, left, right] = node.uncell(space)?;
+        items.push(value);
+        pending.push(right);
+        pending.push(left);
+    }
+    Ok(())
 }
 
 enum HMapDiffAction {
@@ -1917,7 +1925,7 @@ fn get_double_tip_digest(context: &mut Context, noun: Noun) -> Result<[u64; 5], 
     let mut input: Vec<Belt> = Vec::with_capacity(10);
     input.extend(tip_digest.into_iter().map(Belt));
     input.extend(tip_digest.into_iter().map(Belt));
-    let digest = hash_10(&mut input);
+    let digest = try_hash_10(&input)?;
 
     cache_insert_digest(context, DOUBLE_TIP_CACHE_TAG, noun, digest);
     Ok(digest)
@@ -2438,7 +2446,7 @@ pub fn h_by_got_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr
     let map = h_door_sample(subject, &space)?;
     let unit = h_map_get_unit(&mut context.stack, map, key, &space)?;
     if unit.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     }
     slot(unit, 3, &space)
 }

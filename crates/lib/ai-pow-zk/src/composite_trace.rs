@@ -3618,7 +3618,8 @@ mod tests {
         let cfg = build_stark_config(&test_zk_params(), &CircuitConfig::TEST_PEARL);
         let mut trace = CompositeTrace::baseline_min();
 
-        let initial: [u32; JACKPOT_SIZE] = core::array::from_fn(|i| (i as u32 + 1) * 0xCAFE_BABE);
+        let initial: [u32; JACKPOT_SIZE] =
+            core::array::from_fn(|i| (i as u32 + 1).wrapping_mul(0xCAFE_BABE));
 
         let s1 = trace.place_jackpot_step(0, &initial, 0, 0xDEAD_BEEF, true);
         let s2 = trace.place_jackpot_step(1, &s1, 3, 0xF00D_F00D, true);

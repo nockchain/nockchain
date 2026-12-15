@@ -45,13 +45,17 @@ impl StopController {
         }
     }
 
-    /// Returns `true` if this call transitioned the controller into the stopped state.
+    /// Returns `true` if this call atomically transitioned the controller into the stopped state.
     pub fn trigger(&self, info: StopInfo) -> bool {
-        if self.tx.borrow().is_some() {
-            return false;
-        }
-        let _ = self.tx.send_replace(Some(info));
-        true
+        let mut pending = Some(info);
+        self.tx.send_if_modified(|slot| {
+            if slot.is_some() {
+                false
+            } else {
+                *slot = pending.take();
+                true
+            }
+        })
     }
 
     pub fn clear(&self) {

@@ -1421,6 +1421,10 @@ impl IndirectAtom {
         allocator: &mut A,
         size: usize,
     ) -> (Self, *mut u64) {
+        assert!(
+            size <= (isize::MAX as usize) / std::mem::size_of::<u64>(),
+            "nockvm allocation size overflow"
+        );
         let allocated_size = size.max(1);
         let buffer = allocator.alloc_indirect(allocated_size);
         *buffer = 0;
@@ -1468,7 +1472,14 @@ impl IndirectAtom {
         allocator: &mut A,
         size: usize,
     ) -> (Self, &'a mut [u8]) {
-        let word_size = (size + 7) >> 3;
+        assert!(
+            size <= isize::MAX as usize,
+            "nockvm allocation size overflow"
+        );
+        let word_size = size
+            .checked_add(7)
+            .expect("nockvm allocation size overflow")
+            >> 3;
         let (noun, ptr) = Self::new_raw_mut_zeroed(allocator, word_size);
         (noun, from_raw_parts_mut(ptr as *mut u8, size))
     }
@@ -1477,7 +1488,15 @@ impl IndirectAtom {
     pub unsafe fn new_raw_mut_bytearray<'a, const N: usize, A: NounAllocator>(
         allocator: &mut A,
     ) -> (Self, &'a mut [u8; N]) {
-        let word_size = (std::mem::size_of::<[u8; N]>() + 7) >> 3;
+        let byte_size = std::mem::size_of::<[u8; N]>();
+        assert!(
+            byte_size <= isize::MAX as usize,
+            "nockvm allocation size overflow"
+        );
+        let word_size = byte_size
+            .checked_add(7)
+            .expect("nockvm allocation size overflow")
+            >> 3;
         let (noun, ptr) = Self::new_raw_mut_zeroed(allocator, word_size);
         (noun, &mut *(ptr as *mut [u8; N]))
     }
@@ -1489,7 +1508,9 @@ impl IndirectAtom {
 
     /** Memory size of an indirect atom (including size + metadata fields) in 64-bit words */
     pub(crate) fn raw_size(&self, space: &NounSpace) -> usize {
-        self.size(space) + 2
+        self.size(space)
+            .checked_add(2)
+            .expect("nockvm allocation size overflow")
     }
 
     pub(crate) fn bit_size(&self, space: &NounSpace) -> usize {

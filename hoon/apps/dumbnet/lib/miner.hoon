@@ -56,8 +56,216 @@
 ++  candidate-block-below-max-size
   %+  lte
     %+  add  (compute-size-without-txs:page:t candidate-block.m)
-    (txs-size-by-set:tx-acc:t candidate-acc.m)
+    size.candidate-acc.m
   max-block-size:t
+::
+::  +raw-tx-fees: sum declared spend fees without running full validation
+++  raw-tx-fees
+  |=  raw=raw-tx:t
+  ^-  coins:t
+  ?^  -.raw
+    %+  roll  ~(val z-by inputs.raw)
+    |=  [ip=input:v0:t acc=coins:t]
+    (add acc fee.spend.ip)
+  (roll-fees:spends:t spends.raw)
+::
+::  +apply-fee-diff: update candidate block coinbase split for a fee delta
+++  apply-fee-diff
+  |=  [pag=page:t fee-diff=coins:t new-fees=coins:t]
+  ^-  page:t
+  ?:  =(0 fee-diff)  pag
+  =/  cb=coinbase-split:t  ~(coinbase get:page:t pag)
+  =/  old-assets=coins:t
+    ?-  -.cb
+      %0  %+  roll  ~(val z-by +.cb)
+          |=  [c=coins:t sum=coins:t]
+          (add c sum)
+      %1  %+  roll  ~(val z-by +.cb)
+          |=  [c=coins:t sum=coins:t]
+          (add c sum)
+    ==
+  =/  new-assets=coins:t  (add old-assets fee-diff)
+  ?^  -.pag
+    pag(coinbase (new:v0:coinbase-split:t new-assets v0-shares.m))
+  ::  v1 candidate: dispatch on activation height. Post-activation
+  ::  uses the fee-aware 80/20 fund-aware builder (014-aletheia) which
+  ::  takes emission and fees separately so the fund slot is computed
+  ::  from the subsidy alone; pre-activation retains the existing
+  ::  proportional-allocation arm.
+  ?:  (pre-asert-activation:t height.pag)
+    pag(coinbase (new:v1:coinbase-split:t new-assets shares.m))
+  =/  emission=coins:t
+    (emission-calc:coinbase:t height.pag)
+  pag(coinbase (new-with-fund-share:v1:coinbase-split:t emission new-fees shares.m))
+::
+::  +inputs-in-candidate-balance: cheap membership check against candidate-acc
+++  inputs-in-candidate-balance
+  |=  raw=raw-tx:t
+  ^-  ?
+  =/  ins=(z-set nname:t)  ~(input-names get:raw-tx:t raw)
+  ?:  =(~ ins)  %.n
+  %-  ~(all z-in ins)
+  |=  nam=nname:t
+  (~(has h-by balance.candidate-acc.m) nam)
+::
+::  +v0-context-preflight: cheap pre-check of v0 inputs and timelocks against
+::  the live candidate balance before running full +process:tx-acc.
+++  v0-context-preflight
+  |=  [raw=raw-tx:v0:t cand-height=page-number:t]
+  ^-  ?
+  =/  res=(each timelock-range:t ~)
+    %+  roll  ~(val z-by inputs.raw)
+    |:  [ip=*input:v0:t acc=`(each timelock-range:t ~)`[%.y *timelock-range:t]]
+    ?.  ?=(%.y -.acc)  acc
+    ?.  =(`note.ip (~(get h-by balance.candidate-acc.m) name.note.ip))
+      [%.n ~]
+    :-  %.y
+    %+  merge:timelock-range:t  p.acc
+    %+  fix-absolute:timelock:t
+      timelock.note.ip
+    origin-page.note.ip
+  ?.  ?=(%.y -.res)  %.n
+  (check:timelock-range:t p.res cand-height)
+::
+::  +check-sc-cheap-fast: O(1) non-hashing spend-condition check (%tim, %brn,
+::  and %pkh signature count / key-set membership) before any Tip5 hashing.
+++  check-sc-cheap-fast
+  |=  [sc=spend-condition:v1:t ctx=check-context:t]
+  ^-  ?
+  %+  levy  sc
+  |=  p=lock-primitive:t
+  ^-  ?
+  ?-  -.p
+    %tim  (check:tim:v1:t +.p ctx)
+    %hax  %.y
+    %brn  %.n
+    %pkh
+      ?&  =(m.+.p ~(wyt z-by pkh.witness.ctx))
+          =(~ (~(dif z-in ~(key z-by pkh.witness.ctx)) h.+.p))
+      ==
+  ==
+::
+::  +check-sc-cheap-hash: non-signature Tip5 hash checks (%hax preimages and
+::  %pkh pubkey-to-hash bindings) after the O(1) pass has succeeded.
+++  check-sc-cheap-hash
+  |=  [sc=spend-condition:v1:t ctx=check-context:t]
+  ^-  ?
+  %+  levy  sc
+  |=  p=lock-primitive:t
+  ^-  ?
+  ?-  -.p
+    %tim  %.y
+    %hax  (check:hax:v1:t +.p ctx)
+    %brn  %.n
+    %pkh
+      %-  ~(rep z-by pkh.witness.ctx)
+      |=  [[h=hash:t pk=schnorr-pubkey:t sig=schnorr-signature:t] a=?]
+      ?&  a
+          =(h (hash:schnorr-pubkey:t pk))
+      ==
+  ==
+::
+::  +v1-context-preflight: cheap non-signature contextual pre-check against
+::  candidate-acc. Runs a zero-hashing pass over all spends first (note
+::  presence, versions, gifts+fee, fund maturity, bythos gate, %tim, %brn,
+::  %pkh count/key-set) so expired timelocks fail in O(1) before note-data
+::  flattening/merging or Tip5 hashing (parent-hash, lock-merkle-proof, %hax,
+::  pubkey hashes), and before full +process:tx-acc.
+++  v1-context-preflight
+  |=  [raw=raw-tx:v1:t cand-height=page-number:t]
+  ^-  ?
+  =/  fund-min=(unit page-number:t)  (fund-minimum-at:t cand-height)
+  =/  sps-list=(list [nname:t spend:v1:t])  ~(tap z-by spends.raw)
+  ::  Pass 1: zero Tip5 hashing, zero note-data merging
+  =/  fast-ok=?
+    %+  levy  sps-list
+    |=  [nam=nname:t sp=spend:v1:t]
+    ^-  ?
+    =/  mnote=(unit nnote:t)  (~(get h-by balance.candidate-acc.m) nam)
+    ?~  mnote  %.n
+    =/  note=nnote:t  u.mnote
+    ?-    -.sp
+        %0
+      ?:  ?=(@ -.note)  %.n
+      (check-gifts-and-fee:spend:v1:t sp note)
+        %1
+      ?:  ?=(^ -.note)  %.n
+      ?.  =(%1 version.note)  %.n
+      ?.  (check-gifts-and-fee:spend:v1:t sp note)  %.n
+      =/  lock=hash:t  (lock-hash:nnote-1:v1:t note)
+      =/  lmp=lock-merkle-proof:v1:t  lmp.witness.+.sp
+      =/  ctx=check-context:t
+        :*  cand-height
+            origin-page.note
+            *hash:t
+            witness.+.sp
+            bythos-phase.blockchain-constants
+            fund-min
+        ==
+      =/  sc=spend-condition:v1:t
+        ?:  ?=([%full * * *] lmp)
+          =+  [ver msc ax mp]=lmp
+          msc
+        =+  [msc ax mp]=lmp
+        msc
+      ?:  =(lock fund-note-firstname:t)
+        ?&  ?~(fund-min %.y (gte cand-height (add origin-page.note u.fund-min)))
+            ?=(^ sc)
+            (check-sc-cheap-fast sc ctx)
+        ==
+      =/  bythos-ok=?
+        ?:  ?=([%full * * *] lmp)
+          (gte cand-height bythos-phase.blockchain-constants)
+        %.y
+      ?&  bythos-ok
+          (check-sc-cheap-fast sc ctx)
+      ==
+    ==
+  ?.  fast-ok  %.n
+  ::  Pass 2: fee and note-data limits
+  ?.  (meets-min-fee:spends:t [spends.raw cand-height])
+    %.n
+  ?:  (note-data-exceeds-max:spends:v1:t spends.raw max-size.data.blockchain-constants)
+    %.n
+  ::  Pass 3: Tip5 hash checks (still zero Schnorr verification / build-outputs)
+  %+  levy  sps-list
+  |=  [nam=nname:t sp=spend:v1:t]
+  ^-  ?
+  =/  note=nnote:t  (~(got h-by balance.candidate-acc.m) nam)
+  ?-    -.sp
+      %0
+    ?<  ?=(@ -.note)
+    (verify-without-signatures:spend-0:v1:t +.sp note)
+      %1
+    ?<  ?=(^ -.note)
+    ?.  ?|  (lth cand-height ai-pow-activation-height.blockchain-constants)
+            (verify-parent-hashes:spend-1:v1:t +.sp note)
+        ==
+      %.n
+    =/  lock=hash:t  (lock-hash:nnote-1:v1:t note)
+    =/  lmp=lock-merkle-proof:v1:t  lmp.witness.+.sp
+    =/  ctx=check-context:t
+      :*  cand-height
+          origin-page.note
+          *hash:t
+          witness.+.sp
+          bythos-phase.blockchain-constants
+          fund-min
+      ==
+    =/  sc=spend-condition:v1:t
+      ?:  ?=([%full * * *] lmp)
+        =+  [ver msc ax mp]=lmp
+        msc
+      =+  [msc ax mp]=lmp
+      msc
+    ?:  =(lock fund-note-firstname:t)
+      ?&  =(protocol-fund-address:t (hash:lock:t sc))
+          (check-sc-cheap-hash sc ctx)
+      ==
+    ?&  (check:lock-merkle-proof:v1:t lmp lock)
+        (check-sc-cheap-hash sc ctx)
+    ==
+  ==
 ::
 ::  grab all raw-txs that could possibly be included in block.
 ::  note that this map could include txs that are not spendable
@@ -155,36 +363,83 @@
         (to-b58:hash:t tx-id)
     ==
   ~>  %slog.[0 log-message]
-  ::  if the mining pubkey is not set, do nothing
-  ?:  ?|(=(%.n mining.m) no-keys-set)  m
+  ::  if mining is disabled, no candidate block is set, or no keys are set, do nothing
+  ?:  ?|(=(%.n mining.m) =(*page:t candidate-block.m) no-keys-set)  m
   ::
   ::  if the transaction is already in the candidate block, do nothing
   ?:  (~(has z-in ~(tx-ids get:page:t candidate-block.m)) tx-id)
     m
-  :: ::  check to see if block is valid with tx - this checks whether the inputs
-  :: ::  exist, whether the new size will exceed block size, and whether timelocks
-  :: ::  are valid
-  :: =/  tx=(unit tx:t)  (mole |.((new:tx:t raw ~(height get:page:t candidate-block.m))))
-  :: ?~  tx
-  ::   ::  invalid tx. we don't emit a %liar effect from this because it might
-  ::   ::  just not be valid for this particular block
-  ::   m
-  =.  height.candidate-acc.m  ~(height get:page:t candidate-block.m)
+  =/  cand-height=page-number:t  ~(height get:page:t candidate-block.m)
+  =/  log-message-cannot-add
+    %+  rap  3
+    :~  'heard-new-tx: '
+        'Transaction '
+        (to-b58:hash:t tx-id)
+        ' cannot be added to candidate block.'
+    ==
+  =/  log-message-exceeds-max-size
+    %+  rap  3
+    :~  'heard-new-tx: '
+        'Exceeds max block size, not adding tx: '
+        (to-b58:hash:t tx-id)
+    ==
+  ::  1. Fast version / era gate before any sizing or validation work
+  =/  era-ok=?
+    ?^  -.raw
+      (lth cand-height v1-phase:t)
+    (gte cand-height v1-phase:t)
+  ?.  era-ok
+    ~>  %slog.[3 log-message-cannot-add]
+    m
+  ::  2. Fast candidate-balance membership check: skips empty-input txs and
+  ::     intra-block double-spends before jamming raw-tx or running process:tx-acc
+  ?.  (inputs-in-candidate-balance raw)
+    ~>  %slog.[3 log-message-cannot-add]
+    m
+  ::  3. Exact prospective max-block-size gate BEFORE running process:tx-acc.
+  ::     Computes the prospective header with tx-id and updated coinbase so
+  ::     oversize transactions cannot trigger full output-building or signature
+  ::     verification on every update-candidate-block sweep.
+  =/  new-tx-ids  (~(put z-in ~(tx-ids get:page:t candidate-block.m)) tx-id)
+  =/  prospective-fee-diff=coins:t  (raw-tx-fees raw)
+  =/  prospective-new-fees=coins:t  (add fees.candidate-acc.m prospective-fee-diff)
+  =/  prospective-block=page:t
+    =/  with-id=page:t
+      ?^  -.candidate-block.m
+        candidate-block.m(tx-ids new-tx-ids)
+      candidate-block.m(tx-ids new-tx-ids)
+    (apply-fee-diff with-id prospective-fee-diff prospective-new-fees)
+  =/  prospective-base-size=@  (compute-size-without-txs:page:t prospective-block)
+  ?:  (gte (add prospective-base-size size.candidate-acc.m) max-block-size:t)
+    ~>  %slog.[3 log-message-exceeds-max-size]
+    m
+  =/  tx-size=@  ~(size get:raw-tx:t raw)
+  ?:  (gth (add prospective-base-size (add size.candidate-acc.m tx-size)) max-block-size:t)
+    ~>  %slog.[3 log-message-exceeds-max-size]
+    m
+  ::  4. Non-signature contextual preflight: rejects expired/unreached
+  ::     timelocks, fee/note-data violations, and lock/parent-hash mismatches
+  ::     before running full process:tx-acc.
+  =/  preflight-ok=?
+    %+  fall
+      %-  mole
+      |.
+      ?^  -.raw
+        (v0-context-preflight raw cand-height)
+      (v1-context-preflight raw cand-height)
+    %.n
+  ?.  preflight-ok
+    ~>  %slog.[3 log-message-cannot-add]
+    m
+  ::  5. Full accumulator validation and exact post-commit size guard
+  =/  old-mining-state  m
+  =.  height.candidate-acc.m  cand-height
   =/  new-acc=(reason:dk tx-acc:t)
     (process:tx-acc:t candidate-acc.m raw)
   ?.  ?=(%.y -.new-acc)
-    =/  log-message
-        %+  rap  3
-        :~  'heard-new-tx: '
-            'Transaction '
-            (to-b58:hash:t tx-id)
-            ' cannot be added to candidate block.'
-        ==
-    ~>  %slog.[3 log-message]
-    m
-  =/  old-mining-state  m
+    ~>  %slog.[3 log-message-cannot-add]
+    old-mining-state
   ::  we can add tx to candidate-block
-  =/  new-tx-ids  (~(put z-in ~(tx-ids get:page:t candidate-block.m)) tx-id)
   =.  candidate-block.m
     ?^  -.candidate-block.m
       candidate-block.m(tx-ids new-tx-ids)
@@ -199,12 +454,6 @@
           (to-b58:hash:t tx-id)
           ' to the candidate block.'
       ==
-  =/  log-message-exceeds-max-size
-    %+  rap  3
-    :~  'heard-new-tx: '
-        'Exceeds max block size, not adding tx: '
-        (to-b58:hash:t tx-id)
-    ==
   ::  check if new-fees != old-fees to determine if split should be recalculated.
   ::  since we don't have replace-by-fee
   ?:  =(new-fees old-fees)
@@ -218,31 +467,7 @@
   ::  incremented and so this assertion should never fail.
   ?>  (gth new-fees old-fees)
   =/  fee-diff=coins:t  (sub new-fees old-fees)
-  ::  compute old emission+fees
-  =/  cb=coinbase-split:t  ~(coinbase get:page:t candidate-block.m)
-  =/  old-assets=coins:t
-    ?-  -.cb
-      %0  %+  roll  ~(val z-by +.cb)
-          |=  [c=coins:t sum=coins:t]
-          (add c sum)
-      %1  %+  roll  ~(val z-by +.cb)
-          |=  [c=coins:t sum=coins:t]
-          (add c sum)
-    ==
-  =/  new-assets=coins:t  (add old-assets fee-diff)
-  =.  candidate-block.m
-    ?^  -.candidate-block.m
-      candidate-block.m(coinbase (new:v0:coinbase-split:t new-assets v0-shares.m))
-    ::  v1 candidate: dispatch on activation height. Post-activation
-    ::  uses the fee-aware 80/20 fund-aware builder (014-aletheia) which
-    ::  takes emission and fees separately so the fund slot is computed
-    ::  from the subsidy alone; pre-activation retains the existing
-    ::  proportional-allocation arm.
-    ?:  (pre-asert-activation:t height.candidate-block.m)
-      candidate-block.m(coinbase (new:v1:coinbase-split:t new-assets shares.m))
-    =/  emission=coins:t
-      (emission-calc:coinbase:t height.candidate-block.m)
-    candidate-block.m(coinbase (new-with-fund-share:v1:coinbase-split:t emission new-fees shares.m))
+  =.  candidate-block.m  (apply-fee-diff candidate-block.m fee-diff new-fees)
   ::  check size of candidate block
   ?.  candidate-block-below-max-size
     ~>  %slog.[3 log-message-exceeds-max-size]

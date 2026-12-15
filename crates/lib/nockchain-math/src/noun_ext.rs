@@ -59,6 +59,10 @@ impl IndirectAtomExt for IndirectAtom {
         allocator: &mut A,
         size: usize,
     ) -> (Self, &'a mut [u64]) {
+        assert!(
+            size <= (isize::MAX as usize) / std::mem::size_of::<u64>(),
+            "nockvm allocation size overflow"
+        );
         let (noun, ptr) = Self::new_raw_mut_zeroed(allocator, size);
         (noun, std::slice::from_raw_parts_mut(ptr, size))
     }

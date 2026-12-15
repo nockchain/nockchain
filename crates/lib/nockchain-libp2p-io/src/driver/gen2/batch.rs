@@ -1130,14 +1130,11 @@ async fn estimated_batch_admission_preserves_exact_cap_and_reserved_tail() {
         }
     }
 }
-pub(crate) async fn estimate_batch_request_item_response(
-    item: &BatchRequestItem,
+pub(crate) async fn estimate_decoded_request_item_response(
+    request: NockchainDataRequest,
     limits: ReqResRuntimeLimits,
     driver_state: &Arc<Mutex<P2PState>>,
-) -> Result<Option<BatchItemResponseEstimate>, NockAppError> {
-    let Ok(request) = decode_request_item_message(&item.message) else {
-        return Ok(None);
-    };
+) -> Result<(BatchItemResponseEstimate, NockchainDataRequest), NockAppError> {
     let (message_bytes, source) = {
         let state_guard = driver_state.lock().await;
         state_guard.estimated_response_message_bytes(
@@ -1146,12 +1143,27 @@ pub(crate) async fn estimate_batch_request_item_response(
         )
     };
 
-    Ok(Some(BatchItemResponseEstimate {
+    let estimate = BatchItemResponseEstimate {
         request_kind: request_kind_name(&request),
         envelope: BatchItemResponseEnvelopeEstimate::from_request(&request),
         message_bytes,
         source,
-    }))
+    };
+    Ok((estimate, request))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn estimate_batch_request_item_response(
+    item: &BatchRequestItem,
+    limits: ReqResRuntimeLimits,
+    driver_state: &Arc<Mutex<P2PState>>,
+) -> Result<Option<BatchItemResponseEstimate>, NockAppError> {
+    let Ok(request) = decode_request_item_message(&item.message) else {
+        return Ok(None);
+    };
+    let (estimate, _) =
+        estimate_decoded_request_item_response(request, limits, driver_state).await?;
+    Ok(Some(estimate))
 }
 
 pub(crate) fn batch_results_with_backpressure_tail(
@@ -1351,6 +1363,22 @@ where
     Ok(results)
 }
 
+pub(crate) async fn execute_decoded_batch_request_item(
+    peer: PeerId,
+    item_id: u32,
+    data_request: NockchainDataRequest,
+    limits: ReqResRuntimeLimits,
+    traffic: &traffic_cop::TrafficCop,
+    metrics: &Arc<NockchainP2PMetrics>,
+    driver_state: &Arc<Mutex<P2PState>>,
+) -> BatchItemExecutionOutcome {
+    match execute_request_item(peer, data_request, limits, traffic, metrics, driver_state).await {
+        Ok(outcome) => BatchItemExecutionOutcome::Completed(outcome),
+        Err(err) => map_batch_request_execution_error(&peer, item_id, err),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn execute_batch_request_item(
     peer: PeerId,
     item: &BatchRequestItem,
@@ -1384,10 +1412,10 @@ pub(crate) async fn execute_batch_request_item(
         }
     };
 
-    match execute_request_item(peer, data_request, limits, traffic, metrics, driver_state).await {
-        Ok(outcome) => BatchItemExecutionOutcome::Completed(outcome),
-        Err(err) => map_batch_request_execution_error(&peer, item.item_id, err),
-    }
+    execute_decoded_batch_request_item(
+        peer, item.item_id, data_request, limits, traffic, metrics, driver_state,
+    )
+    .await
 }
 pub(crate) fn map_batch_request_execution_error(
     peer: &PeerId,

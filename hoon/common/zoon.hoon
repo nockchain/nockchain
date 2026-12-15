@@ -9,12 +9,11 @@
   |$  [item]
   $~  ~
   $|  $@(?(%~ %ztree) [n=item l=(ztree item) r=(ztree item)])
-  |=  a=$@(?(%~ %ztree) [n=* l=(ztree) r=(ztree)])
-  |-  ^-  ?
+  ::  Cell children are already clammed by (ztree item), so checking only the
+  ::  atom base case preserves exact %ztree rejection in O(N) instead of O(N^2).
+  |=  a=*
   ?@  a  =(~ a)
-  ?&  $(a l.a)
-      $(a r.a)
-  ==
+  %.y
 ::
 +|  %map
 ++  z-map

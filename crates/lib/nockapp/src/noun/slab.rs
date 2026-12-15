@@ -949,7 +949,44 @@ impl NounSlab<NockJammer> {
         jammed: Bytes,
         max_nodes: usize,
     ) -> Result<Noun, CueError> {
-        NockJammer::cue_with_max_nodes(self, jammed, max_nodes)
+        self.cue_into_with_limits(jammed, max_nodes, usize::MAX)
+    }
+
+    /// Decode a jammed noun, bounding encoded positions and logical depth.
+    /// The root has depth zero, and referenced subtrees count toward depth.
+    pub fn cue_into_with_limits(
+        &mut self,
+        jammed: Bytes,
+        max_nodes: usize,
+        max_depth: usize,
+    ) -> Result<Noun, CueError> {
+        let mut remaining_nodes = max_nodes;
+        self.cue_into_with_node_budget(&jammed, &mut remaining_nodes, max_depth)
+    }
+
+    /// Decode from borrowed bytes and debit one node per encoded position
+    /// visited, including on failure. A budget can be shared among payloads.
+    pub fn cue_into_with_node_budget(
+        &mut self,
+        jammed: &[u8],
+        remaining_nodes: &mut usize,
+        max_depth: usize,
+    ) -> Result<Noun, CueError> {
+        NockJammer::cue_with_node_budget(self, jammed, remaining_nodes, max_depth, usize::MAX)
+    }
+
+    /// Decode from borrowed bytes while bounding encoded positions, logical
+    /// depth, and expanded logical nodes across shared back-references.
+    pub fn cue_into_with_node_and_logical_budget(
+        &mut self,
+        jammed: &[u8],
+        remaining_nodes: &mut usize,
+        max_depth: usize,
+        max_logical_nodes: usize,
+    ) -> Result<Noun, CueError> {
+        NockJammer::cue_with_node_budget(
+            self, jammed, remaining_nodes, max_depth, max_logical_nodes,
+        )
     }
 }
 
@@ -978,6 +1015,10 @@ pub enum CueError {
     TruncatedBuffer,
     #[error("cue: decoded noun exceeds node limit {max_nodes}")]
     NodeLimitExceeded { max_nodes: usize },
+    #[error("cue: decoded noun exceeds depth limit {max_depth}")]
+    DepthLimitExceeded { max_depth: usize },
+    #[error("cue: decoded noun exceeds logical node limit {max_logical_nodes}")]
+    LogicalNodeLimitExceeded { max_logical_nodes: usize },
 }
 
 /// Slab size from vector index, in 8-byte words
@@ -1090,7 +1131,7 @@ fn slab_mug(a: Noun, space: &NounSpace) -> u32 {
 
 enum CueStackEntry {
     DestinationPointer(*mut Noun),
-    BackRef(u64, *const Noun),
+    FinishCell(u64, Noun),
 }
 
 // gonna use this like an ML module
@@ -1328,15 +1369,17 @@ impl Jammer for NockJammer {
     }
 
     fn cue(slab: &mut NounSlab, jammed: Bytes) -> Result<Noun, CueError> {
-        Self::cue_with_max_nodes(slab, jammed, usize::MAX)
+        slab.cue_into_with_max_nodes(jammed, usize::MAX)
     }
 }
 
 impl NockJammer {
-    fn cue_with_max_nodes(
+    fn cue_with_node_budget(
         slab: &mut NounSlab,
-        jammed: Bytes,
-        max_nodes: usize,
+        jammed: &[u8],
+        remaining_nodes: &mut usize,
+        max_depth: usize,
+        max_logical_nodes: usize,
     ) -> Result<Noun, CueError> {
         use bitvec::field::BitField;
 
@@ -1439,19 +1482,28 @@ impl NockJammer {
             }
         }
 
-        let mut backref_map = IntMap::new();
+        let max_nodes = *remaining_nodes;
+        if max_nodes == 0 {
+            return Err(CueError::NodeLimitExceeded { max_nodes });
+        }
+        let mut backref_map: IntMap<u64, (Noun, usize, usize)> = IntMap::new();
         let bitslice = jammed.view_bits::<Lsb0>();
         let mut cursor = 0usize;
         let mut res = D(0);
         let mut stack = vec![CueStackEntry::DestinationPointer(&mut res)];
-        let mut noun_counter = 0;
+        let track_depth = max_depth != usize::MAX;
+        let track_logical_nodes = max_logical_nodes != usize::MAX;
+        let mut depth = 0;
+        let mut heights = Vec::new();
+        let mut logical_nodes_total = 0usize;
+        let mut subtree_nodes = Vec::new();
         loop {
             match stack.pop() {
                 Some(CueStackEntry::DestinationPointer(dest)) => {
-                    noun_counter += 1;
-                    if noun_counter > max_nodes {
+                    if *remaining_nodes == 0 {
                         return Err(CueError::NodeLimitExceeded { max_nodes });
                     }
+                    *remaining_nodes -= 1;
                     let backref = cursor as u64;
                     if cursor >= bitslice.len() {
                         return Err(CueError::TruncatedBuffer);
@@ -1466,22 +1518,47 @@ impl NockJammer {
                             // 1 - backref
                             cursor += 1;
                             let backref = rub_backref(&mut cursor, bitslice)?;
-                            if let Some(noun) = backref_map.get(backref as u64) {
-                                unsafe {
-                                    *dest = *noun;
+                            let &(noun, height, sub_nodes) = backref_map
+                                .get(backref as u64)
+                                .ok_or(CueError::BadBackref)?;
+                            if track_depth {
+                                if height > max_depth - depth {
+                                    return Err(CueError::DepthLimitExceeded { max_depth });
                                 }
-                            } else {
-                                Err(CueError::BadBackref)?
+                                heights.push(height);
                             }
+                            if track_logical_nodes {
+                                logical_nodes_total = logical_nodes_total.saturating_add(sub_nodes);
+                                if logical_nodes_total > max_logical_nodes {
+                                    return Err(CueError::LogicalNodeLimitExceeded {
+                                        max_logical_nodes,
+                                    });
+                                }
+                                subtree_nodes.push(sub_nodes);
+                            }
+                            unsafe { *dest = noun };
                         } else {
                             // 0 - cell
                             cursor += 1;
-                            let (cell, cell_mem) = unsafe { Cell::new_raw_mut(slab) };
-                            unsafe {
-                                *dest = cell.as_noun();
+                            if track_depth {
+                                if depth == max_depth {
+                                    return Err(CueError::DepthLimitExceeded { max_depth });
+                                }
+                                depth += 1;
                             }
+                            if track_logical_nodes {
+                                logical_nodes_total = logical_nodes_total.saturating_add(1);
+                                if logical_nodes_total > max_logical_nodes {
+                                    return Err(CueError::LogicalNodeLimitExceeded {
+                                        max_logical_nodes,
+                                    });
+                                }
+                            }
+                            let (cell, cell_mem) = unsafe { Cell::new_raw_mut(slab) };
+                            let noun = cell.as_noun();
                             unsafe {
-                                stack.push(CueStackEntry::BackRef(backref, dest as *const Noun));
+                                *dest = noun;
+                                stack.push(CueStackEntry::FinishCell(backref, noun));
                                 stack
                                     .push(CueStackEntry::DestinationPointer(&mut (*cell_mem).tail));
                                 stack
@@ -1491,19 +1568,51 @@ impl NockJammer {
                     } else {
                         // 0 - atom
                         cursor += 1;
+                        if track_logical_nodes {
+                            logical_nodes_total = logical_nodes_total.saturating_add(1);
+                            if logical_nodes_total > max_logical_nodes {
+                                return Err(CueError::LogicalNodeLimitExceeded {
+                                    max_logical_nodes,
+                                });
+                            }
+                            subtree_nodes.push(1);
+                        }
                         unsafe { *dest = rub_atom(slab, &mut cursor, bitslice)?.as_noun() };
-                        backref_map.insert(backref, unsafe { *dest });
+                        backref_map.insert(backref, (unsafe { *dest }, 0, 1));
+                        if track_depth {
+                            heights.push(0);
+                        }
                     }
                 }
-                Some(CueStackEntry::BackRef(backref, noun_ptr)) => {
-                    backref_map.insert(backref, unsafe { *noun_ptr });
+                Some(CueStackEntry::FinishCell(backref, noun)) => {
+                    let height = if track_depth {
+                        // The two children have completed in post-order.
+                        let tail = heights.pop().expect("decoded cell tail");
+                        let head = heights.pop().expect("decoded cell head");
+                        let height = 1 + head.max(tail);
+                        heights.push(height);
+                        depth -= 1;
+                        height
+                    } else {
+                        0
+                    };
+                    let nodes = if track_logical_nodes {
+                        let tail = subtree_nodes.pop().expect("decoded cell tail nodes");
+                        let head = subtree_nodes.pop().expect("decoded cell head nodes");
+                        let nodes = 1usize.saturating_add(head).saturating_add(tail);
+                        subtree_nodes.push(nodes);
+                        nodes
+                    } else {
+                        1
+                    };
+                    backref_map.insert(backref, (noun, height, nodes));
                 }
                 None => {
                     break;
                 }
             }
         }
-        tracing::trace!("cue_into: noun_counter {}", noun_counter);
+        tracing::trace!("cue_into: noun_counter {}", max_nodes - *remaining_nodes);
         slab.set_root(res);
         Ok(res)
     }
@@ -1923,6 +2032,27 @@ mod tests {
         within_limit
             .cue_into_with_max_nodes(jammed, 33)
             .expect("decoder should accept a noun exactly at the node limit");
+    }
+
+    #[test]
+    fn test_cue_into_counts_shared_subtree_depth_at_each_use() {
+        let mut source: NounSlab = NounSlab::new();
+        let shared = T(&mut source, &[D(10), D(11), D(12)]);
+        let root = T(&mut source, &[shared, D(13), shared]);
+        source.set_root(root);
+        let jammed = source.jam();
+
+        // The same depth-two subtree is serialized first at depth one,
+        // then referenced at depth two. Its deepest leaf is at depth four.
+        let mut decoded = NounSlab::new();
+        decoded
+            .cue_into_with_limits(jammed.clone(), 9, 4)
+            .expect("shared noun should fit exactly at both limits");
+        assert!(slab_equality(&source, &decoded));
+        assert!(matches!(
+            NounSlab::new().cue_into_with_limits(jammed, 9, 3),
+            Err(CueError::DepthLimitExceeded { max_depth: 3 })
+        ));
     }
 
     #[test]
@@ -2485,6 +2615,66 @@ mod tests {
             elapsed < std::time::Duration::from_millis(250),
             "NockJammer::jam on {depth}-deep head-nested spine took {elapsed:?} (quadratic blowup)"
         );
+    }
+
+    #[test]
+    fn cue_with_logical_budget_rejects_diamond_dag_amplification() {
+        // Build a depth-40 diamond DAG: only ~121 encoded positions and depth 40,
+        // but 2^41 - 1 expanded logical nodes.
+        let mut src: NounSlab<NockJammer> = NounSlab::new();
+        let mut node = D(0);
+        for _ in 0..40 {
+            node = Cell::new(&mut src, node, node).as_noun();
+        }
+        src.set_root(node);
+        let jammed = src.jam();
+
+        // Physical node & depth budgets alone would accept it.
+        let mut dst_unbounded: NounSlab<NockJammer> = NounSlab::new();
+        let mut rem = 10_000;
+        dst_unbounded
+            .cue_into_with_node_budget(&jammed, &mut rem, 256)
+            .expect("physical node and depth budgets alone accept small diamond DAG");
+
+        // Logical node cap rejects exponential expansion immediately.
+        let mut dst: NounSlab<NockJammer> = NounSlab::new();
+        let mut rem_logical = 10_000;
+        let err = dst
+            .cue_into_with_node_and_logical_budget(&jammed, &mut rem_logical, 256, 100_000)
+            .expect_err("logical node cap must reject diamond DAG");
+        assert!(matches!(
+            err,
+            CueError::LogicalNodeLimitExceeded {
+                max_logical_nodes: 100_000
+            }
+        ));
+
+        // Moderate depth-10 diamond DAG (2^11 - 1 = 2,047 logical nodes) fits an exact cap.
+        let mut small_src: NounSlab<NockJammer> = NounSlab::new();
+        let mut small = D(0);
+        for _ in 0..10 {
+            small = Cell::new(&mut small_src, small, small).as_noun();
+        }
+        small_src.set_root(small);
+        let small_jammed = small_src.jam();
+
+        let mut ok_dst: NounSlab<NockJammer> = NounSlab::new();
+        let mut ok_rem = 1_000;
+        ok_dst
+            .cue_into_with_node_and_logical_budget(&small_jammed, &mut ok_rem, 64, 2_047)
+            .expect("exact logical node count 2^11 - 1 must pass");
+
+        let mut fail_dst: NounSlab<NockJammer> = NounSlab::new();
+        let mut fail_rem = 1_000;
+        let err = fail_dst
+            .cue_into_with_node_and_logical_budget(&small_jammed, &mut fail_rem, 64, 2_046)
+            .expect_err("one below exact logical node count must fail");
+        assert!(matches!(
+            err,
+            CueError::LogicalNodeLimitExceeded {
+                max_logical_nodes: 2_046
+            }
+        ));
     }
     // // This test _should_ fail under Miri
     // #[test]

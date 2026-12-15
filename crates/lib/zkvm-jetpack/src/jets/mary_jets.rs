@@ -11,6 +11,7 @@ use tracing::{debug, error};
 use crate::form::belt::*;
 use crate::form::handle::{
     finalize_mary, finalize_poly, new_handle_mut_mary, new_handle_mut_slice,
+    try_new_handle_mut_mary, try_new_handle_mut_slice,
 };
 use crate::form::mary::*;
 use crate::form::merk::{bp_build_merk_heap, merk_heap_size};
@@ -141,10 +142,11 @@ pub fn mary_zero_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun
         return Err(BAIL_FAIL);
     };
 
-    let n_32 = n_atom.as_u64()? as u32;
-    let res_len = mary.len.checked_add(n_32).ok_or(BAIL_FAIL)?;
+    let n_32 = u32::try_from(n_atom.as_u64()?).map_err(|_| BAIL_EXIT)?;
+    let res_len = mary.len.checked_add(n_32).ok_or(BAIL_EXIT)?;
     let (res, res_poly): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, mary.step as usize, res_len as usize);
+        try_new_handle_mut_mary(&mut context.stack, mary.step as usize, res_len as usize)
+            .map_err(|_| JetErr::Punt)?;
 
     mary_zero_extend(mary, res_poly);
     let res_cell = finalize_mary(
@@ -168,13 +170,17 @@ pub fn mary_transpose_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
         return Err(BAIL_FAIL);
     };
 
-    let offset = offset as usize;
+    let offset = usize::try_from(offset).map_err(|_| JetErr::Punt)?;
+    if offset == 0 {
+        return Err(BAIL_EXIT);
+    }
+    let new_step = (mary.len as usize)
+        .checked_mul(offset)
+        .ok_or(JetErr::Punt)?;
 
-    let (res, mut res_poly): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
-        &mut context.stack,
-        mary.len as usize * offset,
-        mary.step as usize / offset,
-    );
+    let (res, mut res_poly): (IndirectAtom, MarySliceMut) =
+        try_new_handle_mut_mary(&mut context.stack, new_step, mary.step as usize / offset)
+            .map_err(|_| JetErr::Punt)?;
 
     mary_transpose(mary, offset, &mut res_poly);
 
@@ -186,24 +192,35 @@ pub fn mary_transpose_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
 }
 
 pub fn lift_elt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
+    const MAX_HANDLE_WORDS: usize = (isize::MAX as usize) / std::mem::size_of::<u64>();
     let space = context.stack.noun_space();
     let stack = &mut context.stack;
     let door = slot(subject, 7, &space)?;
     let step = slot(door, 6, &space)?
         .in_space(&space)
-        .as_atom()?
+        .as_atom()
+        .map_err(|_| BAIL_EXIT)?
         .as_u64()?;
     let a = slot(subject, 6, &space)?;
+    let _ = a.in_space(&space).as_atom().map_err(|_| BAIL_EXIT)?;
 
-    if step == 1u64 {
+    if step == 0 {
+        Err(BAIL_EXIT)
+    } else if step == 1u64 {
         Ok(a)
     } else {
+        let step_usize = usize::try_from(step).map_err(|_| JetErr::Punt)?;
+        let total_words = step_usize.checked_add(1).ok_or(JetErr::Punt)?;
+        if total_words > MAX_HANDLE_WORDS {
+            return Err(JetErr::Punt);
+        }
         let reap_res = reap(stack, step - 1, D(0))?;
         let init_bpoly_arg = T(stack, &[a, reap_res]);
         let init_bpoly_arg_list = HoonList::try_from(init_bpoly_arg, &space)?;
 
         let count = init_bpoly_arg_list.count();
-        let (res, res_poly): (IndirectAtom, &mut [Belt]) = new_handle_mut_slice(stack, Some(count));
+        let (res, res_poly): (IndirectAtom, &mut [Belt]) =
+            try_new_handle_mut_slice(stack, Some(count)).map_err(|_| JetErr::Punt)?;
         init_bpoly(init_bpoly_arg_list, res_poly, &space)?;
 
         let res_cell = finalize_poly(stack, Some(res_poly.len()), res);
@@ -225,7 +242,9 @@ pub fn fet_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
 
     let lent_v = lent(v, &space)? as u64;
 
-    if ((lent_v == 1) && (step == 1)) || (lent_v == (step + 1)) && levy_based(v, &space)? {
+    let expected_len = step.checked_add(1).ok_or(JetErr::Punt)?;
+
+    if (((lent_v == 1) && (step == 1)) || (lent_v == expected_len)) && levy_based(v, &space)? {
         Ok(YES)
     } else {
         Ok(NO)
@@ -455,17 +474,21 @@ pub fn bp_build_merk_heap_jet(context: &mut Context, subject: Noun) -> Result<No
 
     let Ok(mary) = MarySlice::try_from(mary_noun, &space) else {
         debug!("ma not a mary");
-        return Err(BAIL_FAIL);
+        return Err(BAIL_EXIT);
     };
-    let total_size = merk_heap_size(mary.len).map_err(|_| BAIL_FAIL)?;
+    if mary.step == 0 || !mary.dat.iter().copied().all(based_check) {
+        return Err(BAIL_EXIT);
+    }
+    let total_size = merk_heap_size(mary.len).map_err(|_| BAIL_EXIT)?;
 
     let (res, mut res_mary): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, DIGEST_LENGTH, total_size as usize);
-    bp_build_merk_heap(&mary, &mut res_mary).map_err(|_| BAIL_FAIL)?;
+        try_new_handle_mut_mary(&mut context.stack, DIGEST_LENGTH, total_size as usize)
+            .map_err(|_| JetErr::Punt)?;
+    bp_build_merk_heap(&mary, &mut res_mary).map_err(|_| BAIL_EXIT)?;
 
     let root_digest: [u64; DIGEST_LENGTH] = res_mary.dat[0..DIGEST_LENGTH]
         .try_into()
-        .map_err(|_| BAIL_FAIL)?;
+        .map_err(|_| BAIL_EXIT)?;
     let heap_mary = finalize_mary(&mut context.stack, DIGEST_LENGTH, total_size as usize, res);
     let root_hash = digest_to_noundigest(&mut context.stack, root_digest);
     let depth = mary.len.ilog2() + 1;
@@ -777,6 +800,66 @@ mod tests {
         assert!(matches!(
             change_step(&mut context.stack, mary_u64_max, D(1), &space),
             Err(JetErr::Punt)
+        ));
+    }
+
+    #[test]
+    fn fet_jet_enforces_based_check_for_step_one_and_rejects_step_overflow() {
+        let mut context = init_context();
+        let non_based = Atom::new(&mut context.stack, crate::form::belt::PRIME).as_noun();
+        let door_step_one = T(&mut context.stack, &[D(0), D(1), D(0)]);
+        let subj_non_based = T(&mut context.stack, &[D(0), non_based, door_step_one]);
+        let res = fet_jet(&mut context, subj_non_based).expect("fet_jet should return boolean");
+        assert!(
+            unsafe { res.raw_equals(&NO) },
+            "fet_jet must require based limbs when step == 1 and lent_v == 1"
+        );
+
+        let step_max = Atom::new(&mut context.stack, u64::MAX).as_noun();
+        let door_step_max = T(&mut context.stack, &[D(0), step_max, D(0)]);
+        let subj_overflow = T(&mut context.stack, &[D(0), D(0), door_step_max]);
+        assert!(matches!(
+            fet_jet(&mut context, subj_overflow),
+            Err(JetErr::Punt)
+        ));
+    }
+
+    #[test]
+    fn mary_transpose_zero_offset_and_lift_elt_zero_step_and_merk_non_based_exit() {
+        let mut context = init_context();
+        let (atom, mary) = new_handle_mut_mary(&mut context.stack, 2, 1);
+        mary.dat[0] = 1;
+        mary.dat[1] = 2;
+        let ma = finalize_mary(&mut context.stack, 2, 1, atom);
+        let door = T(&mut context.stack, &[D(0), ma, D(0)]);
+        let transpose_subj = T(&mut context.stack, &[D(0), D(0), door]);
+        assert!(matches!(
+            mary_transpose_jet(&mut context, transpose_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let zero_step_door = T(&mut context.stack, &[D(0), D(0), D(0)]);
+        let lift_subj = T(&mut context.stack, &[D(0), D(7), zero_step_door]);
+        assert!(matches!(
+            lift_elt_jet(&mut context, lift_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let step_one_door = T(&mut context.stack, &[D(0), D(1), D(0)]);
+        let cell_input = T(&mut context.stack, &[D(1), D(2)]);
+        let lift_cell_subj = T(&mut context.stack, &[D(0), cell_input, step_one_door]);
+        assert!(matches!(
+            lift_elt_jet(&mut context, lift_cell_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+        ));
+
+        let (nb_atom, nb_mary) = new_handle_mut_mary(&mut context.stack, 1, 1);
+        nb_mary.dat[0] = PRIME;
+        let nb_ma = finalize_mary(&mut context.stack, 1, 1, nb_atom);
+        let merk_subj = T(&mut context.stack, &[D(0), nb_ma, D(0)]);
+        assert!(matches!(
+            bp_build_merk_heap_jet(&mut context, merk_subj),
+            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
         ));
     }
 }

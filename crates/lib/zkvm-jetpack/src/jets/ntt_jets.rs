@@ -4,7 +4,7 @@ use nockvm::jets::JetErr;
 use nockvm::noun::{IndirectAtom, Noun};
 
 use crate::form::belt::Belt;
-use crate::form::handle::{finalize_poly, new_handle_mut_slice};
+use crate::form::handle::{finalize_poly, try_new_handle_mut_slice};
 use crate::form::mary::MarySlice;
 use crate::form::math::ntt::precompute_ntts;
 
@@ -12,22 +12,19 @@ pub fn precompute_ntts_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
     let polys = slot(sam, 2, &space)?;
-    let height = slot(sam, 6, &space)?.in_space(&space).as_atom()?.as_u64()? as usize;
-    let max_ntt_len = slot(sam, 7, &space)?.in_space(&space).as_atom()?.as_u64()? as usize;
+    let height_u64 = slot(sam, 6, &space)?.in_space(&space).as_atom()?.as_u64()?;
+    let max_ntt_len_u64 = slot(sam, 7, &space)?.in_space(&space).as_atom()?.as_u64()?;
+    let height = usize::try_from(height_u64).map_err(|_| JetErr::Punt)?;
+    let max_ntt_len = usize::try_from(max_ntt_len_u64).map_err(|_| JetErr::Punt)?;
 
-    let polys = MarySlice::try_from(polys, &space).unwrap_or_else(|err| {
-        panic!(
-            "Panicked with {err:?} at {}:{} (git sha: {:?})",
-            file!(),
-            line!(),
-            option_env!("GIT_SHA")
-        )
-    });
+    let polys = MarySlice::try_from(polys, &space).map_err(|_| JetErr::Punt)?;
 
-    let (res, res_poly): (IndirectAtom, &mut [Belt]) = new_handle_mut_slice(
-        &mut context.stack,
-        Some(height * max_ntt_len * polys.len as usize),
-    );
+    let total_len = height
+        .checked_mul(max_ntt_len)
+        .and_then(|n| n.checked_mul(polys.len as usize))
+        .ok_or(JetErr::Punt)?;
+    let (res, res_poly): (IndirectAtom, &mut [Belt]) =
+        try_new_handle_mut_slice(&mut context.stack, Some(total_len)).map_err(|_| JetErr::Punt)?;
     precompute_ntts(polys, height, max_ntt_len, res_poly)?;
 
     Ok(finalize_poly(&mut context.stack, Some(res_poly.len()), res))

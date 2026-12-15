@@ -17,8 +17,9 @@ crate::gdb!();
 
 pub fn jet_bex(context: &mut Context, subject: Noun) -> Result {
     let space = context.stack.noun_space();
-    let arg = slot(subject, 6, &space)?.as_direct()?.data() as usize;
-    Ok(util::bex(&mut context.stack, arg, &space).as_noun())
+    let arg =
+        usize::try_from(slot(subject, 6, &space)?.as_direct()?.data()).map_err(|_| BAIL_FAIL)?;
+    Ok(util::bex(&mut context.stack, arg, &space)?.as_noun())
 }
 
 pub fn jet_can(context: &mut Context, subject: Noun) -> Result {
@@ -365,14 +366,20 @@ pub mod util {
     use crate::noun::{Atom, Cell, DirectAtom, IndirectAtom, Noun, NounSpace, D};
 
     /// Binary exponent
-    pub fn bex(stack: &mut NockStack, arg: usize, space: &NounSpace) -> Atom {
+    pub fn bex(
+        stack: &mut NockStack,
+        arg: usize,
+        space: &NounSpace,
+    ) -> result::Result<Atom, JetErr> {
         unsafe {
             if arg < 63 {
-                DirectAtom::new_unchecked(1 << arg).as_atom()
+                Ok(DirectAtom::new_unchecked(1 << arg).as_atom())
             } else {
-                let (mut atom, dest) = IndirectAtom::new_raw_mut_bitslice(stack, (arg + 7) >> 3);
+                let bit_len = checked_add(arg, 1)?;
+                let words = bits_to_word(bit_len)?;
+                let (mut atom, dest) = IndirectAtom::new_raw_mut_bitslice(stack, words);
                 dest.set(arg, true);
-                atom.normalize_as_atom(space)
+                Ok(atom.normalize_as_atom(space))
             }
         }
     }
@@ -468,15 +475,23 @@ pub mod util {
         atom: Atom,
         space: &NounSpace,
     ) -> Result {
+        if unsafe { atom.as_noun().raw_equals(&D(0)) } {
+            return Ok(D(0));
+        }
+        if step == 0 || bloq >= 47 {
+            return Err(BAIL_FAIL);
+        }
+        let word_len = bite_to_word(bloq, step)?;
         let len = met(bloq, atom, space).div_ceil(step);
         let mut list = D(0);
         for i in (0..len).rev() {
+            let from = i.checked_mul(step).ok_or(BAIL_FAIL)?;
             let new_atom = unsafe {
                 let (mut new_indirect, new_slice) =
-                    IndirectAtom::new_raw_mut_bitslice(stack, bite_to_word(bloq, step)?);
+                    IndirectAtom::new_raw_mut_bitslice(stack, word_len);
                 chop(
                     bloq,
-                    i * step,
+                    from,
                     step,
                     0,
                     new_slice,
@@ -1116,5 +1131,32 @@ mod tests {
         assert_jet(c, jet_xeb, a63, D(63));
         assert_jet(c, jet_xeb, a96, D(96));
         assert_jet(c, jet_xeb, a128, D(128));
+    }
+
+    #[test]
+    fn test_bex_overflow_and_word_boundaries() {
+        let c = &mut init_context();
+        let space = c.stack.noun_space();
+        assert!(util::bex(&mut c.stack, usize::MAX, &space).is_err());
+        assert!(util::bex(&mut c.stack, usize::MAX - 6, &space).is_err());
+        assert!(util::bex(&mut c.stack, 1usize << 47, &space).is_err());
+
+        for shift in [0usize, 7, 8, 62, 63, 64, 127, 128] {
+            let expected = ubig!(1) << shift;
+            assert_jet_ubig(c, jet_bex, D(shift as u64), expected);
+        }
+    }
+
+    #[test]
+    fn test_rip_zero_atom_and_zero_step() {
+        let c = &mut init_context();
+        let space = c.stack.noun_space();
+        let zero = D(0).as_atom().expect("direct atom");
+        let nonzero = D(42).as_atom().expect("direct atom");
+
+        let zero_res =
+            util::rip(&mut c.stack, 3, 0, zero, &space).expect("rip of 0 matches Hoon returning ~");
+        assert!(unsafe { zero_res.raw_equals(&D(0)) });
+        assert!(util::rip(&mut c.stack, 3, 0, nonzero, &space).is_err());
     }
 }

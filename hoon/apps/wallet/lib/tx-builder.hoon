@@ -115,6 +115,34 @@
 ::
 ::  helpers for building transaction metadata
 ::
+++  put-output-metadata
+  |=  [[first=hash:transact meta=lock-metadata:wt] out=output-lock-map:wt]
+  ^-  output-lock-map:wt
+  =/  previous=(unit lock-metadata:wt)  (~(get z-by:zo out) first)
+  ?~  previous  (~(put z-by:zo out) first meta)
+  ?:  =(u.previous meta)  out
+  =/  old=lock-metadata:wt  u.previous
+  ?.  &(?=(%1 -.old) ?=(%1 -.meta))
+    ~|('Conflicting metadata for merged output' !!)
+  ?:  ?=(%lock -.+.meta)
+    ?:  ?=(%lock-root -.+.old)
+      (~(put z-by:zo out) first meta)
+    ?:  ?&  ?=(%lock -.+.old)
+            =(lock.old lock.meta)
+        ==
+      ?.(include-data.meta out (~(put z-by:zo out) first meta))
+    ~|('Conflicting metadata for merged output' !!)
+  ?:  &(?=(%lock-root -.+.meta) ?=(%lock -.+.old))
+    out
+  ~|('Conflicting metadata for merged output' !!)
+::
+++  merge-output-metadata
+  |=  [outputs=output-lock-map:wt addition=output-lock-map:wt]
+  ^-  output-lock-map:wt
+  %-  ~(rep z-by:zo addition)
+  |=  [entry=[hash:transact lock-metadata:wt] out=_outputs]
+  (put-output-metadata entry out)
+::
 ++  update-metadata-0
   |=  $:  note=nnote:v0:transact
           metadata=metadata:wt
@@ -124,7 +152,7 @@
   ?>  ?=(%0 -.inputs.metadata)
   %=    metadata
       outputs
-    (~(uni z-by:zo outputs.metadata) addition)
+    (merge-output-metadata outputs.metadata addition)
   ::
       inputs
     :-  %0
@@ -142,7 +170,7 @@
   ?>  ?=(%1 -.inputs.metadata)
   %=    metadata
       outputs
-    (~(uni z-by:zo outputs.metadata) addition)
+    (merge-output-metadata outputs.metadata addition)
   ::
       inputs
     :-  %1
@@ -256,13 +284,11 @@
           (lth withdrawal-gift num-notes)
       ==
     ~|('Withdrawal recipient amount must cover a recipient seed in every spend' !!)
-  =/  fee-per-note=@
-    ?:  =(0 num-notes)  0
-    =/  base=@  (div fee num-notes)
-    ?:  =(0 (mod fee num-notes))  base  +(base)
+  =/  fee-alloc=(z-map:zo nname:transact @)
+    (allocate-fees-1 notes fee)
   =/  final-state
     %:  process-spends-1
-      notes  initial-state  fee-per-note  sender-pkh  refund-lock  supplied-input-lock
+      notes  initial-state  fee-alloc  sender-pkh  refund-lock  supplied-input-lock
     ==
   =+  remaining-orders=orders.final-state
   =+  remaining-fee=fee.final-state
@@ -274,10 +300,38 @@
     (pin-withdrawal-sources (pin-deposit-sources spends.final-state))
   [spends (sign-spends spends wd.final-state) metadata.final-state]
 ::
+::  Water-fill total-fee across notes sorted by ascending assets, capping each
+::  note to (assets - 1) so every v1 spend keeps at least one nick for an output
+::  seed. Sorting ascending and recomputing ceil(rem-fee / rem-count) at every
+::  step guarantees full fee coverage whenever sum(max(assets - 1, 0)) >= fee,
+::  regardless of caller note-selection ordering or dust notes.
+++  allocate-fees-1
+  |=  [notes=(list nnote-1:v1:transact) total-fee=@]
+  ^-  (z-map:zo nname:transact @)
+  =/  sorted=(list nnote-1:v1:transact)
+    %+  sort  notes
+    |=  [a=nnote-1:v1:transact b=nnote-1:v1:transact]
+    (lth assets.a assets.b)
+  =/  rem-fee=@  total-fee
+  =/  alloc=(z-map:zo nname:transact @)  *(z-map:zo nname:transact @)
+  |-
+  ?~  sorted
+    alloc
+  =/  tail-count=@  (lent t.sorted)
+  =/  rem-count=@  +(tail-count)
+  =/  fee-per-note=@  (div (add rem-fee tail-count) rem-count)
+  =/  max-fee=@  ?:(=(0 assets.i.sorted) 0 (dec assets.i.sorted))
+  =/  portion=@  (min rem-fee (min fee-per-note max-fee))
+  %=  $
+    sorted   t.sorted
+    rem-fee  (sub rem-fee portion)
+    alloc    (~(put z-by:zo alloc) [name.i.sorted portion])
+  ==
+::
 ++  process-spends-1
   |=  $:  notes=(list nnote-1:v1:transact)
           state=spend-build-state:wt
-          fee-per-note=@
+          fee-alloc=(z-map:zo nname:transact @)
           sender-pkh=hash:transact
           refund-lock=lock:transact
           supplied-input-lock=(unit lock:transact)
@@ -327,7 +381,9 @@
   ::  drawn from what remains and any leftover becomes change. This keeps every
   ::  spent note representable instead of stranding a fee-only note (which was
   ::  previously dropped uncredited, leaving the fee unpaid and the tx rejected).
-  =/  fee-portion=@  (min fee.state (min fee-per-note (dec assets.note)))
+  =/  fee-share=@  (fall (~(get z-by:zo fee-alloc) name.note) 0)
+  =/  max-fee=@  ?:(=(0 assets.note) 0 (dec assets.note))
+  =/  fee-portion=@  (min fee.state (min fee-share max-fee))
   =/  new-fee=@  (sub fee.state fee-portion)
   =/  after-fee=@  (sub assets.note fee-portion)
   ::  Reserve one recipient nick for every remaining bridge-note spend. A
@@ -586,8 +642,7 @@
     ==
   :*  [seed seeds]
       (add gifts (order-gift spec))
-      %-  ~(put z-by:zo output-lock-map)
-      [(first:nname:transact lock-root.seed) metadata]
+      (put-output-metadata [(first:nname:transact lock-root.seed) metadata] output-lock-map)
   ==
 ::
 ++  orders-valid

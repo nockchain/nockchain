@@ -154,11 +154,23 @@ pub enum HashDecodeError {
 pub struct Hash(pub [Belt; 5]);
 
 impl Hash {
+    /// Maximum canonical base58 length of a five-limb tip5 hash (`PRIME^5 - 1 < 2^320 < 58^55`).
+    pub const MAX_BASE58_LEN: usize = 55;
+
     pub fn to_base58(&self) -> String {
         bs58::encode(self.to_be_bytes()).into_string()
     }
 
     pub fn from_base58(s: &str) -> Result<Self, HashDecodeError> {
+        // Reject oversized inputs in O(1) before bs58::decode (which is O(N^2)).
+        // Any canonical tip5 hash encodes in at most 55 base58 characters, and no
+        // multi-character canonical tip5 hash starts with '1' (a leading zero byte).
+        if s.len() > Self::MAX_BASE58_LEN {
+            if s.starts_with('1') {
+                return Err(HashDecodeError::NonCanonical);
+            }
+            return Err(HashDecodeError::ProvidedValueTooLarge);
+        }
         let bytes = bs58::decode(s).into_vec()?;
         let mut value = BigUint::from_bytes_be(&bytes);
         let prime = BigUint::from(PRIME);
@@ -425,6 +437,28 @@ mod tests {
             ),
             "a value with a nonzero high quotient must be rejected, not truncated"
         );
+    }
+
+    #[test]
+    fn from_base58_rejects_oversized_input_before_decoding() {
+        let max_hash = Hash([Belt(PRIME - 1); 5]);
+        assert!(max_hash.to_base58().len() <= Hash::MAX_BASE58_LEN);
+        assert_eq!(
+            Hash::from_base58(&max_hash.to_base58()).expect("max tip5 hash decodes"),
+            max_hash
+        );
+
+        let oversized_high = "z".repeat(65_536);
+        assert!(matches!(
+            Hash::from_base58(&oversized_high),
+            Err(HashDecodeError::ProvidedValueTooLarge)
+        ));
+
+        let oversized_padded = "1".repeat(65_536);
+        assert!(matches!(
+            Hash::from_base58(&oversized_padded),
+            Err(HashDecodeError::NonCanonical)
+        ));
     }
 
     #[test]

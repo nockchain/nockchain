@@ -708,163 +708,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_chain_nonce_determines_next_submission() {
-        // Simulate the posting loop logic:
-        // - Query lastDepositNonce from chain
-        // - Only submit proposal where nonce == lastDepositNonce + 1
-        // - Skip proposals with nonce <= lastDepositNonce (already on chain)
-        // - Wait for proposals with nonce > lastDepositNonce + 1
-
-        let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
-        let signatures = vec![vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
-
-        // Create proposals with nonces 1, 2, 3
-        let mut proposals = Vec::new();
-        for nonce in 1..=3 {
-            let proposal = sample_deposit_with_nonce(100 + nonce, 1000, nonce);
-            let proposal_hash = proposal.compute_proposal_hash();
-            let deposit_id = DepositId::from_effect_payload(&proposal);
-
-            // Add to cache with threshold signatures
-            for i in 0..3 {
-                let signer = Address::from([i; 20]);
-                cache
-                    .add_signature(
-                        &deposit_id,
-                        bridge::deposit::cache::SignatureData {
-                            signer_address: signer,
-                            signature: vec![i; 65],
-                            proposal_hash,
-                            is_mine: i == 0,
-                        },
-                        if i == 0 { Some(proposal.clone()) } else { None },
-                        |_, _| Some(signer),
-                    )
-                    .unwrap();
-            }
-            proposals.push((deposit_id, proposal));
-        }
-
-        // Simulate posting loop iteration 1:
-        // lastDepositNonce = 0, so next_nonce = 1
-        let last_chain_nonce = contract.get_last_deposit_nonce();
-        assert_eq!(last_chain_nonce, 0);
-        let next_nonce = last_chain_nonce + 1;
-
-        let ready = cache.ready_proposals().unwrap();
-        for (deposit_id, state) in &ready {
-            if state.proposal.nonce == next_nonce {
-                // Submit this one
-                contract
-                    .submit_deposit_with_nonce(deposit_id, 0, &signatures, state.proposal.nonce)
-                    .unwrap();
-                cache.mark_confirmed(deposit_id).unwrap();
-                break;
-            }
-        }
-        assert_eq!(contract.get_last_deposit_nonce(), 1);
-
-        // Simulate posting loop iteration 2:
-        // lastDepositNonce = 1, so next_nonce = 2
-        let last_chain_nonce = contract.get_last_deposit_nonce();
-        let next_nonce = last_chain_nonce + 1;
-
-        let ready = cache.ready_proposals().unwrap();
-        for (deposit_id, state) in &ready {
-            if state.proposal.nonce == next_nonce {
-                contract
-                    .submit_deposit_with_nonce(deposit_id, 0, &signatures, state.proposal.nonce)
-                    .unwrap();
-                cache.mark_confirmed(deposit_id).unwrap();
-                break;
-            }
-        }
-        assert_eq!(contract.get_last_deposit_nonce(), 2);
-
-        // Verify all submissions are in order
-        let submissions = contract.all_submissions();
-        assert_eq!(submissions.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_false_failure_healed_by_chain_query() {
-        // Scenario: Node thinks nonce 1 failed, but it actually succeeded on chain.
-        // When we query the chain, we see lastDepositNonce = 1, so we mark it confirmed
-        // and move on to nonce 2.
-
-        let contract = MockBaseContract::new();
-        let cache = ProposalCache::new();
-        let signatures = vec![vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
-
-        // Create proposals with nonces 1 and 2
-        let proposal1 = sample_deposit_with_nonce(100, 1000, 1);
-        let proposal2 = sample_deposit_with_nonce(101, 1000, 2);
-        let deposit_id1 = DepositId::from_effect_payload(&proposal1);
-        let deposit_id2 = DepositId::from_effect_payload(&proposal2);
-
-        // Add both to cache with threshold
-        for (deposit_id, proposal) in [(&deposit_id1, &proposal1), (&deposit_id2, &proposal2)] {
-            let proposal_hash = proposal.compute_proposal_hash();
-            for i in 0..3 {
-                let signer = Address::from([i; 20]);
-                cache
-                    .add_signature(
-                        deposit_id,
-                        bridge::deposit::cache::SignatureData {
-                            signer_address: signer,
-                            signature: vec![i; 65],
-                            proposal_hash,
-                            is_mine: i == 0,
-                        },
-                        if i == 0 { Some(proposal.clone()) } else { None },
-                        |_, _| Some(signer),
-                    )
-                    .unwrap();
-            }
-        }
-
-        // Simulate: nonce 1 was submitted and succeeded on chain, but node marked it Failed
-        contract
-            .submit_deposit_with_nonce(&deposit_id1, 0, &signatures, 1)
-            .unwrap();
-        cache.mark_failed(&deposit_id1).unwrap();
-
-        // Verify local state shows Failed
-        let state1 = cache.get_state(&deposit_id1).unwrap().unwrap();
-        assert_eq!(state1.status, ProposalStatus::Failed);
-
-        // Now simulate the fixed posting loop:
-        // Query chain - it shows lastDepositNonce = 1
-        let last_chain_nonce = contract.get_last_deposit_nonce();
-        assert_eq!(last_chain_nonce, 1);
-        let next_nonce = last_chain_nonce + 1; // = 2
-
-        // Process ready proposals
-        let ready = cache.ready_proposals().unwrap();
-        for (deposit_id, state) in &ready {
-            if state.proposal.nonce < next_nonce {
-                // Already on chain - heal by marking confirmed
-                cache.mark_confirmed(deposit_id).unwrap();
-            } else if state.proposal.nonce == next_nonce {
-                // This is the one to submit
-                contract
-                    .submit_deposit_with_nonce(deposit_id, 0, &signatures, state.proposal.nonce)
-                    .unwrap();
-                cache.mark_confirmed(deposit_id).unwrap();
-            }
-            // else: nonce > next_nonce, skip for now
-        }
-
-        // Verify: nonce 2 was submitted
-        assert_eq!(contract.get_last_deposit_nonce(), 2);
-
-        // Note: nonce 1 was already Failed, so it won't appear in ready_proposals.
-        // In the real code, we'd need to also check non-ready proposals for healing.
-        // But the key point is: we didn't deadlock waiting for nonce 1.
-    }
-
-    #[tokio::test]
     async fn test_out_of_order_nonces_wait_correctly() {
         // Scenario: Nonces 1, 2, 3 are ready, but we must submit in order.
         // If nonce 1 is not ready, we wait (don't skip to 2).
@@ -951,7 +794,7 @@ mod tests {
         }
 
         // Mark as failed
-        cache.mark_failed(&deposit_id1).unwrap();
+        cache.mark_failed(&deposit_id1, &proposal_hash1).unwrap();
 
         // Verify it's failed
         let state = cache.get_state(&deposit_id1).unwrap().unwrap();
@@ -1057,11 +900,14 @@ mod tests {
             }
         }
 
-        let deposit_id1 = DepositId::from_effect_payload(&sample_deposit_with_nonce(101, 1000, 1));
+        let proposal1 = sample_deposit_with_nonce(101, 1000, 1);
+        let deposit_id1 = DepositId::from_effect_payload(&proposal1);
         let deposit_id2 = DepositId::from_effect_payload(&sample_deposit_with_nonce(102, 1000, 2));
 
         // Nonce 1 fails
-        cache.mark_failed(&deposit_id1).unwrap();
+        cache
+            .mark_failed(&deposit_id1, &proposal1.compute_proposal_hash())
+            .unwrap();
 
         // Chain shows lastDepositNonce = 0, so next_nonce = 1
         let last_chain_nonce = contract.get_last_deposit_nonce();

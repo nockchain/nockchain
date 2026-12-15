@@ -16,6 +16,11 @@ pub trait ZMapHasher<K, V> {
     fn node(&self, key: &K, value: &V, left: Self::Output, right: Self::Output) -> Self::Output;
 }
 
+enum ZMapPutFrame {
+    Left { an: Noun, anp: Noun, right: Noun },
+    Right { an: Noun, anp: Noun, left: Noun },
+}
+
 pub fn z_map_put<A: NounAllocator, H: TipHasher>(
     stack: &mut A,
     a: &Noun,
@@ -23,44 +28,56 @@ pub fn z_map_put<A: NounAllocator, H: TipHasher>(
     c: &mut Noun,
     hasher: &H,
 ) -> Result<Noun, JetErr> {
-    let space = stack.noun_space();
-    if unsafe { a.raw_equals(&D(0)) } {
-        let kv = T(stack, &[*b, *c]);
-        Ok(T(stack, &[kv, D(0), D(0)]))
-    } else {
-        let [mut an, al, ar] = a.uncell(&space)?;
+    let mut path = Vec::new();
+    let mut cur = *a;
+    let mut child = loop {
+        let space = stack.noun_space();
+        if unsafe { cur.raw_equals(&D(0)) } {
+            let kv = T(stack, &[*b, *c]);
+            break T(stack, &[kv, D(0), D(0)]);
+        }
+        let [an, al, ar] = cur.uncell(&space)?;
         let [mut anp, mut anq] = an.uncell(&space)?;
         if unsafe { stack.equals(b, &mut anp) } {
             if unsafe { stack.equals(c, &mut anq) } {
-                return Ok(*a);
+                break cur;
             }
-            an = T(stack, &[*b, *c]);
-            let anbc = T(stack, &[an, al, ar]);
-            Ok(anbc)
+            let updated_an = T(stack, &[*b, *c]);
+            break T(stack, &[updated_an, al, ar]);
         } else if gor_tip(stack, b, &mut anp, hasher)? {
-            let d = z_map_put(stack, &al, b, c, hasher)?;
-            let updated_space = stack.noun_space();
-            let [dn, dl, dr] = d.uncell(&updated_space)?;
-            let [mut dnp, _dnq] = dn.uncell(&updated_space)?;
-            if mor_tip(stack, &mut anp, &mut dnp, hasher)? {
-                Ok(T(stack, &[an, d, ar]))
-            } else {
-                let new_a = T(stack, &[an, dr, ar]);
-                Ok(T(stack, &[dn, dl, new_a]))
-            }
+            path.push(ZMapPutFrame::Left { an, anp, right: ar });
+            cur = al;
         } else {
-            let d = z_map_put(stack, &ar, b, c, hasher)?;
-            let updated_space = stack.noun_space();
-            let [dn, dl, dr] = d.uncell(&updated_space)?;
-            let [mut dnp, _dnq] = dn.uncell(&updated_space)?;
-            if mor_tip(stack, &mut anp, &mut dnp, hasher)? {
-                Ok(T(stack, &[an, al, d]))
-            } else {
-                let new_a = T(stack, &[an, al, dl]);
-                Ok(T(stack, &[dn, new_a, dr]))
-            }
+            path.push(ZMapPutFrame::Right { an, anp, left: al });
+            cur = ar;
         }
+    };
+
+    while let Some(frame) = path.pop() {
+        let updated_space = stack.noun_space();
+        let [dn, dl, dr] = child.uncell(&updated_space)?;
+        let [mut dnp, _dnq] = dn.uncell(&updated_space)?;
+        child = match frame {
+            ZMapPutFrame::Left { an, mut anp, right } => {
+                if mor_tip(stack, &mut anp, &mut dnp, hasher)? {
+                    T(stack, &[an, child, right])
+                } else {
+                    let new_a = T(stack, &[an, dr, right]);
+                    T(stack, &[dn, dl, new_a])
+                }
+            }
+            ZMapPutFrame::Right { an, mut anp, left } => {
+                if mor_tip(stack, &mut anp, &mut dnp, hasher)? {
+                    T(stack, &[an, left, child])
+                } else {
+                    let new_a = T(stack, &[an, left, dl]);
+                    T(stack, &[dn, new_a, dr])
+                }
+            }
+        };
     }
+
+    Ok(child)
 }
 
 pub fn encode_entries<A, K, V, H>(
@@ -116,18 +133,26 @@ pub fn z_map_rep(context: &mut Context, map: &Noun, gate: &mut Noun) -> Result<N
     rep_fold(*map, prod, &space, &mut reducer)
 }
 
-fn rep_fold<F>(tree: Noun, acc: Noun, space: &NounSpace, reducer: &mut F) -> Result<Noun, JetErr>
+fn rep_fold<F>(
+    tree: Noun,
+    mut acc: Noun,
+    space: &NounSpace,
+    reducer: &mut F,
+) -> Result<Noun, JetErr>
 where
     F: FnMut(Noun, Noun) -> Result<Noun, JetErr>,
 {
-    if unsafe { tree.raw_equals(&D(0)) } {
-        return Ok(acc);
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        if unsafe { node.raw_equals(&D(0)) } {
+            continue;
+        }
+        let [entry, left, right] = node.uncell(space)?;
+        acc = reducer(entry, acc)?;
+        pending.push(right);
+        pending.push(left);
     }
-
-    let [entry, left, right] = tree.uncell(space)?;
-    let acc = reducer(entry, acc)?;
-    let acc = rep_fold(left, acc, space, reducer)?;
-    rep_fold(right, acc, space, reducer)
+    Ok(acc)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,5 +614,33 @@ mod tests {
     #[test]
     fn zmap_try_from_entries_rejects_non_based_atoms() {
         assert!(ZMap::try_from_entries(vec![(PRIME, 1u64)]).is_err());
+    }
+
+    #[test]
+    fn rep_fold_handles_deep_tree_on_small_thread_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut stack = NockStack::new(1 << 25, 0);
+                let depth: u64 = 20_000;
+                let mut tree = D(0);
+                for i in (0..depth).rev() {
+                    let kv = T(&mut stack, &[D(i), D(1)]);
+                    tree = T(&mut stack, &[kv, D(0), tree]);
+                }
+                let space = stack.noun_space();
+                let mut count = 0u64;
+                let res = super::rep_fold(tree, D(0), &space, &mut |_entry, acc| {
+                    count += 1;
+                    Ok(acc)
+                })
+                .expect("iterative rep_fold must handle deep trees without stack overflow");
+                assert!(unsafe { res.raw_equals(&D(0)) });
+                assert_eq!(count, depth);
+            })
+            .expect("spawn 2 MiB stack worker");
+        handle
+            .join()
+            .expect("deep rep_fold worker must not abort on stack overflow");
     }
 }

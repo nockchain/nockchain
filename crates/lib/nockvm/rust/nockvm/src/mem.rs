@@ -1742,12 +1742,18 @@ impl NockStack {
 
     /** Allocate space for an indirect pointer in a west frame */
     unsafe fn indirect_alloc_west(&mut self, words: usize) -> *mut u64 {
-        self.raw_alloc_west(words + 2)
+        let total_words = words
+            .checked_add(2)
+            .expect("nockvm allocation size overflow");
+        self.raw_alloc_west(total_words)
     }
 
     /** Allocate space for an indirect pointer in an east frame */
     unsafe fn indirect_alloc_east(&mut self, words: usize) -> *mut u64 {
-        self.raw_alloc_east(words + 2)
+        let total_words = words
+            .checked_add(2)
+            .expect("nockvm allocation size overflow");
+        self.raw_alloc_east(total_words)
     }
 
     /** Allocate space for an indirect pointer in a stack frame */
@@ -1761,13 +1767,19 @@ impl NockStack {
 
     /** Allocate space for a struct in a west frame */
     unsafe fn struct_alloc_west<T>(&mut self, count: usize) -> *mut T {
-        let eigen_pointer = self.raw_alloc_west(word_size_of::<T>() * count);
+        let total_words = word_size_of::<T>()
+            .checked_mul(count)
+            .expect("nockvm allocation size overflow");
+        let eigen_pointer = self.raw_alloc_west(total_words);
         eigen_pointer as *mut T
     }
 
     /** Allocate space for a struct in an east frame */
     unsafe fn struct_alloc_east<T>(&mut self, count: usize) -> *mut T {
-        let eigen_pointer = self.raw_alloc_east(word_size_of::<T>() * count);
+        let total_words = word_size_of::<T>()
+            .checked_mul(count)
+            .expect("nockvm allocation size overflow");
+        let eigen_pointer = self.raw_alloc_east(total_words);
         eigen_pointer as *mut T
     }
 
@@ -1867,22 +1879,33 @@ impl NockStack {
 
     /** Allocates space in the previous frame for some number of T's. */
     pub unsafe fn struct_alloc_in_previous_frame<T>(&mut self, count: usize) -> *mut T {
-        let res = self.raw_alloc_in_previous_frame(word_size_of::<T>() * count);
+        let total_words = word_size_of::<T>()
+            .checked_mul(count)
+            .expect("nockvm allocation size overflow");
+        let res = self.raw_alloc_in_previous_frame(total_words);
         res as *mut T
     }
 
     /** Allocate space for an indirect atom in the previous stack frame. */
     unsafe fn indirect_alloc_in_previous_frame(&mut self, words: usize) -> *mut u64 {
-        self.raw_alloc_in_previous_frame(words + 2)
+        let total_words = words
+            .checked_add(2)
+            .expect("nockvm allocation size overflow");
+        self.raw_alloc_in_previous_frame(total_words)
     }
 
     /** Allocate space for an alloc::Layout in a stack frame */
     unsafe fn layout_alloc(&mut self, layout: Layout) -> *mut u64 {
         assert!(layout.align() <= 64, "layout alignment must be <= 64");
+        let total_words = layout
+            .size()
+            .checked_add(7)
+            .expect("nockvm allocation size overflow")
+            >> 3;
         if self.is_west() {
-            self.raw_alloc_west((layout.size() + 7) >> 3)
+            self.raw_alloc_west(total_words)
         } else {
-            self.raw_alloc_east((layout.size() + 7) >> 3)
+            self.raw_alloc_east(total_words)
         }
     }
 
@@ -3117,6 +3140,33 @@ mod test {
             let round2 = stack.offset_from_ptr(ptr2);
             prop_assert_eq!(round2.words() as usize, off2);
             prop_assert_eq!(stack.ptr_from_offset(round2), ptr2);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "nockvm allocation size overflow")]
+    fn indirect_alloc_overflow_panics_instead_of_wrapping() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        unsafe {
+            let _ = stack.indirect_alloc(usize::MAX - 1);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "nockvm allocation size overflow")]
+    fn struct_alloc_overflow_panics_instead_of_wrapping() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        unsafe {
+            let _ = stack.struct_alloc::<[u64; 2]>((usize::MAX / 2) + 1);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "nockvm allocation size overflow")]
+    fn indirect_atom_new_raw_mut_bytes_overflow_panics_instead_of_wrapping() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        unsafe {
+            let _ = crate::noun::IndirectAtom::new_raw_mut_bytes(&mut stack, usize::MAX - 3);
         }
     }
 }

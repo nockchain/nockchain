@@ -1,6 +1,6 @@
 use nockvm::interpreter::Context;
 use nockvm::jets::util::{slot, BAIL_FAIL};
-use nockvm::jets::Result;
+use nockvm::jets::{JetErr, Result};
 use nockvm::noun::{Cell, IndirectAtom, Noun, D};
 use tracing::debug;
 
@@ -9,7 +9,9 @@ use crate::form::fpoly::{
     bpoly_to_fpoly, fp_coseword, fp_fft, fp_ifft, fp_intercosate, fp_shift, fpadd, fpdiv, fpeval,
     fpmul, fpmul_fast, fpscal, lift_to_fpoly,
 };
-use crate::form::handle::{finalize_poly, new_handle_mut_felt, new_handle_mut_slice};
+use crate::form::handle::{
+    finalize_poly, new_handle_mut_felt, new_handle_mut_slice, try_new_handle_mut_slice,
+};
 use crate::form::noun_ext::{AtomMathExt, NounMathExt};
 use crate::form::poly::{BPolySlice, FPolySlice, Poly};
 use crate::form::structs::HoonList;
@@ -71,9 +73,16 @@ pub fn fpmul_jet(context: &mut Context, subject: Noun) -> Result {
         return Err(BAIL_FAIL);
     };
 
-    let res_len = fp_poly.len() + fq_poly.len() - 1;
+    if fp_poly.len() == 0 || fq_poly.len() == 0 {
+        return Err(JetErr::Punt);
+    }
+    let res_len = fp_poly
+        .len()
+        .checked_add(fq_poly.len())
+        .and_then(|n| n.checked_sub(1))
+        .ok_or(JetErr::Punt)?;
     let (res, res_poly): (IndirectAtom, &mut [Felt]) =
-        new_handle_mut_slice(&mut context.stack, Some(res_len));
+        try_new_handle_mut_slice(&mut context.stack, Some(res_len)).map_err(|_| JetErr::Punt)?;
     if res_len >= FPMUL_FAST_MIN_RESULT_LEN {
         fpmul_fast(fp_poly.0, fq_poly.0, res_poly);
     } else {
@@ -329,4 +338,29 @@ pub fn range_jet(context: &mut Context, subject: Noun) -> Result {
     }
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use nockvm::jets::util::test::init_context;
+    use nockvm::jets::JetErr;
+    use nockvm::noun::{IndirectAtom, D, T};
+
+    use super::fpmul_jet;
+
+    #[test]
+    fn fpmul_jet_empty_poly_punts_without_underflow() {
+        let mut context = init_context();
+        let words = [0u64, 1u64];
+        let tail =
+            unsafe { IndirectAtom::new_raw(&mut context.stack, words.len(), words.as_ptr()) }
+                .as_noun();
+        let empty = T(&mut context.stack, &[D(0), tail]);
+        let sam = T(&mut context.stack, &[empty, empty]);
+        let subject = T(&mut context.stack, &[D(0), sam, D(0)]);
+        assert!(matches!(
+            fpmul_jet(&mut context, subject),
+            Err(JetErr::Punt)
+        ));
+    }
 }

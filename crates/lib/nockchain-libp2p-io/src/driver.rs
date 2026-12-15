@@ -1875,11 +1875,12 @@ async fn record_local_peer_abuse_with_dispatcher(
 
     let resolved_address = match address {
         LocalPeerAbuseAddress::Address(address) => Some(address),
-        LocalPeerAbuseAddress::Connection(connection_id) => {
-            driver_state.lock().await.connection_address(connection_id)
-        }
+        LocalPeerAbuseAddress::Connection(connection_id) => driver_state
+            .lock()
+            .await
+            .connection_or_recent_address(connection_id),
         LocalPeerAbuseAddress::Peer if severity == LocalPeerAbuseSeverity::Strong => {
-            driver_state.lock().await.peer_first_address(&peer_id)
+            driver_state.lock().await.peer_abuse_address(&peer_id)
         }
         LocalPeerAbuseAddress::Peer | LocalPeerAbuseAddress::Unattributed => None,
     };
@@ -2136,12 +2137,22 @@ async fn handle_effect_with_dispatcher(
                                 "Requesting raw transaction by ID, reopening both seen and processing gates"
                             );
                             let raw_tx_id = raw_tx_cell.tail();
-                            let tx_id = tip5_hash_to_base58_stack(
+                            match tip5_hash_to_base58_stack(
                                 &mut noun_slab,
                                 raw_tx_id.noun(),
                                 &space,
-                            )?;
-                            raw_tx_reopen_id = Some(tx_id);
+                            ) {
+                                Ok(tx_id) => {
+                                    raw_tx_reopen_id = Some(tx_id);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "Dropping raw-tx/by-id request effect whose tx id is invalid"
+                                    );
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -2505,8 +2516,19 @@ async fn handle_effect_with_dispatcher(
                     ))
                 })?;
                 let block_id = liar_block_cell.head().noun();
+                let block_id_str = match tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space)
+                {
+                    Ok(id) => id,
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Ignoring liar-block-id effect with invalid block id"
+                        );
+                        return Ok(());
+                    }
+                };
                 (
-                    tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space)?,
+                    block_id_str,
                     liar_block_cell.tail().eq_bytes(b"failed-pow-check"),
                 )
             };
@@ -2584,7 +2606,17 @@ async fn handle_effect_with_dispatcher(
                     // Handle [%track %add block-id peer-id]
                     let data_cell = track_cell.tail().as_cell()?;
                     let block_id = data_cell.head().noun();
-                    let block_id_str = tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space)?;
+                    let block_id_str =
+                        match tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "Ignoring track/add effect with invalid block id"
+                                );
+                                return Ok(());
+                            }
+                        };
                     let peer_id_atom = data_cell.tail().as_atom()?;
 
                     // Convert peer_id from base58 string to PeerId
@@ -2602,7 +2634,17 @@ async fn handle_effect_with_dispatcher(
                 } else if action.eq_bytes(b"remove") {
                     // Handle [%track %remove block-id]
                     let block_id = track_cell.tail().noun();
-                    let block_id_str = tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space)?;
+                    let block_id_str =
+                        match tip5_hash_to_base58_stack(&mut noun_slab, block_id, &space) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "Ignoring track/remove effect with invalid block id"
+                                );
+                                return Ok(());
+                            }
+                        };
                     TrackEffect::Remove { block_id_str }
                 } else {
                     return Err(NockAppError::IoError(std::io::Error::other(
@@ -2645,12 +2687,20 @@ async fn handle_effect_with_dispatcher(
                 if seen_type.eq_bytes(b"block") {
                     let seen_pq = seen_cell.tail().as_cell()?;
                     let block_id = seen_pq.head().as_cell()?;
-                    let block_id_str = tip5_hash_to_base58_stack(
+                    let block_id_str = match tip5_hash_to_base58_stack(
                         &mut noun_slab,
                         block_id.as_noun().noun(),
                         &space,
-                    )
-                    .expect("failed to convert block ID to base58");
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Ignoring seen/block effect with invalid block id"
+                            );
+                            return Ok(());
+                        }
+                    };
                     let block_height = match seen_pq.tail().as_cell() {
                         Ok(block_height_unit_cell) => {
                             Some(block_height_unit_cell.tail().as_atom()?.as_u64()?)
@@ -2663,9 +2713,20 @@ async fn handle_effect_with_dispatcher(
                     }
                 } else if seen_type.eq_bytes(b"tx") {
                     let tx_id = seen_cell.tail().as_cell()?;
-                    let tx_id_str =
-                        tip5_hash_to_base58_stack(&mut noun_slab, tx_id.as_noun().noun(), &space)
-                            .expect("failed to convert tx ID to base58");
+                    let tx_id_str = match tip5_hash_to_base58_stack(
+                        &mut noun_slab,
+                        tx_id.as_noun().noun(),
+                        &space,
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Ignoring seen/tx effect with invalid tx id"
+                            );
+                            return Ok(());
+                        }
+                    };
                     SeenEffect::Tx { tx_id_str }
                 } else {
                     SeenEffect::Unknown

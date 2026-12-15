@@ -8414,11 +8414,13 @@ mod tests {
             assert_eq!(canonical_digest, run_a.verifier_key_digest());
             assert_eq!(canonical_digest, run_b.verifier_key_digest());
             let canonical_metadata =
-                bincode1::serialize(context.metadata()).expect("serialize canonical metadata");
+                bincode::serde::encode_to_vec(context.metadata(), bincode::config::legacy())
+                    .expect("serialize canonical metadata");
             // Serialization omits in-memory lookup expressions; genuine proof
             // cross-verification below complements these byte comparisons.
             let canonical_context =
-                bincode1::serialize(&context).expect("serialize canonical verifier context");
+                bincode::serde::encode_to_vec(&context, bincode::config::legacy())
+                    .expect("serialize canonical verifier context");
             for prover_context in [&run_a.verifier_context, &run_b.verifier_context] {
                 assert_eq!(
                     canonical_digest,
@@ -8428,13 +8430,17 @@ mod tests {
                 );
                 assert_eq!(
                     canonical_metadata,
-                    bincode1::serialize(prover_context.metadata())
-                        .expect("serialize genuine prover metadata"),
+                    bincode::serde::encode_to_vec(
+                        prover_context.metadata(),
+                        bincode::config::legacy(),
+                    )
+                    .expect("serialize genuine prover metadata"),
                     "shape-only setup must preserve the genuine prover metadata under {rules:?}",
                 );
                 assert_eq!(
                     canonical_context,
-                    bincode1::serialize(prover_context).expect("serialize prover verifier context"),
+                    bincode::serde::encode_to_vec(prover_context, bincode::config::legacy())
+                        .expect("serialize prover verifier context"),
                     "shape-derived and proof-derived serialized verifier contexts under {rules:?}",
                 );
             }
@@ -9263,15 +9269,19 @@ mod tests {
                     .expect("prover dense setup binding"),
             );
             assert_eq!(
-                bincode1::serialize(context.metadata())
+                bincode::serde::encode_to_vec(context.metadata(), bincode::config::legacy())
                     .expect("serialize canonical dense metadata"),
-                bincode1::serialize(run.verifier_context().metadata())
-                    .expect("serialize genuine dense prover metadata"),
+                bincode::serde::encode_to_vec(
+                    run.verifier_context().metadata(),
+                    bincode::config::legacy(),
+                )
+                .expect("serialize genuine dense prover metadata"),
                 "shape-only setup must preserve genuine dense prover metadata under {rules:?}",
             );
             assert_eq!(
-                bincode1::serialize(&context).expect("serialize canonical dense context"),
-                bincode1::serialize(run.verifier_context())
+                bincode::serde::encode_to_vec(&context, bincode::config::legacy())
+                    .expect("serialize canonical dense context"),
+                bincode::serde::encode_to_vec(run.verifier_context(), bincode::config::legacy())
                     .expect("serialize dense prover context"),
                 "shape-derived and proof-derived serialized dense contexts under {rules:?}",
             );

@@ -325,7 +325,20 @@
     |=  pag=form
     ^-  ?
     ?&  (based:block-id digest.pag)
-        =(digest.pag (compute-digest pag))
+        (based:block-id parent.pag)
+        (~(all z-in tx-ids.pag) based:hash)
+        %+  levy  ~(tap z-by coinbase.pag)
+        |=  [h=hash c=coins]
+        ?&  (based c)
+            (based:hash h)
+        ==
+        (based timestamp.pag)
+        (based epoch-counter.pag)
+        (levy p.target.pag based)
+        (levy p.accumulated-work.pag based)
+        (based height.pag)
+        (validate:page-msg msg.pag)
+        (fall (mole |.(=(digest.pag (compute-digest pag)))) %.n)
     ==
   ::
   ++  compute-size-without-txs
@@ -826,6 +839,8 @@
   ++  new
     |=  [assets=coins =shares]
     ^-  form
+    ?:  =(0 assets)
+      *form
     =/  hashes=(list ^hash)  ~(tap z-in ~(key z-by shares))
     ?:  =(1 (lent hashes))
       ::  if only one lock hash, give all assets to it
@@ -922,7 +937,10 @@
     ?<  (~(has z-by shares) protocol-fund-address)
     =/  fund-coins=coins   (div emission 5)
     =/  miner-pool=coins   (add fees (sub emission fund-coins))
-    (~(put z-by (new miner-pool shares)) protocol-fund-address fund-coins)
+    =/  miner-split=form   (new miner-pool shares)
+    ?:  =(0 fund-coins)
+      miner-split
+    (~(put z-by miner-split) protocol-fund-address fund-coins)
   ::
   ++  hashable
     |=  =form

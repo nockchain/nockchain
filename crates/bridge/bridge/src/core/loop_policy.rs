@@ -78,11 +78,18 @@ pub struct SigningLoopPolicy {
     pub regossip_interval: Duration,
 }
 
+impl SigningLoopPolicy {
+    /// Returns the effective deposit signing pipeline depth, clamped to at least 1.
+    pub fn effective_pipeline_depth(self) -> usize {
+        self.pipeline_depth.max(1)
+    }
+}
+
 impl Default for SigningLoopPolicy {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(15),
-            pipeline_depth: 4,
+            pipeline_depth: 1,
             regossip_interval: Duration::from_secs(90),
         }
     }
@@ -121,7 +128,16 @@ mod tests {
     fn default_signing_and_posting_policies_match_existing_behavior() {
         let signing = SigningLoopPolicy::default();
         assert_eq!(signing.poll_interval, Duration::from_secs(15));
-        assert_eq!(signing.pipeline_depth, 4);
+        assert_eq!(signing.pipeline_depth, 1);
+        assert_eq!(signing.effective_pipeline_depth(), 1);
+        assert_eq!(
+            SigningLoopPolicy {
+                pipeline_depth: 0,
+                ..signing
+            }
+            .effective_pipeline_depth(),
+            1
+        );
         assert_eq!(signing.regossip_interval, Duration::from_secs(90));
 
         let posting = PostingLoopPolicy::default();

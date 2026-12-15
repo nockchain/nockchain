@@ -1,13 +1,17 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
+use tokio::sync::Semaphore;
 use tonic::{async_trait, Request, Response, Status};
 use tonic_reflection::server::Builder as ReflectionBuilder;
 use tracing::{debug, info, warn};
 
 use crate::deposit::cache::ProposalCache as DepositProposalCache;
+use crate::deposit::ports::{ConfirmedDepositReceipt, DepositReceiptPort};
+use crate::deposit::types::{DepositId, NockDepositRequestData};
 use crate::observability::status::{BridgeStatus, BridgeStatusState, StatusService};
 use crate::observability::tui_api::proto::bridge_tui_server::BridgeTuiServer;
 use crate::observability::tui_api::{BridgeTuiService, WithdrawalTuiSource};
@@ -91,6 +95,8 @@ struct IngressRuntimeDeps {
     deposit_signer: Arc<BridgeSigner>,
     /// Cache for aggregating deposit signatures from multiple bridge nodes.
     deposit_proposal_cache: Arc<DepositProposalCache>,
+    deposit_receipts: Arc<dyn DepositReceiptPort>,
+    deposit_confirmation_slots: Semaphore,
     /// Optional withdrawal proposal transport/canonicalization surface.
     withdrawal_transport: Option<Arc<WithdrawalProposalTransport>>,
 }
@@ -100,10 +106,25 @@ struct IngressNodeState {
     start_time: Instant,
 }
 
+const MAX_STOP_REASON_BYTES: usize = 1024;
+const MAX_DEDUPED_NONCE_DIVERGENCE_ALERTS: usize = 4096;
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 struct IngressControl {
     /// Shared TUI state for updating proposal display on peer broadcasts
     bridge_status: BridgeStatus,
     stop_controller: crate::shared::stop::StopController,
+    seen_nonce_divergence_alerts: Mutex<HashSet<(DepositId, Address, [u8; 32])>>,
 }
 
 struct IngressPeerState {
@@ -128,6 +149,7 @@ impl IngressService {
         runtime: Arc<BridgeRuntimeHandle>,
         deposit_signer: Arc<BridgeSigner>,
         deposit_proposal_cache: Arc<DepositProposalCache>,
+        deposit_receipts: Arc<dyn DepositReceiptPort>,
         bridge_status: BridgeStatus,
         deposit_signer_address_to_node_id: std::collections::HashMap<Address, u64>,
         stop_controller: crate::shared::stop::StopController,
@@ -138,6 +160,8 @@ impl IngressService {
                 runtime,
                 deposit_signer,
                 deposit_proposal_cache,
+                deposit_receipts,
+                deposit_confirmation_slots: Semaphore::new(4),
                 withdrawal_transport: None,
             },
             node: IngressNodeState {
@@ -147,6 +171,7 @@ impl IngressService {
             control: IngressControl {
                 bridge_status,
                 stop_controller,
+                seen_nonce_divergence_alerts: Mutex::new(HashSet::new()),
             },
             peers: IngressPeerState {
                 deposit_signer_address_to_node_id: Arc::new(deposit_signer_address_to_node_id),
@@ -178,8 +203,43 @@ impl IngressService {
         &self.deps.deposit_proposal_cache
     }
 
+    pub(crate) async fn check_base_deposit_receipt(
+        &self,
+        proposal: &NockDepositRequestData,
+        tx_hash: B256,
+    ) -> Result<Option<ConfirmedDepositReceipt>, Status> {
+        let _slot = self
+            .deps
+            .deposit_confirmation_slots
+            .try_acquire()
+            .map_err(|_| Status::unavailable("Base deposit receipt verification busy"))?;
+        self.deps
+            .deposit_receipts
+            .confirm_deposit_receipt(proposal, tx_hash)
+            .await
+            .map_err(|err| {
+                warn!(target: "bridge.ingress", error=%err, "Base deposit receipt verification unavailable");
+                Status::unavailable("Base deposit receipt verification unavailable")
+            })
+    }
+
     pub(crate) fn bridge_status(&self) -> &BridgeStatus {
         &self.control.bridge_status
+    }
+
+    pub(crate) fn record_nonce_divergence_alert(
+        &self,
+        deposit_id: DepositId,
+        signer_address: Address,
+        proposal_hash: [u8; 32],
+    ) -> bool {
+        let Ok(mut seen) = self.control.seen_nonce_divergence_alerts.lock() else {
+            return true;
+        };
+        if seen.len() >= MAX_DEDUPED_NONCE_DIVERGENCE_ALERTS {
+            seen.clear();
+        }
+        seen.insert((deposit_id, signer_address, proposal_hash))
     }
 
     pub(crate) fn deposit_signer_address_to_node_id(
@@ -374,9 +434,7 @@ impl BridgeIngress for IngressService {
         crate::withdrawal::ingress::get_withdrawal_proposal_status(self, request).await
     }
 
-    /// Handles a deposit confirmation broadcast from the node that posted to BASE.
-    /// This allows non-proposer nodes to mark proposals as confirmed and stop
-    /// waiting for their failover turn.
+    /// Verifies a deposit confirmation hint using the locally configured Base RPC.
     async fn broadcast_deposit_confirmation(
         &self,
         request: Request<DepositConfirmationBroadcast>,
@@ -464,32 +522,22 @@ impl BridgeIngress for IngressService {
     ) -> Result<Response<StopBroadcastResponse>, Status> {
         let req = request.into_inner();
 
-        let last_base_hash_src = match req.last_base_hash.as_ref() {
-            Some(bytes) => bytes.as_slice(),
-            None => &[],
+        let known_sender = if self.peers.deposit_signer_address_to_node_id.is_empty() {
+            req.sender_node_id < 5
+        } else {
+            self.peers
+                .deposit_signer_address_to_node_id
+                .values()
+                .any(|node_id| *node_id == req.sender_node_id)
         };
-        if let Some(ref bytes) = req.last_base_hash {
-            if bytes.len() != 40 {
-                warn!(
-                    target: "bridge.ingress",
-                    len=bytes.len(),
-                    "received stop broadcast with malformed last_base_hash; decoding lossy"
-                );
-            }
-        }
-
-        let last_nock_hash_src = match req.last_nock_hash.as_ref() {
-            Some(bytes) => bytes.as_slice(),
-            None => &[],
-        };
-        if let Some(ref bytes) = req.last_nock_hash {
-            if bytes.len() != 40 {
-                warn!(
-                    target: "bridge.ingress",
-                    len=bytes.len(),
-                    "received stop broadcast with malformed last_nock_hash; decoding lossy"
-                );
-            }
+        if req.sender_node_id == self.node.node_id || !known_sender {
+            warn!(
+                target: "bridge.ingress",
+                sender_node_id=req.sender_node_id,
+                self_node_id=self.node.node_id,
+                "rejecting stop broadcast from invalid or self sender_node_id"
+            );
+            return Ok(Response::new(StopBroadcastResponse { accepted: false }));
         }
 
         let last = match (
@@ -498,53 +546,78 @@ impl BridgeIngress for IngressService {
             req.last_nock_hash.as_ref(),
             req.last_nock_height,
         ) {
-            (Some(_), Some(base_height), Some(_), Some(nock_height)) => {
-                let mut last_base_hash_bytes = [0u8; 40];
-                let base_copy_len =
-                    std::cmp::min(last_base_hash_src.len(), last_base_hash_bytes.len());
-                last_base_hash_bytes[..base_copy_len]
-                    .copy_from_slice(&last_base_hash_src[..base_copy_len]);
-                let base_hash =
-                    crate::shared::types::Tip5Hash::from_be_limb_bytes(&last_base_hash_bytes).ok();
-
-                let mut last_nock_hash_bytes = [0u8; 40];
-                let nock_copy_len =
-                    std::cmp::min(last_nock_hash_src.len(), last_nock_hash_bytes.len());
-                last_nock_hash_bytes[..nock_copy_len]
-                    .copy_from_slice(&last_nock_hash_src[..nock_copy_len]);
-                let nock_hash =
-                    crate::shared::types::Tip5Hash::from_be_limb_bytes(&last_nock_hash_bytes).ok();
-
+            (Some(base_bytes), Some(base_height), Some(nock_bytes), Some(nock_height)) => {
+                let base_hash: Option<[u8; 40]> = base_bytes.as_slice().try_into().ok();
+                let nock_hash: Option<[u8; 40]> = nock_bytes.as_slice().try_into().ok();
                 match (base_hash, nock_hash) {
-                    (Some(base_hash), Some(nock_hash)) => {
-                        Some(crate::shared::types::StopLastBlocks {
-                            base: crate::shared::types::StopTipBase {
-                                base_hash,
-                                height: base_height,
-                            },
-                            nock: crate::shared::types::StopTipNock {
-                                nock_hash,
-                                height: nock_height,
-                            },
-                        })
+                    (Some(base_arr), Some(nock_arr)) => {
+                        match (
+                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&base_arr),
+                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&nock_arr),
+                        ) {
+                            (Ok(base_hash), Ok(nock_hash)) => {
+                                Some(crate::shared::types::StopLastBlocks {
+                                    base: crate::shared::types::StopTipBase {
+                                        base_hash,
+                                        height: base_height,
+                                    },
+                                    nock: crate::shared::types::StopTipNock {
+                                        nock_hash,
+                                        height: nock_height,
+                                    },
+                                })
+                            }
+                            _ => {
+                                warn!(
+                                    target: "bridge.ingress",
+                                    sender_node_id=req.sender_node_id,
+                                    "received stop broadcast with invalid Tip5 hash limbs"
+                                );
+                                return Ok(Response::new(StopBroadcastResponse {
+                                    accepted: false,
+                                }));
+                            }
+                        }
                     }
-                    _ => None,
+                    _ => {
+                        warn!(
+                            target: "bridge.ingress",
+                            sender_node_id=req.sender_node_id,
+                            base_len=base_bytes.len(),
+                            nock_len=nock_bytes.len(),
+                            "received stop broadcast with malformed hash length (expected 40 bytes)"
+                        );
+                        return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+                    }
                 }
             }
-            _ => None,
+            (None, None, None, None) => None,
+            _ => {
+                warn!(
+                    target: "bridge.ingress",
+                    sender_node_id=req.sender_node_id,
+                    "received stop broadcast with partially populated stop tip metadata"
+                );
+                return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+            }
         };
+
+        let bounded_reason = truncate_utf8(&req.reason, MAX_STOP_REASON_BYTES);
 
         info!(
             target: "bridge.ingress",
             sender_node_id=req.sender_node_id,
-            reason=%req.reason,
+            reason=%bounded_reason,
             // The timestamp here is purely informational and does not affect the stop process.
             timestamp=req.timestamp,
             "received stop broadcast"
         );
 
         self.trigger_stop(
-            format!("peer {} requested stop: {}", req.sender_node_id, req.reason),
+            format!(
+                "peer {} requested stop: {}",
+                req.sender_node_id, bounded_reason
+            ),
             last,
             crate::shared::stop::StopSource::PeerBroadcast,
             false,
@@ -566,6 +639,7 @@ pub async fn serve_ingress(
     nonce_epoch: crate::shared::config::NonceEpochConfig,
     deposit_signer: Arc<BridgeSigner>,
     deposit_proposal_cache: Arc<DepositProposalCache>,
+    deposit_receipts: Arc<dyn DepositReceiptPort>,
     bridge_status: BridgeStatus,
     deposit_signer_address_to_node_id: std::collections::HashMap<Address, u64>,
     stop_controller: crate::shared::stop::StopController,
@@ -599,7 +673,7 @@ pub async fn serve_ingress(
         .build_v1()
         .map_err(|err| BridgeError::Runtime(format!("reflection build error: {}", err)))?;
     let service = IngressService::new(
-        node_id, runtime, deposit_signer, deposit_proposal_cache, bridge_status,
+        node_id, runtime, deposit_signer, deposit_proposal_cache, deposit_receipts, bridge_status,
         deposit_signer_address_to_node_id, stop_controller, peers,
     );
     let service = match withdrawal_transport.clone() {
@@ -628,6 +702,7 @@ pub async fn serve_ingress_with_shutdown(
     nonce_epoch: crate::shared::config::NonceEpochConfig,
     deposit_signer: Arc<BridgeSigner>,
     deposit_proposal_cache: Arc<DepositProposalCache>,
+    deposit_receipts: Arc<dyn DepositReceiptPort>,
     bridge_status: BridgeStatus,
     deposit_signer_address_to_node_id: std::collections::HashMap<Address, u64>,
     stop_controller: crate::shared::stop::StopController,
@@ -662,7 +737,7 @@ pub async fn serve_ingress_with_shutdown(
         .build_v1()
         .map_err(|err| BridgeError::Runtime(format!("reflection build error: {}", err)))?;
     let service = IngressService::new(
-        node_id, runtime, deposit_signer, deposit_proposal_cache, bridge_status,
+        node_id, runtime, deposit_signer, deposit_proposal_cache, deposit_receipts, bridge_status,
         deposit_signer_address_to_node_id, stop_controller, peers,
     );
     let service = match withdrawal_transport.clone() {
@@ -695,6 +770,7 @@ mod tests {
     use tonic::Request;
 
     use super::*;
+    use crate::deposit::base::test_fixtures::{deposit_log, TestBaseRpc, TEST_DEPTH};
     use crate::deposit::cache::{
         PendingSignatureReport, ProposalCache as DepositProposalCache,
         ProposalStatus as DepositProposalStatus, SignatureAddResult as DepositSignatureAddResult,
@@ -766,6 +842,7 @@ mod tests {
         deposit_signer: Arc<BridgeSigner>,
         deposit_proposal_cache: Arc<DepositProposalCache>,
         bridge_status: BridgeStatus,
+        base_rpc: Arc<TestBaseRpc>,
         deposit_log: Arc<DepositLog>,
         _data_dir: TempDir,
         _runtime_task: RuntimeTaskHandle,
@@ -780,6 +857,7 @@ mod tests {
         ) -> Result<Self, BridgeError> {
             let (_runtime_task, runtime_handle) = make_runtime();
             let deposit_proposal_cache = Arc::new(DepositProposalCache::new());
+            let base_rpc = Arc::new(TestBaseRpc::new());
             let bridge_status = test_bridge_status();
             let (stop_controller, _stop_handle) = crate::shared::stop::StopController::new();
             let data_dir = tempfile::tempdir()
@@ -791,6 +869,7 @@ mod tests {
                 runtime_handle,
                 deposit_signer.clone(),
                 deposit_proposal_cache.clone(),
+                base_rpc.clone(),
                 bridge_status.clone(),
                 address_map,
                 stop_controller,
@@ -799,6 +878,7 @@ mod tests {
             Ok(Self {
                 deposit_signer,
                 deposit_proposal_cache,
+                base_rpc,
                 bridge_status,
                 deposit_log,
                 _data_dir: data_dir,
@@ -973,6 +1053,7 @@ mod tests {
             runtime_handle.clone(),
             test_bridge_signer(),
             cache,
+            Arc::new(TestBaseRpc::new()),
             test_bridge_status(),
             test_address_map(),
             stop_controller,
@@ -1009,6 +1090,136 @@ mod tests {
         assert!(msg.last_base_height.is_none());
         assert!(msg.last_nock_hash.is_none());
         assert!(msg.last_nock_height.is_none());
+    }
+
+    #[tokio::test]
+    async fn both_confirmation_rpcs_require_confirmed_inbox_evidence() -> Result<(), BridgeError> {
+        let epoch = NonceEpochConfig {
+            base: 0,
+            start_height: 0,
+            start_tx_id: None,
+        };
+        for legacy in [false, true] {
+            let node = TestNode::new(0, test_bridge_signer(), HashMap::new()).await?;
+            node.insert_entries(&[make_entry(10, 42, 9, 1_000)]).await;
+            let proposal = node
+                .build_deposit_request(&epoch, epoch.first_epoch_nonce())
+                .await;
+            let deposit_id = DepositId::from_effect_payload(&proposal);
+            let proposal_hash = proposal.compute_proposal_hash();
+            let signature = node.sign_deposit_request(&proposal).await;
+            node.add_deposit_signature(&proposal, signature, true);
+
+            let tx_hash = B256::repeat_byte(51);
+            let block_hash = B256::repeat_byte(71);
+            let block_number = 100;
+            let proposal_id = encode(proposal_hash);
+            node.bridge_status.update_proposal(Proposal {
+                id: proposal_id.clone(),
+                proposal_type: "deposit".to_string(),
+                description: "Test deposit".to_string(),
+                signatures_collected: 1,
+                signatures_required: crate::deposit::cache::SIGNATURE_THRESHOLD as u8,
+                signers: vec![0],
+                created_at: UNIX_EPOCH,
+                status: crate::observability::tui::types::ProposalStatus::Pending,
+                data_hash: proposal_id.clone(),
+                submitted_at_block: None,
+                submitted_at: None,
+                tx_hash: None,
+                time_to_submit_ms: None,
+                executed_at_block: None,
+                source_block: Some(proposal.block_height),
+                amount: Some(proposal.amount as u128),
+                recipient: None,
+                nonce: Some(proposal.nonce),
+                source_tx_id: None,
+                current_proposer: None,
+                is_my_turn: false,
+                time_until_takeover: None,
+            });
+            let message = DepositConfirmationBroadcast {
+                deposit_id: deposit_id.to_bytes(),
+                proposal_hash: proposal_hash.to_vec(),
+                tx_hash: if legacy {
+                    tx_hash.to_string().into_bytes()
+                } else {
+                    tx_hash.to_vec()
+                },
+                block_number: block_number - 1,
+                timestamp: 1,
+            };
+            let broadcast = || async {
+                if legacy {
+                    node.service
+                        .broadcast_confirmation(Request::new(ConfirmationBroadcast {
+                            deposit_id: message.deposit_id.clone(),
+                            proposal_hash: message.proposal_hash.clone(),
+                            tx_hash: message.tx_hash.clone(),
+                            block_number: message.block_number,
+                            timestamp: message.timestamp,
+                        }))
+                        .await
+                        .map(|reply| reply.into_inner().accepted)
+                } else {
+                    node.service
+                        .broadcast_deposit_confirmation(Request::new(message.clone()))
+                        .await
+                        .map(|reply| reply.into_inner().accepted)
+                }
+            };
+
+            let mut other = proposal.clone();
+            other.amount += 1;
+            node.base_rpc
+                .receipt(&deposit_log(&other, block_number, block_hash, tx_hash));
+            assert!(!broadcast()
+                .await
+                .expect("mismatched amount should not confirm"));
+
+            let log = deposit_log(&proposal, block_number, block_hash, tx_hash);
+            let mut other_inbox_log = log.clone();
+            other_inbox_log.inner.address = Address::repeat_byte(72);
+            node.base_rpc.receipt(&other_inbox_log);
+            assert!(!broadcast()
+                .await
+                .expect("log from another inbox should not confirm"));
+
+            node.base_rpc.receipt(&log);
+            node.base_rpc.tip(block_number + TEST_DEPTH - 1);
+            assert!(!broadcast().await.expect("early receipt should not confirm"));
+
+            node.base_rpc
+                .replies
+                .push_failure_msg("controlled Base rate limit");
+            assert_eq!(
+                broadcast().await.expect_err("Base unavailable").code(),
+                tonic::Code::Unavailable
+            );
+            assert!(!node.deposit_proposal_cache.is_confirmed(&deposit_id));
+
+            node.base_rpc.receipt(&log);
+            node.base_rpc.tip(block_number + TEST_DEPTH);
+            node.base_rpc.block(block_number, block_hash);
+            assert!(broadcast().await.expect("exact confirmed Base receipt"));
+            let state = node
+                .service
+                .get_deposit_proposal_status(Request::new(DepositProposalStatusRequest {
+                    deposit_id: deposit_id.to_bytes(),
+                }))
+                .await
+                .expect("proposal status")
+                .into_inner();
+            assert_eq!(state.status, "confirmed");
+            assert_eq!(state.tx_hash, Some(tx_hash.to_vec()));
+            let display = node
+                .bridge_status
+                .find_proposal(&proposal_id)
+                .expect("TUI proposal");
+            assert_eq!(display.tx_hash, Some(tx_hash.to_string()));
+            assert_eq!(display.executed_at_block, Some(block_number));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1343,6 +1554,53 @@ mod tests {
                 .any(|alert| alert.source == "nonce-divergence")
         };
         assert!(has_divergence, "expected nonce divergence alert");
+
+        // Duplicate mismatch from same signer for same deposit/hash should be deduped.
+        let sig0_dup = nodes[0].sign_deposit_request(&req0).await;
+        let msg0_dup = make_deposit_signature_broadcast(
+            &deposit_id,
+            req0.compute_proposal_hash(),
+            sig0_dup,
+            nodes[0].deposit_signer.address(),
+        );
+        assert!(!nodes[1].broadcast_deposit_signature(msg0_dup).await);
+        let divergence_count = {
+            let alerts = nodes[1]
+                .bridge_status
+                .alerts
+                .read()
+                .expect("alert lock poisoned");
+            alerts
+                .alerts
+                .iter()
+                .filter(|alert| alert.source == "nonce-divergence")
+                .count()
+        };
+        assert_eq!(
+            divergence_count, 1,
+            "duplicate divergence alerts must be deduplicated"
+        );
+
+        // Unauthorized signer must be rejected before queueing or raising alerts.
+        let rogue_signer = test_bridge_signer_for(TEST_PRIVATE_KEYS[2]);
+        let rogue_sig = rogue_signer
+            .sign_hash(&req0.compute_proposal_hash())
+            .await
+            .expect("rogue sign")
+            .as_bytes()
+            .to_vec();
+        let rogue_msg = make_deposit_signature_broadcast(
+            &deposit_id,
+            req0.compute_proposal_hash(),
+            rogue_sig,
+            rogue_signer.address(),
+        );
+        assert!(!nodes[1].broadcast_deposit_signature(rogue_msg).await);
+        let snapshot = nodes[1]
+            .deposit_proposal_cache
+            .metrics_snapshot()
+            .expect("snapshot");
+        assert_eq!(snapshot.pending_signature_total, 0);
 
         Ok(())
     }

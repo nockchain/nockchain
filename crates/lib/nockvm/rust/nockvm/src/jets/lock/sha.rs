@@ -2,7 +2,7 @@ use nockvm_crypto::sha::{ac_sha1, ac_shal, ac_shas, ac_shay};
 
 use crate::interpreter::Context;
 use crate::jets::bits::util::met;
-use crate::jets::util::{slot, BAIL_FAIL};
+use crate::jets::util::{bite_to_word, slot, BAIL_FAIL};
 use crate::jets::Result;
 use crate::noun::{IndirectAtom, Noun};
 
@@ -70,9 +70,10 @@ pub fn jet_shay(context: &mut Context, subject: Noun) -> Result {
     let ruz = slot(sam, 3, &space)?.as_atom()?;
 
     let length = match len.as_direct() {
-        Ok(direct) => direct.data() as usize,
+        Ok(direct) => usize::try_from(direct.data()).map_err(|_| BAIL_FAIL)?,
         Err(_) => return Err(BAIL_FAIL),
     };
+    let _ = bite_to_word(3, length)?;
     let msg_len = met(3, ruz, &space);
 
     unsafe {
@@ -103,9 +104,10 @@ pub fn jet_shal(context: &mut Context, subject: Noun) -> Result {
     let ruz = slot(sam, 3, &space)?.as_atom()?;
 
     let length = match len.as_direct() {
-        Ok(direct) => direct.data() as usize,
+        Ok(direct) => usize::try_from(direct.data()).map_err(|_| BAIL_FAIL)?,
         Err(_) => return Err(BAIL_FAIL),
     };
+    let _ = bite_to_word(3, length)?;
     let msg_len = met(3, ruz, &space);
 
     unsafe {
@@ -136,9 +138,10 @@ pub fn jet_sha1(context: &mut Context, subject: Noun) -> Result {
     let ruz = slot(sam, 3, &space)?.as_atom()?;
 
     let length = match len.as_direct() {
-        Ok(direct) => direct.data() as usize,
+        Ok(direct) => usize::try_from(direct.data()).map_err(|_| BAIL_FAIL)?,
         Err(_) => return Err(BAIL_FAIL),
     };
+    let _ = bite_to_word(3, length)?;
     let msg_len = met(3, ruz, &space);
 
     unsafe {

@@ -685,7 +685,20 @@
     |=  pag=form
     ^-  ?
     ?&  (based:block-id digest.pag)
-        =(digest.pag (compute-digest pag))
+        (based:block-id parent.pag)
+        (~(all z-in tx-ids.pag) based:hash)
+        %+  levy  ~(tap z-by coinbase.pag)
+        |=  [s=sig c=coins]
+        ?&  (based c)
+            (based:sig s)
+        ==
+        (based timestamp.pag)
+        (based epoch-counter.pag)
+        (levy p.target.pag based)
+        (levy p.accumulated-work.pag based)
+        (based height.pag)
+        (validate:page-msg msg.pag)
+        (fall (mole |.(=(digest.pag (compute-digest pag)))) %.n)
     ==
   ::
   ::  Hash pow with hash-proof and hash the rest of the page.

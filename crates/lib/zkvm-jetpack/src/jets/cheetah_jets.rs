@@ -3,10 +3,10 @@ use std::sync::LazyLock;
 
 use ibig::UBig;
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT};
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
-use nockvm::noun::{Atom, Noun, T};
+use nockvm::noun::{Atom, Noun, NounHandle, NounSpace, D, T};
 use noun_serde::{NounDecode, NounEncode};
 
 use crate::form::belt::*;
@@ -20,7 +20,7 @@ pub fn ch_scal_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr>
     let n_atom = slot(sam, 2, &space)?.in_space(&space).as_atom()?;
 
     let p = slot(sam, 3, &space)?;
-    let a_pt = CheetahPoint::from_noun(&p, &space).map_err(|_| BAIL_FAIL)?;
+    let a_pt = CheetahPoint::from_noun(&p, &space).map_err(|_| BAIL_EXIT)?;
 
     let res = if let Ok(n) = n_atom.as_u64() {
         ch_scal(n, &a_pt)?
@@ -48,8 +48,8 @@ pub fn verify_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
         .as_atom()?
         .as_ubig(&mut context.stack);
 
-    let pubkey: CheetahPoint = CheetahPoint::from_noun(&pubkey, &space).map_err(|_| BAIL_FAIL)?;
-    let m = <[Belt; 5]>::from_noun(&m, &space).map_err(|_| BAIL_FAIL)?;
+    let pubkey: CheetahPoint = CheetahPoint::from_noun(&pubkey, &space).map_err(|_| BAIL_EXIT)?;
+    let m = <[Belt; 5]>::from_noun(&m, &space).map_err(|_| BAIL_EXIT)?;
 
     let res = verify_affine(&pubkey, &m, &chal, &sig)?;
     Ok(res.to_noun(&mut context.stack))
@@ -63,40 +63,57 @@ struct ValidateArgs<Scalar> {
     sig: Scalar,
 }
 
+fn decode_proper_list<'a, T, F>(
+    mut cursor: Noun,
+    space: &'a NounSpace,
+    mut decode_item: F,
+) -> Result<Vec<T>, JetErr>
+where
+    F: FnMut(NounHandle<'a>) -> Result<T, JetErr>,
+{
+    let mut items = Vec::new();
+    loop {
+        if unsafe { cursor.raw_equals(&D(0)) } {
+            return Ok(items);
+        }
+        let cell = cursor.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+        items.push(decode_item(cell.head())?);
+        cursor = cell.tail().noun();
+    }
+}
 pub fn batch_verify_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let list = slot(subject, 6, &space)?;
     //  `batch-verify:affine:schnorr` = `(levy batch verify)`. Here `chal`/`sig`
     //  are raw `@ux` scalars (the schnorr arm, not the belt-schnorr t8 wrapper).
-    //  Any element this jet cannot decode as the expected types Punts, so the
-    //  runtime re-runs the authoritative Hoon rather than diverging on a
-    //  malformed input the Hoon would still process.
-    let args = list
-        .in_space(&space)
-        .list_iter()
-        .map(|arg| {
-            let pubkey =
-                CheetahPoint::from_noun(&arg.slot(2)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let m =
-                <[Belt; 5]>::from_noun(&arg.slot(6)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let chal = arg
-                .slot(14)?
-                .as_atom()
-                .map_err(|_| JetErr::Punt)?
-                .as_ubig(&mut context.stack);
-            let sig = arg
-                .slot(15)?
-                .as_atom()
-                .map_err(|_| JetErr::Punt)?
-                .as_ubig(&mut context.stack);
-            Ok(ValidateArgs {
-                pubkey,
-                m,
-                chal,
-                sig,
-            })
+    //  Any element this jet cannot decode as the expected types (or an improper
+    //  list terminator) Punts, so the runtime re-runs the authoritative Hoon
+    //  rather than panicking or diverging.
+    let args = decode_proper_list(list, &space, |arg| {
+        let pubkey =
+            CheetahPoint::from_noun(&arg.slot(2).map_err(|_| JetErr::Punt)?.noun(), &space)
+                .map_err(|_| JetErr::Punt)?;
+        let m = <[Belt; 5]>::from_noun(&arg.slot(6).map_err(|_| JetErr::Punt)?.noun(), &space)
+            .map_err(|_| JetErr::Punt)?;
+        let chal = arg
+            .slot(14)
+            .map_err(|_| JetErr::Punt)?
+            .as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_ubig(&mut context.stack);
+        let sig = arg
+            .slot(15)
+            .map_err(|_| JetErr::Punt)?
+            .as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_ubig(&mut context.stack);
+        Ok(ValidateArgs {
+            pubkey,
+            m,
+            chal,
+            sig,
         })
-        .collect::<Result<Vec<ValidateArgs<UBig>>, JetErr>>()?;
+    })?;
 
     levy_verify_affine(&args, &mut context.stack, |arg| {
         verify_affine(&arg.pubkey, &arg.m, &arg.chal, &arg.sig)
@@ -189,7 +206,7 @@ pub fn verify_affine(
     hashable[18..24].copy_from_slice(&pubkey.y.0);
     hashable[24..].copy_from_slice(m);
 
-    let hash = tip5::hash::hash_varlen(&mut hashable);
+    let hash = tip5::hash::try_hash_varlen(&hashable)?;
     let truncated_hash = trunc_g_order(&hash);
 
     Ok(truncated_hash == *chal)
@@ -252,26 +269,23 @@ pub fn belt_schnorr_batch_verify_jet(context: &mut Context, subject: Noun) -> Re
     //  jet does not model (e.g. a non-field limb `>= prime`, which the Hoon arm
     //  still processes via `rap 5`); Punt so the runtime re-runs the authoritative
     //  Hoon instead of diverging.
-    let args = list
-        .in_space(&space)
-        .list_iter()
-        .map(|arg| {
-            let pubkey =
-                CheetahPoint::from_noun(&arg.slot(2)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let m =
-                <[Belt; 5]>::from_noun(&arg.slot(6)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let chal =
-                <[Belt; 8]>::from_noun(&arg.slot(14)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let sig =
-                <[Belt; 8]>::from_noun(&arg.slot(15)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            Ok(ValidateArgs {
-                pubkey,
-                m,
-                chal,
-                sig,
-            })
+    let args: Vec<BeltSignature> = decode_proper_list(list, &space, |arg| {
+        let pubkey =
+            CheetahPoint::from_noun(&arg.slot(2).map_err(|_| JetErr::Punt)?.noun(), &space)
+                .map_err(|_| JetErr::Punt)?;
+        let m = <[Belt; 5]>::from_noun(&arg.slot(6).map_err(|_| JetErr::Punt)?.noun(), &space)
+            .map_err(|_| JetErr::Punt)?;
+        let chal = <[Belt; 8]>::from_noun(&arg.slot(14).map_err(|_| JetErr::Punt)?.noun(), &space)
+            .map_err(|_| JetErr::Punt)?;
+        let sig = <[Belt; 8]>::from_noun(&arg.slot(15).map_err(|_| JetErr::Punt)?.noun(), &space)
+            .map_err(|_| JetErr::Punt)?;
+        Ok(ValidateArgs {
+            pubkey,
+            m,
+            chal,
+            sig,
         })
-        .collect::<Result<Vec<BeltSignature>, JetErr>>()?;
+    })?;
 
     // Decode the entire batch before consulting successes, including elements
     // after a possible %.n: a malformed tail must still Punt to Hoon.
@@ -333,7 +347,7 @@ pub fn sign_affine(sk_belts: &[u64], m: &[Belt; 5]) -> Result<Option<(UBig, UBig
     nonce_pre.extend_from_slice(&pubkey.y.0);
     nonce_pre.extend_from_slice(m);
     nonce_pre.extend(sk_belts.iter().map(|&limb| Belt(limb)));
-    let nonce = trunc_g_order(&tip5::hash::hash_varlen(&mut nonce_pre));
+    let nonce = trunc_g_order(&tip5::hash::try_hash_varlen(&nonce_pre)?);
     //  ?<  =(nonce 0)
     if nonce == zero {
         return Ok(None);
@@ -348,7 +362,7 @@ pub fn sign_affine(sk_belts: &[u64], m: &[Belt; 5]) -> Result<Option<(UBig, UBig
     chal_pre.extend_from_slice(&pubkey.x.0);
     chal_pre.extend_from_slice(&pubkey.y.0);
     chal_pre.extend_from_slice(m);
-    let chal = trunc_g_order(&tip5::hash::hash_varlen(&mut chal_pre));
+    let chal = trunc_g_order(&tip5::hash::try_hash_varlen(&chal_pre)?);
     //  ?<  =(chal 0)
     if chal == zero {
         return Ok(None);
@@ -379,16 +393,12 @@ pub fn sign_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, Jet
     //  Decode the `(list belt)` of 32-bit limbs. A limb that is not an atom, or
     //  is too wide to be a `@` that `rep 5` would treat as a single block we
     //  model, Punts to the Hoon.
-    let sk_belts = sk_list
-        .in_space(&space)
-        .list_iter()
-        .map(|limb| {
-            limb.as_atom()
-                .map_err(|_| JetErr::Punt)?
-                .as_u64()
-                .map_err(|_| JetErr::Punt)
-        })
-        .collect::<Result<Vec<u64>, JetErr>>()?;
+    let sk_belts = decode_proper_list(sk_list, &space, |limb| {
+        limb.as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_u64()
+            .map_err(|_| JetErr::Punt)
+    })?;
 
     match sign_affine(&sk_belts, &m)? {
         Some((chal, sig)) => {
@@ -1065,8 +1075,8 @@ mod tests {
         let sample = T(&mut ctx.stack, &[valid, invalid, error, D(0)]);
         assert_jet(&mut ctx, jet, sample, NO);
         let sample = T(&mut ctx.stack, &[valid, error, invalid, D(0)]);
-        assert_jet_err(&mut ctx, jet, sample, BAIL_FAIL);
-        assert_jet_err(&mut ctx, jet, sample, BAIL_FAIL);
+        assert_jet_err(&mut ctx, jet, sample, BAIL_EXIT);
+        assert_jet_err(&mut ctx, jet, sample, BAIL_EXIT);
         Ok(())
     }
 
@@ -1261,7 +1271,7 @@ mod tests {
             let m = [
                 Belt(i as u64),
                 Belt(i as u64 + 7),
-                Belt(0xffff_ffff_ffff_ffff - i as u64),
+                Belt(0xffff_ffff_0000_0000 - i as u64),
                 Belt(42),
                 Belt(i as u64 * 1000),
             ];
@@ -1315,5 +1325,53 @@ mod tests {
         .as_noun();
         let expected = T(&mut context.stack, &[chal, sig]);
         assert_jet(&mut context, sign_affine_jet, sample, expected);
+    }
+
+    #[test]
+    fn cheetah_list_jets_punt_on_improper_list_terminator() {
+        let mut context = init_context();
+        let improper = D(1);
+        let batch_subj = T(&mut context.stack, &[D(0), improper, D(0)]);
+        assert!(matches!(
+            batch_verify_affine_jet(&mut context, batch_subj),
+            Err(JetErr::Punt)
+        ));
+        assert!(matches!(
+            belt_schnorr_batch_verify_jet(&mut context, batch_subj),
+            Err(JetErr::Punt)
+        ));
+
+        let m_noun = [Belt(0); 5].to_noun(&mut context.stack);
+        let sign_sam = T(&mut context.stack, &[improper, m_noun]);
+        let sign_subj = T(&mut context.stack, &[D(0), sign_sam, D(0)]);
+        assert!(matches!(
+            sign_affine_jet(&mut context, sign_subj),
+            Err(JetErr::Punt)
+        ));
+    }
+
+    #[test]
+    fn off_curve_pubkey_returns_deterministic_bail_exit() {
+        let pk = CheetahPoint {
+            x: A_GEN.x,
+            y: F6_ZERO,
+            inf: false,
+        };
+        let add_res = ch_add(&A_GEN, &pk);
+        assert!(matches!(
+            add_res,
+            Err(JetErr::Fail(nockvm::interpreter::Error::Deterministic(
+                nockvm::interpreter::Mote::Exit,
+                _
+            )))
+        ));
+        let verify_res = verify_affine(&pk, &[Belt(0); 5], &UBig::from(1u32), &UBig::from(1u32));
+        assert!(matches!(
+            verify_res,
+            Err(JetErr::Fail(nockvm::interpreter::Error::Deterministic(
+                nockvm::interpreter::Mote::Exit,
+                _
+            )))
+        ));
     }
 }

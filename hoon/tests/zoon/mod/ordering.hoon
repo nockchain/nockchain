@@ -48,6 +48,26 @@
     &(acc =((mor-tip a b) (mor-tip:unjet a b)))
   %+  expect-eq  !>(%.y)
   !>(ok)
+::
+++  test-ztree-clam-linear-and-rejects-ztree-atom
+  =/  build-chain
+    |=  [depth=@ leaf=*]
+    ^-  *
+    =|  acc=*
+    =.  acc  leaf
+    |-
+    ?:  =(0 depth)  acc
+    $(depth (dec depth), acc [1 acc ~])
+  =/  deep-good=*  (build-chain 2.000 ~)
+  =/  deep-bad=*   (build-chain 2.000 %ztree)
+  ;:  weld
+    (expect-eq !>(%.y) !>(?=(^ ((soft (ztree @)) ~))))
+    (expect-eq !>(%.y) !>(?=(~ ((soft (ztree @)) %ztree))))
+    (expect-eq !>(%.y) !>(?=(~ ((soft (ztree @)) [1 ~ %ztree]))))
+    (expect-eq !>(%.y) !>(?=(~ ((soft (ztree @)) [1 [2 %ztree ~] ~]))))
+    (expect-eq !>(%.y) !>(?=(^ ((soft (ztree @)) deep-good))))
+    (expect-eq !>(%.y) !>(?=(~ ((soft (ztree @)) deep-bad))))
+  ==
 --
 ::
 ::  unjetted ordering arms for direct jet parity checks

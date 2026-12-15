@@ -1,0 +1,41 @@
+# Supply-chain policy for Nockchain Rust dependencies (cargo-deny >= 0.16).
+# Enforces pinned git sources, blocks yanked/vulnerable crates and retired
+# serializers, and documents every tracked advisory exception in one place.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode 2.0.1 is retained for persisted wire compatibility (tracked in docs/dependencies.md)" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pinned transitively by k256 0.13.4 / alloy 2.5.0; waiting on upstream major upgrade (tracked in docs/dependencies.md)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is used directly and transitively across workspace crates; migration to jiff/time tracked separately" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+deny = [
+    { crate = "serde_yaml", reason = "Unmaintained; replaced with serde-saphyr" },
+    { crate = "serde_cbor", reason = "Unmaintained; replaced with cbor4ii" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/Plonky3/Plonky3.git",
+    "https://github.com/nockchain/Plonky3-recursion.git",
+    "https://github.com/bitemyapp/nockasm.git",
+    # Tracked legacy fork (see docs/dependencies.md):
+    "https://github.com/vlovich/criterion.rs.git",
+]
+
+[sources.allow-org]
+github = []

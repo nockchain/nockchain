@@ -1,5 +1,5 @@
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT, BAIL_FAIL};
 use nockvm::jets::{JetErr, Result};
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, Cell, IndirectAtom, Noun, NounSpace, D, NO, T, YES};
@@ -22,7 +22,7 @@ pub fn bpoly_to_list_jet(context: &mut Context, subject: Noun) -> Result {
 
 pub fn bpoly_to_list(stack: &mut NockStack, sam: Noun, space: &NounSpace) -> Result {
     let Ok(sam_bpoly) = BPolySlice::try_from(sam, space) else {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     };
 
     //  empty list is a null atom
@@ -31,7 +31,7 @@ pub fn bpoly_to_list(stack: &mut NockStack, sam: Noun, space: &NounSpace) -> Res
     let len = sam_bpoly.len();
 
     if len == 0 {
-        return Ok(res_list);
+        return Err(BAIL_EXIT);
     }
 
     for i in (0..len).rev() {

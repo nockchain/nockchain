@@ -196,7 +196,7 @@ enum CorruptionType {
 impl Arbitrary for CorruptedCborData {
     fn arbitrary(g: &mut Gen) -> Self {
         let response = NockchainResponse::arbitrary(g);
-        let original_data = serde_cbor::to_vec(&response).unwrap_or_default();
+        let original_data = cbor4ii::serde::to_vec(Vec::new(), &response).unwrap_or_default();
 
         if original_data.is_empty() {
             return CorruptedCborData {
@@ -265,7 +265,7 @@ mod tests {
         item_id: u32,
         status: &'a str,
         error: Option<&'a str>,
-        envelope: Option<serde_cbor::Value>,
+        envelope: Option<()>,
     }
 
     #[test]
@@ -276,11 +276,12 @@ mod tests {
             message: ByteBuf::from(vec![1, 2, 3, 4]),
         };
 
-        let cbor_data = serde_cbor::to_vec(&request).expect("Serialization should succeed");
+        let cbor_data =
+            cbor4ii::serde::to_vec(Vec::new(), &request).expect("Serialization should succeed");
 
         for truncate_at in 1..cbor_data.len() {
             let truncated = &cbor_data[..truncate_at];
-            let result: Result<NockchainRequest, _> = serde_cbor::from_slice(truncated);
+            let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(truncated);
 
             if let Err(e) = result {
                 let error_msg = format!("{:?}", e);
@@ -302,11 +303,12 @@ mod tests {
             message: ByteBuf::from(vec![1, 2, 3, 4]),
         };
 
-        let mut cbor_data = serde_cbor::to_vec(&request).expect("Serialization should succeed");
+        let mut cbor_data =
+            cbor4ii::serde::to_vec(Vec::new(), &request).expect("Serialization should succeed");
 
         if !cbor_data.is_empty() {
             cbor_data[0] = 0xFF;
-            let result: Result<NockchainRequest, _> = serde_cbor::from_slice(&cbor_data);
+            let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(&cbor_data);
 
             if let Err(e) = result {
                 let error_msg = format!("{:?}", e);
@@ -323,7 +325,7 @@ mod tests {
     #[test]
     fn test_empty_cbor_data() {
         let empty_data = &[];
-        let result: Result<NockchainRequest, _> = serde_cbor::from_slice(empty_data);
+        let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(empty_data);
 
         if let Err(e) = result {
             let error_msg = format!("{:?}", e);
@@ -334,7 +336,7 @@ mod tests {
     #[test]
     fn test_incomplete_enum_tag() {
         let incomplete_enum_cbor = vec![0x80];
-        let result: Result<NockchainRequest, _> = serde_cbor::from_slice(&incomplete_enum_cbor);
+        let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(&incomplete_enum_cbor);
 
         if let Err(e) = result {
             let error_msg = format!("{:?}", e);
@@ -348,7 +350,7 @@ mod tests {
     fn test_single_byte_inputs() {
         for byte in 0u8..=255u8 {
             let single_byte_data = vec![byte];
-            let result: Result<NockchainRequest, _> = serde_cbor::from_slice(&single_byte_data);
+            let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(&single_byte_data);
 
             if let Err(e) = result {
                 let error_msg = format!("{:?}", e);
@@ -372,7 +374,7 @@ mod tests {
             0x00, // First element: 0
         ];
 
-        let result: Result<NockchainRequest, _> = serde_cbor::from_slice(&malformed_data);
+        let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(&malformed_data);
 
         if let Err(e) = result {
             let error_msg = format!("{:?}", e);
@@ -395,11 +397,12 @@ mod tests {
         ];
 
         for response in responses {
-            let cbor_data = serde_cbor::to_vec(&response).expect("Serialization should succeed");
+            let cbor_data = cbor4ii::serde::to_vec(Vec::new(), &response)
+                .expect("Serialization should succeed");
 
             for truncate_at in 1..cbor_data.len() {
                 let truncated = &cbor_data[..truncate_at];
-                let result: Result<NockchainResponse, _> = serde_cbor::from_slice(truncated);
+                let result: Result<NockchainResponse, _> = cbor4ii::serde::from_slice(truncated);
 
                 if let Err(e) = result {
                     let error_msg = format!("{:?}", e);
@@ -428,7 +431,8 @@ mod tests {
             }],
         };
 
-        let mut cbor_data = serde_cbor::to_vec(&request).expect("Serialization should succeed");
+        let mut cbor_data =
+            cbor4ii::serde::to_vec(Vec::new(), &request).expect("Serialization should succeed");
 
         let corruption_patterns =
             vec![(0, 0x01), (0, 0x80), (1, 0xFF), (0, 0x00), (1, 0x00), (0, 0xFE), (0, 0xFD)];
@@ -438,7 +442,7 @@ mod tests {
                 let original = cbor_data[pos];
                 cbor_data[pos] = corrupt_byte;
 
-                let result: Result<NockchainRequest, _> = serde_cbor::from_slice(&cbor_data);
+                let result: Result<NockchainRequest, _> = cbor4ii::serde::from_slice(&cbor_data);
 
                 if let Err(e) = result {
                     let error_msg = format!("{:?}", e);
@@ -486,12 +490,12 @@ mod tests {
 
     quickcheck::quickcheck! {
         fn prop_request_roundtrip(request: NockchainRequest) -> TestResult {
-            let cbor_data = match serde_cbor::to_vec(&request) {
+            let cbor_data = match cbor4ii::serde::to_vec(Vec::new(), &request) {
                 Ok(data) => data,
                 Err(_) => return TestResult::discard(),
             };
 
-            let deserialized: NockchainRequest = match serde_cbor::from_slice(&cbor_data) {
+            let deserialized: NockchainRequest = match cbor4ii::serde::from_slice(&cbor_data) {
                 Ok(req) => req,
                 Err(e) => {
                     let error_msg = format!("{:?}", e);
@@ -502,19 +506,19 @@ mod tests {
                 }
             };
 
-            let original_cbor = serde_cbor::to_vec(&request).unwrap();
-            let roundtrip_cbor = serde_cbor::to_vec(&deserialized).unwrap();
+            let original_cbor = cbor4ii::serde::to_vec(Vec::new(), &request).unwrap();
+            let roundtrip_cbor = cbor4ii::serde::to_vec(Vec::new(), &deserialized).unwrap();
 
             TestResult::from_bool(original_cbor == roundtrip_cbor)
         }
 
         fn prop_response_roundtrip(response: NockchainResponse) -> TestResult {
-            let cbor_data = match serde_cbor::to_vec(&response) {
+            let cbor_data = match cbor4ii::serde::to_vec(Vec::new(), &response) {
                 Ok(data) => data,
                 Err(_) => return TestResult::discard(),
             };
 
-            let deserialized: NockchainResponse = match serde_cbor::from_slice(&cbor_data) {
+            let deserialized: NockchainResponse = match cbor4ii::serde::from_slice(&cbor_data) {
                 Ok(resp) => resp,
                 Err(e) => {
                     let error_msg = format!("{:?}", e);
@@ -525,8 +529,8 @@ mod tests {
                 }
             };
 
-            let original_cbor = serde_cbor::to_vec(&response).unwrap();
-            let roundtrip_cbor = serde_cbor::to_vec(&deserialized).unwrap();
+            let original_cbor = cbor4ii::serde::to_vec(Vec::new(), &response).unwrap();
+            let roundtrip_cbor = cbor4ii::serde::to_vec(Vec::new(), &deserialized).unwrap();
 
             TestResult::from_bool(original_cbor == roundtrip_cbor)
         }
@@ -534,13 +538,13 @@ mod tests {
         fn prop_ack_response_serialization_stability() -> TestResult {
             let ack = NockchainResponse::Ack { acked: true };
 
-            let serde_cbor_result = serde_cbor::to_vec(&ack);
+            let serde_cbor_result = cbor4ii::serde::to_vec(Vec::new(), &ack);
             let serde_cbor_data = match serde_cbor_result {
                 Ok(data) => data,
                 Err(_) => return TestResult::error("serde_cbor serialization failed".to_string()),
             };
 
-            match serde_cbor::from_slice::<NockchainResponse>(&serde_cbor_data) {
+            match cbor4ii::serde::from_slice::<NockchainResponse>(&serde_cbor_data) {
                 Ok(NockchainResponse::Ack { .. }) => TestResult::passed(),
                 Ok(_) => TestResult::error("Deserialized to wrong variant".to_string()),
                 Err(e) => TestResult::error(format!("serde_cbor deserialization failed: {:?}", e)),
@@ -673,9 +677,9 @@ mod tests {
 
             let ack = NockchainResponse::Ack { acked: true };
 
-            let serde_cbor_data = match serde_cbor::to_vec(&ack) {
+            let cbor_vec_data = match cbor4ii_serde::to_vec(Vec::new(), &ack) {
                 Ok(data) => data,
-                Err(_) => return TestResult::error("serde_cbor serialization failed".to_string()),
+                Err(_) => return TestResult::error("cbor4ii to_vec serialization failed".to_string()),
             };
 
             let mut cbor4ii_data = Vec::new();
@@ -683,25 +687,31 @@ mod tests {
                 return TestResult::error("cbor4ii serialization failed".to_string());
             }
 
-            let serde_reads_cbor4ii = match serde_cbor::from_slice::<NockchainResponse>(&cbor4ii_data) {
+            if cbor_vec_data != cbor4ii_data {
+                return TestResult::error(
+                    "cbor4ii to_vec and to_writer produced different bytes".to_string(),
+                );
+            }
+
+            let vec_roundtrip = match cbor4ii_serde::from_slice::<NockchainResponse>(&cbor4ii_data) {
                 Ok(NockchainResponse::Ack { .. }) => true,
-                Ok(_) => return TestResult::error("serde_cbor read wrong variant from cbor4ii".to_string()),
+                Ok(_) => return TestResult::error("cbor4ii read wrong variant from writer".to_string()),
                 Err(_) => false,
             };
 
-            let cbor4ii_reads_serde = match cbor4ii_serde::from_slice::<NockchainResponse>(&serde_cbor_data) {
+            let writer_roundtrip = match cbor4ii_serde::from_slice::<NockchainResponse>(&cbor_vec_data) {
                 Ok(NockchainResponse::Ack { .. }) => true,
-                Ok(_) => return TestResult::error("cbor4ii read wrong variant from serde_cbor".to_string()),
+                Ok(_) => return TestResult::error("cbor4ii read wrong variant from to_vec".to_string()),
                 Err(e) => {
                     let error_msg = format!("{:?}", e);
                     if error_msg.contains("Eof") && error_msg.contains("enum") {
-                        return TestResult::error(format!("Cross-library EOF enum error: {}", error_msg));
+                        return TestResult::error(format!("EOF enum error: {}", error_msg));
                     }
                     false
                 }
             };
 
-            TestResult::from_bool(serde_reads_cbor4ii && cbor4ii_reads_serde)
+            TestResult::from_bool(vec_roundtrip && writer_roundtrip)
         }
 
         fn prop_ack_network_simulation(corruption_seed: u64, pattern_type: u8) -> TestResult {
@@ -785,7 +795,8 @@ mod tests {
         let mut exact_error_found = false;
 
         for message in test_messages.iter() {
-            let cbor_data = serde_cbor::to_vec(message).expect("Serialization should work");
+            let cbor_data =
+                cbor4ii::serde::to_vec(Vec::new(), message).expect("Serialization should work");
 
             for corruption_type in 0..4 {
                 let mut corrupted = cbor_data.clone();
@@ -794,7 +805,9 @@ mod tests {
                     0 => {
                         for truncate_at in 0..cbor_data.len() {
                             let truncated = &cbor_data[..truncate_at];
-                            if let Err(e) = serde_cbor::from_slice::<NockchainRequest>(truncated) {
+                            if let Err(e) =
+                                cbor4ii::serde::from_slice::<NockchainRequest>(truncated)
+                            {
                                 let error_msg = format!("{:?}", e);
                                 if error_msg.contains("Eof")
                                     && error_msg.contains("enum")
@@ -808,7 +821,9 @@ mod tests {
                     1 => {
                         if !corrupted.is_empty() {
                             corrupted[0] = 0x00;
-                            if let Err(e) = serde_cbor::from_slice::<NockchainRequest>(&corrupted) {
+                            if let Err(e) =
+                                cbor4ii::serde::from_slice::<NockchainRequest>(&corrupted)
+                            {
                                 let error_msg = format!("{:?}", e);
                                 if error_msg.contains("Eof")
                                     && error_msg.contains("enum")
@@ -824,7 +839,7 @@ mod tests {
                             if !corrupted.is_empty() {
                                 corrupted[0] = bad_byte;
                                 if let Err(e) =
-                                    serde_cbor::from_slice::<NockchainRequest>(&corrupted)
+                                    cbor4ii::serde::from_slice::<NockchainRequest>(&corrupted)
                                 {
                                     let error_msg = format!("{:?}", e);
                                     if error_msg.contains("Eof")
@@ -847,7 +862,8 @@ mod tests {
                         ];
 
                         for pattern in enum_patterns {
-                            if let Err(e) = serde_cbor::from_slice::<NockchainRequest>(&pattern) {
+                            if let Err(e) = cbor4ii::serde::from_slice::<NockchainRequest>(&pattern)
+                            {
                                 let error_msg = format!("{:?}", e);
                                 if error_msg.contains("Eof")
                                     && error_msg.contains("enum")
@@ -895,12 +911,12 @@ mod tests {
         for (sequence, _description) in problematic_sequences {
             for type_name in &["NockchainRequest", "NockchainResponse"] {
                 let _error_msg = if *type_name == "NockchainRequest" {
-                    match serde_cbor::from_slice::<NockchainRequest>(&sequence) {
+                    match cbor4ii::serde::from_slice::<NockchainRequest>(&sequence) {
                         Ok(_) => continue,
                         Err(e) => format!("{:?}", e),
                     }
                 } else {
-                    match serde_cbor::from_slice::<NockchainResponse>(&sequence) {
+                    match cbor4ii::serde::from_slice::<NockchainResponse>(&sequence) {
                         Ok(_) => continue,
                         Err(e) => format!("{:?}", e),
                     }
@@ -935,21 +951,21 @@ mod tests {
         ];
 
         for (i, test_case) in request_cases.iter().enumerate() {
-            let serialized = serde_cbor::to_vec(test_case)
+            let serialized = cbor4ii::serde::to_vec(Vec::new(), test_case)
                 .unwrap_or_else(|e| panic!("Failed to serialize request test case {}: {:?}", i, e));
 
-            let _deserialized: NockchainRequest = serde_cbor::from_slice(&serialized)
+            let _deserialized: NockchainRequest = cbor4ii::serde::from_slice(&serialized)
                 .unwrap_or_else(|e| {
                     panic!("Failed to deserialize request test case {}: {:?}", i, e)
                 });
         }
 
         for (i, test_case) in response_cases.iter().enumerate() {
-            let serialized = serde_cbor::to_vec(test_case).unwrap_or_else(|e| {
+            let serialized = cbor4ii::serde::to_vec(Vec::new(), test_case).unwrap_or_else(|e| {
                 panic!("Failed to serialize response test case {}: {:?}", i, e)
             });
 
-            let _deserialized: NockchainResponse = serde_cbor::from_slice(&serialized)
+            let _deserialized: NockchainResponse = cbor4ii::serde::from_slice(&serialized)
                 .unwrap_or_else(|e| {
                     panic!("Failed to deserialize response test case {}: {:?}", i, e)
                 });
@@ -962,8 +978,8 @@ mod tests {
 
         let ack_response = NockchainResponse::Ack { acked: true };
 
-        if let Ok(serde_cbor_bytes) = serde_cbor::to_vec(&ack_response) {
-            let _result = serde_cbor::from_slice::<NockchainResponse>(&serde_cbor_bytes);
+        if let Ok(serde_cbor_bytes) = cbor4ii::serde::to_vec(Vec::new(), &ack_response) {
+            let _result = cbor4ii::serde::from_slice::<NockchainResponse>(&serde_cbor_bytes);
         }
 
         let mut cbor4ii_buffer = Vec::new();
@@ -987,7 +1003,7 @@ mod tests {
                     }
                 }
 
-                if let Ok(serde_bytes) = serde_cbor::to_vec(&ack_response) {
+                if let Ok(serde_bytes) = cbor4ii::serde::to_vec(Vec::new(), &ack_response) {
                     match cbor4ii_serde::from_slice::<NockchainResponse>(&serde_bytes) {
                         Ok(_) => {}
                         Err(e) => {
@@ -1171,11 +1187,6 @@ mod tests {
 
         println!("\n--- Testing OLD structure (Ack without fields) ---");
 
-        // Test with serde_cbor
-        let old_serde_cbor_data =
-            serde_cbor::to_vec(&old_ack).expect("Old structure should serialize with serde_cbor");
-        println!("Old structure serde_cbor data: {:?}", old_serde_cbor_data);
-
         // Test with cbor4ii
         let mut old_cbor4ii_data = Vec::new();
         cbor4ii_serde::to_writer(&mut old_cbor4ii_data, &old_ack)
@@ -1227,11 +1238,6 @@ mod tests {
 
         // Test the new structure (should work fine)
         let new_ack = NockchainResponse::Ack { acked: true };
-
-        // Test with serde_cbor
-        let new_serde_cbor_data =
-            serde_cbor::to_vec(&new_ack).expect("New structure should serialize with serde_cbor");
-        println!("New structure serde_cbor data: {:?}", new_serde_cbor_data);
 
         // Test with cbor4ii
         let mut new_cbor4ii_data = Vec::new();
@@ -1552,15 +1558,17 @@ mod tests {
         );
         for vector in vectors {
             let expected = request_from_vector(vector);
-            let encoded = serde_cbor::to_vec(&expected).expect("request should serialize");
+            let encoded =
+                cbor4ii::serde::to_vec(Vec::new(), &expected).expect("request should serialize");
             assert_eq!(
                 hex::encode(&encoded),
                 vector.cbor_hex,
                 "request vector '{}' cbor mismatch",
                 vector.id
             );
-            let decoded: NockchainRequest = serde_cbor::from_slice(&decode_hex(&vector.cbor_hex))
-                .expect("request vector cbor should deserialize");
+            let decoded: NockchainRequest =
+                cbor4ii::serde::from_slice(&decode_hex(&vector.cbor_hex))
+                    .expect("request vector cbor should deserialize");
             decoded
                 .validate()
                 .expect("request vector should satisfy validation invariants");
@@ -1579,15 +1587,17 @@ mod tests {
         );
         for vector in vectors {
             let expected = response_from_vector(vector);
-            let encoded = serde_cbor::to_vec(&expected).expect("response should serialize");
+            let encoded =
+                cbor4ii::serde::to_vec(Vec::new(), &expected).expect("response should serialize");
             assert_eq!(
                 hex::encode(&encoded),
                 vector.cbor_hex,
                 "response vector '{}' cbor mismatch",
                 vector.id
             );
-            let decoded: NockchainResponse = serde_cbor::from_slice(&decode_hex(&vector.cbor_hex))
-                .expect("response vector cbor should deserialize");
+            let decoded: NockchainResponse =
+                cbor4ii::serde::from_slice(&decode_hex(&vector.cbor_hex))
+                    .expect("response vector cbor should deserialize");
             decoded
                 .validate()
                 .expect("response vector should satisfy validation invariants");
@@ -1607,9 +1617,9 @@ mod tests {
         for vector in vectors {
             let bytes = decode_hex(&vector.cbor_hex);
             let err = match vector.target {
-                InvalidTarget::Request => serde_cbor::from_slice::<NockchainRequest>(&bytes)
+                InvalidTarget::Request => cbor4ii::serde::from_slice::<NockchainRequest>(&bytes)
                     .expect_err("invalid request vector should fail decode"),
-                InvalidTarget::Response => serde_cbor::from_slice::<NockchainResponse>(&bytes)
+                InvalidTarget::Response => cbor4ii::serde::from_slice::<NockchainResponse>(&bytes)
                     .expect_err("invalid response vector should fail decode"),
             };
             if let Some(substring) = &vector.error_substring {
@@ -1630,7 +1640,7 @@ mod tests {
     #[test]
     fn test_legacy_gossip_request_fails_decode() {
         let legacy_gossip = decode_hex("a166476f73736970a1676d6573736167654401020304");
-        serde_cbor::from_slice::<NockchainRequest>(&legacy_gossip)
+        cbor4ii::serde::from_slice::<NockchainRequest>(&legacy_gossip)
             .expect_err("legacy Gossip must not decode after the gen2-only cutover");
     }
 
@@ -1658,17 +1668,17 @@ mod tests {
         assert_invalid_cbor_vectors_fail_decode(&vectors.invalid_vectors);
     }
 
+    #[derive(serde::Serialize)]
+    enum UnknownVariant {
+        NotARealVariant {},
+    }
+
     #[test]
     fn test_unknown_request_variant_fails_without_panic() {
-        let mut variant_map = std::collections::BTreeMap::new();
-        variant_map.insert(
-            serde_cbor::Value::Text(String::from("NotARealVariant")),
-            serde_cbor::Value::Map(std::collections::BTreeMap::new()),
-        );
-        let cbor = serde_cbor::to_vec(&serde_cbor::Value::Map(variant_map))
+        let cbor = cbor4ii::serde::to_vec(Vec::new(), &UnknownVariant::NotARealVariant {})
             .expect("unknown request variant cbor should serialize");
 
-        let err = serde_cbor::from_slice::<NockchainRequest>(&cbor)
+        let err = cbor4ii::serde::from_slice::<NockchainRequest>(&cbor)
             .expect_err("unknown request variant should fail decode");
         let err_text = format!("{err:?}");
         assert!(
@@ -1679,15 +1689,10 @@ mod tests {
 
     #[test]
     fn test_unknown_response_variant_fails_without_panic() {
-        let mut variant_map = std::collections::BTreeMap::new();
-        variant_map.insert(
-            serde_cbor::Value::Text(String::from("NotARealVariant")),
-            serde_cbor::Value::Map(std::collections::BTreeMap::new()),
-        );
-        let cbor = serde_cbor::to_vec(&serde_cbor::Value::Map(variant_map))
+        let cbor = cbor4ii::serde::to_vec(Vec::new(), &UnknownVariant::NotARealVariant {})
             .expect("unknown response variant cbor should serialize");
 
-        let err = serde_cbor::from_slice::<NockchainResponse>(&cbor)
+        let err = cbor4ii::serde::from_slice::<NockchainResponse>(&cbor)
             .expect_err("unknown response variant should fail decode");
         let err_text = format!("{err:?}");
         assert!(
@@ -1698,15 +1703,18 @@ mod tests {
 
     #[test]
     fn test_unknown_batch_result_status_fails_without_panic() {
-        let cbor = serde_cbor::to_vec(&EncodedBatchResultItem {
-            item_id: 1,
-            status: "FutureStatus",
-            error: None,
-            envelope: None,
-        })
+        let cbor = cbor4ii::serde::to_vec(
+            Vec::new(),
+            &EncodedBatchResultItem {
+                item_id: 1,
+                status: "FutureStatus",
+                error: None,
+                envelope: None,
+            },
+        )
         .expect("unknown status cbor should serialize");
 
-        let err = serde_cbor::from_slice::<BatchResultItem>(&cbor)
+        let err = cbor4ii::serde::from_slice::<BatchResultItem>(&cbor)
             .expect_err("unknown batch result status should fail decode");
         let err_text = format!("{err:?}");
         assert!(
@@ -1721,15 +1729,18 @@ mod tests {
 
     #[test]
     fn test_unknown_batch_error_class_fails_without_panic() {
-        let cbor = serde_cbor::to_vec(&EncodedBatchResultItem {
-            item_id: 1,
-            status: "Error",
-            error: Some("FutureErrorClass"),
-            envelope: None,
-        })
+        let cbor = cbor4ii::serde::to_vec(
+            Vec::new(),
+            &EncodedBatchResultItem {
+                item_id: 1,
+                status: "Error",
+                error: Some("FutureErrorClass"),
+                envelope: None,
+            },
+        )
         .expect("unknown error class cbor should serialize");
 
-        let err = serde_cbor::from_slice::<BatchResultItem>(&cbor)
+        let err = cbor4ii::serde::from_slice::<BatchResultItem>(&cbor)
             .expect_err("unknown batch error class should fail decode");
         let err_text = format!("{err:?}");
         assert!(

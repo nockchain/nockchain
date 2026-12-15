@@ -4,8 +4,7 @@ The workspace and CUDA miner have separate active Cargo dependency roots. The
 CUDA miner is excluded from the main workspace and uses
 `crates/apps/ai-pow-miner-cuda/Cargo.lock`.
 
-`crates/tools/nockup/Cargo.lock` is not used by workspace builds; nockup resolves
-through the root lockfile. AWS dependencies resolve from published crates,
+`nockup` resolves through the root lockfile. AWS dependencies resolve from published crates,
 without a local runtime patch.
 
 Cargo and Bazel lockfile writers must run sequentially. After dependency updates,

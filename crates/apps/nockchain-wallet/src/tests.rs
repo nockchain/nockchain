@@ -88,6 +88,27 @@ fn simple_v0_lock(pubkey: SchnorrPubkey) -> v0::Lock {
     }
 }
 
+fn unlocked_v0_name(lock: &v0::Lock, last: u64) -> Name {
+    use nockchain_math::zoon::zset::ZSet;
+    use nockchain_types::tx_engine::v1::hashable::{hash_leaf_atom, hash_leaf_null, hash_pair};
+
+    let keys = ZSet::try_from_items(lock.pubkeys.clone()).expect("fixture legacy lock keys");
+    let nil = hash_leaf_null();
+    let pubkeys = keys.fold_tree(nil.clone(), |key, left, right| {
+        hash_pair(
+            &key.pkh_hash().expect("fixture pubkey hash"),
+            &hash_pair(&left, &right),
+        )
+    });
+    let lock = hash_pair(
+        &hash_leaf_atom(lock.keys_required).expect("threshold"),
+        &pubkeys,
+    );
+    let no_timelock = hash_leaf_atom(1).expect("Hoon false");
+    let first = hash_pair(&nil, &hash_pair(&no_timelock, &hash_pair(&lock, &nil)));
+    Name::new(first, hash(last))
+}
+
 fn note_data_from_raw_entries(entries: Vec<RawNoteDataEntry>) -> NoteData {
     NoteData::new(
         entries
@@ -217,7 +238,12 @@ fn total_seed_gift(spends: &v1::Spends) -> u64 {
 }
 
 fn decode_saved_transaction_spends(effects: &[NounSlab]) -> Result<v1::Spends, NockAppError> {
-    let tx_bytes = effects
+    let bytes = written_file(effects, ".tx")?;
+    decode_transaction_spends_from_bytes(&bytes)
+}
+
+fn written_file(effects: &[NounSlab], suffix: &str) -> Result<Bytes, NockAppError> {
+    effects
         .iter()
         .find_map(|effect| {
             let space = effect.noun_space();
@@ -234,16 +260,14 @@ fn decode_saved_transaction_spends(effects: &[NounSlab]) -> Result<v1::Spends, N
             }
             let write_cell = op_cell.tail().as_cell().ok()?;
             let path = write_cell.head().as_atom().ok()?.into_string().ok()?;
-            if !path.ends_with(".tx") {
+            if !path.ends_with(suffix) {
                 return None;
             }
             Some(Bytes::copy_from_slice(
                 write_cell.tail().as_atom().ok()?.as_ne_bytes(),
             ))
         })
-        .ok_or_else(|| NockAppError::OtherError("missing saved transaction file effect".into()))?;
-
-    decode_transaction_spends_from_bytes(&tx_bytes)
+        .ok_or_else(|| NockAppError::OtherError(format!("missing file effect for {suffix}")))
 }
 
 fn decode_saved_transaction_spends_from_path(
@@ -356,6 +380,20 @@ fn effect_tag(effect: &NounSlab) -> Option<String> {
     let noun = unsafe { effect.root() };
     let cell = noun.in_space(&space).as_cell().ok()?;
     cell.head().as_atom().ok()?.into_string().ok()
+}
+
+fn markdown_in(effects: &[NounSlab], expected: &str) -> bool {
+    effects.iter().any(|effect| {
+        if effect_tag(effect).as_deref() != Some("markdown") {
+            return false;
+        }
+        let space = effect.noun_space();
+        let root = unsafe { effect.root() }.in_space(&space);
+        root.as_cell()
+            .ok()
+            .and_then(|cell| cell.tail().as_atom().ok()?.into_string().ok())
+            .is_some_and(|text| text.contains(expected))
+    })
 }
 
 fn effect_exit_code(effects: &[NounSlab]) -> Option<u64> {
@@ -1756,6 +1794,10 @@ async fn migrate_v0_notes_per_signer_generated_txs_validate_via_send_tx_for_mixe
         .find(|signer| signer.child_index == Some(1) && signer.hardened && signer.version == 0)
         .expect("hardened v0 child signer should exist")
         .clone();
+    let unhardened_lock = simple_v0_lock(unhardened_child.pubkey);
+    let hardened_lock = simple_v0_lock(hardened_child.pubkey);
+    let unhardened_name = unlocked_v0_name(&unhardened_lock, 7_575);
+    let hardened_name = unlocked_v0_name(&hardened_lock, 7_676);
 
     apply_balance_update(
         &mut wallet,
@@ -1764,22 +1806,12 @@ async fn migrate_v0_notes_per_signer_generated_txs_validate_via_send_tx_for_mixe
             1_919,
             vec![
                 (
-                    name(75, 7_575),
-                    note_v0_with_lock(
-                        name(75, 7_575),
-                        1,
-                        25_000,
-                        simple_v0_lock(unhardened_child.pubkey.clone()),
-                    ),
+                    unhardened_name.clone(),
+                    note_v0_with_lock(unhardened_name, 1, 25_000, unhardened_lock),
                 ),
                 (
-                    name(76, 7_676),
-                    note_v0_with_lock(
-                        name(76, 7_676),
-                        1,
-                        25_000,
-                        simple_v0_lock(hardened_child.pubkey.clone()),
-                    ),
+                    hardened_name.clone(),
+                    note_v0_with_lock(hardened_name, 1, 25_000, hardened_lock),
                 ),
             ],
         ),
@@ -1798,6 +1830,11 @@ async fn migrate_v0_notes_per_signer_generated_txs_validate_via_send_tx_for_mixe
     assert_eq!(tx_paths.len(), 2, "expected one tx per child bucket");
 
     for tx_path in tx_paths {
+        let (show, _) = Wallet::show_tx(tx_path)?;
+        let shown = wallet.app.poke(SystemWire.to_wire(), show).await?;
+        assert_eq!(effect_exit_code(&shown), Some(0));
+        assert!(markdown_in(&shown, "Number of Signers on Every Input: 1"));
+
         let (noun, _) = Wallet::send_tx(tx_path)?;
         let wire = WalletWire::Command(Commands::SendTx {
             transaction: tx_path.to_string(),
@@ -3311,9 +3348,9 @@ mod security_regressions {
     use nockchain_types::tx_engine::v1;
     use nockchain_types::tx_engine::v1::tx::{
         InputMetadata, Lock, LockMerkleProof, LockMetadata, LockPrimitive, MerkleProof,
-        OutputLockMap, Pkh, PkhSignature, Seeds, Spend, Spend1, SpendCondition, SpendConditionMap,
-        Spends, Transaction, TransactionMetadata, TransactionV1, VersionedLockMetadata, Witness,
-        WitnessData, WitnessMap,
+        OutputLockMap, Pkh, PkhSignature, Seed, Seeds, SignatureMap, Spend, Spend0, Spend1,
+        SpendCondition, SpendConditionMap, Spends, Transaction, TransactionMetadata, TransactionV1,
+        VersionedLockMetadata, Witness, WitnessData, WitnessMap,
     };
     use nockvm::noun::NounAllocator;
     use noun_serde::NounEncode;
@@ -3323,6 +3360,25 @@ mod security_regressions {
 
     fn make_spend_condition(m: u64, pkhs: Vec<Hash>) -> SpendCondition {
         SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(m, pkhs))])
+    }
+
+    fn lock_output(lock: Lock) -> (Seed, (Hash, LockMetadata)) {
+        let lock_root = lock.hash().expect("lock root");
+        let first = FirstName::from_lock_root(&lock_root)
+            .expect("output first-name")
+            .into_hash();
+        let seed = Seed {
+            output_source: None,
+            lock_root,
+            note_data: NoteData::new(vec![NoteDataEntry::lock(lock.clone())]),
+            gift: Nicks(2_000),
+            parent_hash: hash(567),
+        };
+        let metadata = LockMetadata::Versioned(VersionedLockMetadata::Lock {
+            lock,
+            include_data: true,
+        });
+        (seed, (first, metadata))
     }
 
     fn make_v1_spend(sc: &SpendCondition) -> (Name, Spend, Witness) {
@@ -3388,27 +3444,26 @@ mod security_regressions {
     fn show_tx_rejects_mismatched_output_lock_metadata() {
         let dir = TempDir::new().expect("tempdir");
         let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
-        let (note_name, spend, witness) = make_v1_spend(&multisig_sc);
-
-        let attacker_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(777)]));
-        let attacker_first = FirstName::from_lock_root(&attacker_lock.hash().expect("hash"))
-            .expect("first")
-            .into_hash();
-        let victim_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(888)]));
+        let (note_name, Spend::Witness(mut spend), witness) = make_v1_spend(&multisig_sc) else {
+            unreachable!("expected v1 spend");
+        };
+        let (seed, (first, _)) = lock_output(simple_pkh_lock(hash(777)));
+        spend.seeds = Seeds(vec![seed]);
+        let different_lock = simple_pkh_lock(hash(888));
 
         let tx = Transaction::V1(TransactionV1 {
             name: "spoofed-output-meta".to_string(),
-            spends: Spends(vec![(note_name.clone(), spend)]),
+            spends: Spends(vec![(note_name.clone(), Spend::Witness(spend))]),
             metadata: TransactionMetadata {
                 inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
                     note_name.clone(),
                     multisig_sc,
                 )])),
                 outputs: OutputLockMap(vec![(
-                    attacker_first,
+                    first,
                     LockMetadata::Versioned(VersionedLockMetadata::Lock {
-                        lock: victim_lock,
-                        include_data: false,
+                        lock: different_lock,
+                        include_data: true,
                     }),
                 )]),
             },
@@ -3418,7 +3473,7 @@ mod security_regressions {
 
         let result = Wallet::show_tx(&path);
         assert!(
-            result.is_err(),
+            matches!(result, Err(err) if err.to_string().contains("Output metadata")),
             "show_tx must reject outputs.metadata entries that do not hash to the output first-name"
         );
     }
@@ -3505,27 +3560,21 @@ mod security_regressions {
     fn show_tx_and_sign_multisig_tx_accept_valid_consistent_multisig_transaction() {
         let dir = TempDir::new().expect("tempdir");
         let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
-        let (note_name, spend, witness) = make_v1_spend(&multisig_sc);
-        let recipient_lock = Lock::SpendCondition(make_spend_condition(1, vec![hash(555)]));
-        let recipient_first = FirstName::from_lock_root(&recipient_lock.hash().expect("hash"))
-            .expect("first")
-            .into_hash();
+        let (note_name, Spend::Witness(mut spend), witness) = make_v1_spend(&multisig_sc) else {
+            unreachable!("expected v1 spend");
+        };
+        let (seed, recipient) = lock_output(simple_pkh_lock(hash(555)));
+        spend.seeds = Seeds(vec![seed]);
 
         let tx = Transaction::V1(TransactionV1 {
             name: "valid-multisig-payment".to_string(),
-            spends: Spends(vec![(note_name.clone(), spend)]),
+            spends: Spends(vec![(note_name.clone(), Spend::Witness(spend))]),
             metadata: TransactionMetadata {
                 inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
                     note_name.clone(),
                     multisig_sc,
                 )])),
-                outputs: OutputLockMap(vec![(
-                    recipient_first,
-                    LockMetadata::Versioned(VersionedLockMetadata::Lock {
-                        lock: recipient_lock,
-                        include_data: true,
-                    }),
-                )]),
+                outputs: OutputLockMap(vec![recipient]),
             },
             witness_data: WitnessData::Witnesses(WitnessMap(vec![(note_name, witness)])),
         });
@@ -3533,6 +3582,316 @@ mod security_regressions {
 
         assert!(Wallet::show_tx(&path).is_ok());
         assert!(Wallet::sign_multisig_tx(&path, Some("0:false")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn wallet_transaction_create_show_cosign_send_merged_outputs() -> Result<(), NockAppError>
+    {
+        init_tracing();
+        let (mut wallet, dir) = boot_test_wallet().await?;
+        let phrase = "route run sing warrior light swamp clog flower agent ugly wasp fresh tube snow motion salt salon village raccoon chair demise neutral school confirm";
+        import_seed_phrase(&mut wallet, phrase, 1).await?;
+        wallet.set_fakenet().await?;
+        let master = peek_master_signing_key(&mut wallet).await?;
+        let child = Hash::from_base58(&derive_child_address(&mut wallet, 0, false).await?)
+            .expect("v1 child address");
+        let sc = make_spend_condition(2, vec![master, child]);
+        let input_name = Name::new(
+            sc.first_name().expect("input first-name").into_hash(),
+            hash(28),
+        );
+        // The bridge's minimum event is 100,000 whole nocks. Fund that
+        // deposit plus both ordinary payments, the fee, and change.
+        let deposit_amount = nocks_to_nicks(100_000).expect("bridge minimum fits in nicks");
+        let note = note_v1_with_lock(
+            input_name.clone(),
+            1,
+            deposit_amount + 250_000,
+            Lock::SpendCondition(sc),
+        );
+        apply_balance_update(
+            &mut wallet,
+            balance_page(50, 925, vec![(input_name.clone(), note)]),
+        )
+        .await?;
+
+        // The two ordinary payment specs resolve to one root. Only the multisig
+        // spec includes lock note-data when --include-data=false.
+        let recipient = hash(101);
+        let deposit_address = nockchain_types::EthAddress::from([0x11; 20]);
+        let (create, _) = Wallet::create_tx_command_for_tests(
+            format_note_names(&[input_name]),
+            vec![
+                RecipientSpec::P2pkh {
+                    address: recipient.clone(),
+                    amount: 12_000,
+                },
+                RecipientSpec::Multisig {
+                    threshold: 1,
+                    addresses: vec![recipient],
+                    amount: 21_000,
+                },
+                RecipientSpec::BridgeDeposit {
+                    root: hash(102),
+                    evm_address: deposit_address,
+                    amount: deposit_amount,
+                },
+            ],
+            30_000,
+            false,
+            None,
+            Vec::new(),
+            false,
+            false,
+            NoteSelectionStrategyCli::Ascending,
+        )?;
+        let effects = wallet.app.poke(SystemWire.to_wire(), create).await?;
+        let bytes = written_file(&effects, ".tx")?;
+        let path = dir.path().join("partial.tx");
+        fs::write(&path, &bytes).map_err(NockAppError::IoError)?;
+        let path = path.to_str().expect("UTF-8 temp path");
+        let (show, _) = Wallet::show_tx(path)?;
+        let shown = wallet.app.poke(SystemWire.to_wire(), show).await?;
+        assert_eq!(effect_exit_code(&shown), Some(0));
+        assert!(markdown_in(&shown, "Number of Signers on Every Input: 1"));
+        assert!(markdown_in(&shown, "Bridge Deposit:"));
+
+        let (sign, _) = Wallet::sign_multisig_tx(path, Some("0:false"))?;
+        let signed = wallet.app.poke(SystemWire.to_wire(), sign).await?;
+        assert_eq!(
+            effect_exit_code(&signed),
+            Some(0),
+            "co-sign failed: {:?}",
+            signed
+                .iter()
+                .filter_map(|effect| Wallet::markdown_text_from_effect(effect).ok().flatten())
+                .collect::<Vec<_>>(),
+        );
+        assert!(markdown_in(&signed, "Number of Signers on Every Input: 2"));
+        let signed_path = dir.path().join("signed.tx");
+        fs::write(&signed_path, written_file(&signed, ".tx")?).map_err(NockAppError::IoError)?;
+        let (send, _) = Wallet::send_tx(signed_path.to_str().expect("UTF-8 temp path"))?;
+        let sent = wallet.app.poke(SystemWire.to_wire(), send).await?;
+        assert_eq!(
+            effect_exit_code(&sent),
+            Some(0),
+            "send failed: {:?}",
+            sent.iter()
+                .filter_map(|effect| Wallet::markdown_text_from_effect(effect).ok().flatten())
+                .collect::<Vec<_>>(),
+        );
+        assert!(sent
+            .iter()
+            .any(|effect| effect_tag(effect).as_deref() == Some("nockchain-grpc")));
+
+        let mut slab: NounSlab = NounSlab::new();
+        let noun = slab.cue_into(bytes)?;
+        let Transaction::V1(mut draft) = Transaction::from_noun(&noun, &slab.noun_space())?;
+        let deposit = draft
+            .metadata
+            .outputs
+            .0
+            .iter_mut()
+            .find_map(|(_, meta)| match meta {
+                LockMetadata::Versioned(VersionedLockMetadata::BridgeDeposit { addr, .. }) => {
+                    Some(addr)
+                }
+                _ => None,
+            })
+            .expect("created deposit metadata");
+        *deposit = nockchain_types::EthAddress::from([0x22; 20]);
+        let draft = Transaction::V1(draft);
+        let path = write_tx_file(&dir, "edited-deposit.tx", &draft);
+        for result in [
+            Wallet::show_tx(&path),
+            Wallet::sign_multisig_tx(&path, Some("0:false")),
+            Wallet::send_tx(&path),
+        ] {
+            assert!(matches!(result, Err(err) if err.to_string().contains("Output metadata")));
+        }
+
+        // A direct wallet poke must enforce the same boundary without the CLI.
+        for command in ["show-tx", "sign-multisig-tx", "send-tx"] {
+            let mut slab: NounSlab = NounSlab::new();
+            let noun = draft.to_noun(&mut slab);
+            let args = [noun, SIG];
+            let count = if command == "sign-multisig-tx" { 2 } else { 1 };
+            let (poke, _) = Wallet::wallet(command, &args[..count], Operation::Poke, &mut slab)?;
+            let effects = wallet.app.poke(SystemWire.to_wire(), poke).await?;
+            assert_eq!(effect_exit_code(&effects), Some(1));
+            assert!(markdown_in(&effects, "Output metadata does not match"));
+            assert!(effects.iter().all(|effect| !matches!(
+                effect_tag(effect).as_deref(),
+                Some("file" | "nockchain-grpc")
+            )));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wallet_transaction_shows_legacy_partial_multisig() -> Result<(), NockAppError> {
+        use nockchain_types::tx_engine::common::SchnorrSignature;
+        use nockchain_types::tx_engine::v1::signatures::SigHashable;
+
+        init_tracing();
+        let (mut wallet, dir) = boot_test_wallet().await?;
+        let phrase = "route run sing warrior light swamp clog flower agent ugly wasp fresh tube snow motion salt salon village raccoon chair demise neutral school confirm";
+        import_seed_phrase(&mut wallet, phrase, 0).await?;
+        derive_child_key(&mut wallet, 0, false).await?;
+        let signers = peek_active_signers(&mut wallet).await?;
+        let master = signers
+            .iter()
+            .find(|signer| signer.child_index.is_none())
+            .expect("master signer");
+        let child = signers
+            .iter()
+            .find(|signer| signer.child_index == Some(0))
+            .expect("child signer");
+        let lock = v0::Lock {
+            keys_required: 2,
+            pubkeys: vec![master.pubkey.clone(), child.pubkey.clone()],
+        };
+        let input = unlocked_v0_name(&lock, 24);
+        let note = note_v0_with_lock(input.clone(), 1, 3_000, lock.clone());
+        apply_balance_update(
+            &mut wallet,
+            balance_page(1, 25, vec![(input.clone(), note)]),
+        )
+        .await?;
+
+        let (seed, output) = lock_output(simple_pkh_lock(hash(34)));
+        let (_, Spend::Witness(mut signing_payload), _) =
+            make_v1_spend(&make_spend_condition(1, vec![hash(35)]))
+        else {
+            unreachable!("expected v1 signing codec");
+        };
+        // Both spend versions sign seeds and fee using the same digest.
+        signing_payload.seeds = Seeds(vec![seed]);
+        let digest = signing_payload
+            .sig_hash_digest()
+            .expect("legacy spend signature digest");
+        let (sign, _) = Wallet::sign_hash(&digest.to_base58(), None, false)?;
+        let effects = wallet.app.poke(SystemWire.to_wire(), sign).await?;
+        let mut slab: NounSlab = NounSlab::new();
+        let sig = slab.cue_into(written_file(&effects, "hash.sig")?)?;
+        let signature = SchnorrSignature::from_noun(&sig, &slab.noun_space())?;
+
+        let spends = Spends(vec![(
+            input.clone(),
+            Spend::Legacy(Spend0 {
+                signature: Signature(Vec::new()),
+                seeds: signing_payload.seeds,
+                fee: signing_payload.fee,
+            }),
+        )])
+        .to_noun(&mut slab);
+        let locks = ZMap::try_from_entries(vec![(input.clone(), lock)])
+            .expect("legacy lock map")
+            .to_noun(&mut slab);
+        let inputs = T(&mut slab, &[D(0), locks]);
+        let output = match output {
+            (
+                first,
+                LockMetadata::Versioned(VersionedLockMetadata::Lock { lock, include_data }),
+            ) => (
+                first,
+                LockMetadata::Legacy(v1::tx::LegacyLockMetadata { lock, include_data }),
+            ),
+            _ => unreachable!("expected lock metadata"),
+        };
+        let outputs = OutputLockMap(vec![output]).to_noun(&mut slab);
+        let metadata = T(&mut slab, &[inputs, outputs]);
+        let witness = WitnessData::Signatures(SignatureMap(vec![(
+            input,
+            Signature(vec![(master.pubkey.clone(), signature)]),
+        )]))
+        .to_noun(&mut slab);
+        let name = make_tas(&mut slab, "legacy-draft").as_noun();
+        let noun = T(&mut slab, &[D(1), name, spends, metadata, witness]);
+        slab.set_root(noun);
+        let path = dir.path().join("legacy-draft.tx");
+        fs::write(&path, slab.jam()).map_err(NockAppError::IoError)?;
+        let (show, _) = Wallet::show_tx(path.to_str().expect("UTF-8 temp path"))?;
+        let shown = wallet.app.poke(SystemWire.to_wire(), show).await?;
+        assert_eq!(effect_exit_code(&shown), Some(0));
+        assert!(markdown_in(&shown, "Number of Signers on Every Input: 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wallet_transaction_fund_authorization_exception_is_exact() -> Result<(), NockAppError>
+    {
+        init_tracing();
+        let (mut wallet, dir) = boot_test_wallet().await?;
+        let fund_name =
+            Hash::from_base58("8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn")
+                .expect("fund note first-name");
+        let participants = [
+            "7pGXggKU1AWk3d3wqX2kpKUatTqT68Cv8SQfGzGRQvJvYnQBvagSSjT",
+            "8Mc1U7kdujhPoEwog1BfNsFDtRp8St8UQCHk84iaLdhP4cX9a2CT1MU",
+            "DAvp9ffoyNTBqAudZN29qc6s8GZfvvvAGvAfEFrqQsCVgSSSkg1SaSm",
+            "9LK7wEcQsmRpEot4qFaV9bwjSE9ZD6tB1kWbgNsFkDa2LEpvBV9WGY3",
+        ]
+        .map(|hash| Hash::from_base58(hash).expect("fund participant"));
+        let fund = make_spend_condition(3, participants.into());
+        let ordinary = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let ordinary_name = ordinary
+            .first_name()
+            .expect("ordinary first-name")
+            .into_hash();
+
+        for (condition, first, expected) in [
+            (&fund, fund_name.clone(), true),
+            (&ordinary, ordinary_name.clone(), true),
+            (&fund, ordinary_name, false),
+            (&ordinary, fund_name, false),
+        ] {
+            let (mut input, Spend::Witness(mut spend), witness) = make_v1_spend(condition) else {
+                unreachable!("expected v1 spend");
+            };
+            input.first = first;
+            let (seed, recipient) = lock_output(simple_pkh_lock(hash(34)));
+            spend.seeds = Seeds(vec![seed]);
+            let tx = Transaction::V1(TransactionV1 {
+                name: "recovery-review".into(),
+                spends: Spends(vec![(input.clone(), Spend::Witness(spend))]),
+                metadata: TransactionMetadata {
+                    inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                        input.clone(),
+                        condition.clone(),
+                    )])),
+                    outputs: OutputLockMap(vec![recipient]),
+                },
+                witness_data: WitnessData::Witnesses(WitnessMap(vec![(input, witness)])),
+            });
+            let path = write_tx_file(&dir, "recovery-review.tx", &tx);
+            assert_eq!(Wallet::show_tx(&path).is_ok(), expected);
+
+            let mut slab: NounSlab = NounSlab::new();
+            let noun = tx.to_noun(&mut slab);
+            let (poke, _) = Wallet::wallet("show-tx", &[noun], Operation::Poke, &mut slab)?;
+            let effects = wallet.app.poke(SystemWire.to_wire(), poke).await?;
+            assert_eq!(effect_exit_code(&effects), Some(u64::from(!expected)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_transaction_file_size_limit_applies_to_all_commands() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("oversize.tx");
+        fs::File::create(&path)
+            .expect("fixture file")
+            .set_len(crate::tx_file::MAX_FILE_BYTES as u64 + 1)
+            .expect("oversize fixture");
+        let path = path.to_str().expect("UTF-8 temp path");
+        for result in [
+            Wallet::show_tx(path),
+            Wallet::sign_multisig_tx(path, None),
+            Wallet::send_tx(path),
+        ] {
+            assert!(matches!(result, Err(err) if err.to_string().contains("file exceeds")));
+        }
     }
 
     #[test]

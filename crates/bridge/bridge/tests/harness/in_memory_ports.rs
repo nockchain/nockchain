@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bridge::core::ports::{BaseSourcePort, KernelStatePort, NockSourcePort, NockTipInfo};
 use bridge::deposit::base::DepositSubmissionResult;
-use bridge::deposit::ports::BaseContractPort;
+use bridge::deposit::ports::{BaseContractPort, DepositReconciliation, DepositSettlementCandidate};
 use bridge::deposit::types::DepositSubmission;
 use bridge::shared::errors::BridgeError;
 use bridge::shared::runtime::{BaseBlockBatch, ChainEvent, EventId, NockBlockEvent};
@@ -44,6 +44,15 @@ impl BaseContractPort for InMemoryBaseContract {
 
     async fn is_deposit_processed(&self, tx_id: &Tip5Hash) -> Result<bool, BridgeError> {
         Ok(self.processed.lock().await.iter().any(|seen| seen == tx_id))
+    }
+
+    async fn reconcile_deposits(
+        &self,
+        _candidates: &[DepositSettlementCandidate],
+    ) -> Result<DepositReconciliation, BridgeError> {
+        Err(BridgeError::BaseBridgeQuery(
+            "No receipts scripted for fixture".into(),
+        ))
     }
 }
 

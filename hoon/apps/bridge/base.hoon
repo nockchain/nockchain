@@ -154,7 +154,10 @@
     ?~  txs  ret
     =.  ret
       ?-    +<.i.txs
-          %bridge-node-updated  !!  ::  TODO: one day
+          %bridge-node-updated
+        ~>  %slog.[0 leaf+"bridge: ignoring unsupported %bridge-node-updated event"]
+        ret
+      ::
           %deposit-processed
         :-  withdrawals.ret
         ::  convert base-event-id to blist for z-map compatibility

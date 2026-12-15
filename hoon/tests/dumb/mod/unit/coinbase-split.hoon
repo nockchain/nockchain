@@ -289,4 +289,32 @@
 ++  test-fund-multisig-lock-binds-protocol-fund-address  ^-  tang
   (expect-eq !>(protocol-fund-address:t) !>((hash:lock:t fund-multisig-lock:t)))
 ::
+::  +test-split-post-cap-zero-emission-with-fees: post-tail-end emission=0
+::    with positive fees must omit the protocol-fund-address entry so the
+::    resulting coinbase passes ++based and ++check-fund-split.
+++  test-split-post-cap-zero-emission-with-fees  ^-  tang
+  =/  miner-shares  default-keys-1-share-v1:h
+  =/  cb=coinbase-split:v1:t
+    (new-with-fund-share:v1:coinbase-split:t 0 100 miner-shares)
+  =/  miner-pkh=hash:t
+    (snag 0 ~(tap z-in ~(key z-by miner-shares)))
+  ;:  weld
+    (expect-eq !>(%.y) !>((based:v1:coinbase-split:t cb)))
+    (expect-eq !>(`(unit coins:t)`~) !>((~(get z-by cb) protocol-fund-address:t)))
+    (expect-eq !>(`(unit coins:t)`[~ 100]) !>((~(get z-by cb) miner-pkh)))
+    (expect-eq !>(1) !>(~(wyt z-by cb)))
+  ==
+::
+::  +test-split-post-cap-zero-emission-zero-fees: post-tail-end emission=0
+::    and fees=0 must emit the canonical empty coinbase rather than zero-coin
+::    entries rejected by ++based.
+++  test-split-post-cap-zero-emission-zero-fees  ^-  tang
+  =/  miner-shares  default-keys-1-share-v1:h
+  =/  cb=coinbase-split:v1:t
+    (new-with-fund-share:v1:coinbase-split:t 0 0 miner-shares)
+  ;:  weld
+    (expect-eq !>(%.y) !>((based:v1:coinbase-split:t cb)))
+    (expect-eq !>(0) !>(~(wyt z-by cb)))
+  ==
+::
 --

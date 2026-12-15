@@ -757,7 +757,9 @@ impl<B: BaseContractPort> SigningTickContext<B> {
             .ports
             .deposit_log
             .records_from_nonce(
-                next_nonce, self.config.policy.pipeline_depth, &self.config.nonce_epoch,
+                next_nonce,
+                self.config.policy.effective_pipeline_depth(),
+                &self.config.nonce_epoch,
             )
             .await
         {
@@ -943,7 +945,7 @@ pub async fn run_signing_cursor_loop_with_policy<B: BaseContractPort>(
     info!(
         target: "bridge.cursor",
         poll_interval_secs=policy.poll_interval.as_secs(),
-        pipeline_depth=policy.pipeline_depth,
+        pipeline_depth=policy.effective_pipeline_depth(),
         regossip_interval_secs=policy.regossip_interval.as_secs(),
         "starting signing cursor loop"
     );

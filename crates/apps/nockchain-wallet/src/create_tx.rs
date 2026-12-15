@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use nockapp::Bytes;
 use nockchain_math::noun_ext::NounMathExtHandle;
-use nockchain_math::zoon::zmap::ZMap;
-use nockchain_types::tx_engine::common::Signature;
 use nockvm::noun::NounSpace;
 use wallet_tx_builder::types::{CandidateNote, CreateTxPlanningMode, PlanResult};
 use wallet_tx_builder::FundMaturity;
@@ -491,14 +490,8 @@ impl PreparedMigrateV0Notes {
 
         let mut assigned = BTreeMap::<usize, String>::new();
         for tx_path in tx_paths {
-            let spends = Wallet::decode_transaction_spends_from_path(&tx_path)?;
-            let tx_name_key = Self::normalized_name_key(
-                &spends
-                    .0
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>(),
-            );
+            let names = tx_file::read_spend_names(&tx_path)?;
+            let tx_name_key = Self::normalized_name_key(&names);
             let Some(summary_index) = expected_by_name_set.get(&tx_name_key).copied() else {
                 return Err(NockAppError::OtherError(format!(
                     "migrate-v0-notes could not match saved transaction '{}' to any planned signer batch",
@@ -1195,110 +1188,6 @@ impl Wallet {
                 Some(previous) => previous != metadata,
                 None => true,
             })
-    }
-
-    fn decode_transaction_spends_from_bytes(tx_bytes: &[u8]) -> Result<v1::Spends, NockAppError> {
-        let mut slab: NounSlab = NounSlab::new();
-        let transaction_noun = slab.cue_into(Bytes::copy_from_slice(tx_bytes))?;
-        let space = slab.noun_space();
-        let transaction_cell = transaction_noun.in_space(&space).as_cell().map_err(|err| {
-            NockAppError::OtherError(format!("transaction jam root not a cell: {err}"))
-        })?;
-        let version = <u64 as NounDecode>::from_noun(&transaction_cell.head().noun(), &space)
-            .map_err(|err| {
-                NockAppError::OtherError(format!("transaction version did not decode: {err}"))
-            })?;
-        if version != 1 {
-            return Err(NockAppError::OtherError(format!(
-                "expected saved transaction version 1, got {version}"
-            )));
-        }
-        let name_and_rest = transaction_cell.tail().as_cell().map_err(|err| {
-            NockAppError::OtherError(format!("transaction jam missing name/rest cell: {err}"))
-        })?;
-        let spends_and_rest = name_and_rest.tail().as_cell().map_err(|err| {
-            NockAppError::OtherError(format!("transaction jam missing spends/rest cell: {err}"))
-        })?;
-        let mut spends =
-            v1::Spends::from_noun(&spends_and_rest.head().noun(), &space).map_err(|err| {
-                NockAppError::OtherError(format!("saved transaction spends did not decode: {err}"))
-            })?;
-        let display_and_witness = spends_and_rest.tail().as_cell().map_err(|err| {
-            NockAppError::OtherError(format!(
-                "transaction jam missing display/witness-data cell: {err}"
-            ))
-        })?;
-        let witness_data = display_and_witness.tail();
-        let witness_cell = witness_data.as_cell().map_err(|err| {
-            NockAppError::OtherError(format!("transaction jam witness-data not a cell: {err}"))
-        })?;
-        let witness_tag = <u64 as NounDecode>::from_noun(&witness_cell.head().noun(), &space)
-            .map_err(|err| {
-                NockAppError::OtherError(format!("witness-data tag did not decode: {err}"))
-            })?;
-        match witness_tag {
-            0 => {
-                let signatures =
-                    ZMap::<Name, Signature>::from_noun(&witness_cell.tail().noun(), &space)
-                        .map_err(|err| {
-                            NockAppError::OtherError(format!(
-                                "legacy witness-data signature map did not decode: {err}"
-                            ))
-                        })?;
-                for (name, signature) in signatures.into_entries() {
-                    let Some((_, v1::Spend::Legacy(spend0))) = spends
-                        .0
-                        .iter_mut()
-                        .find(|(candidate, _)| *candidate == name)
-                    else {
-                        return Err(NockAppError::OtherError(format!(
-                            "legacy witness-data referenced unknown spend {} / {}",
-                            name.first.to_base58(),
-                            name.last.to_base58()
-                        )));
-                    };
-                    spend0.signature = signature;
-                }
-            }
-            1 => {
-                let witnesses =
-                    ZMap::<Name, v1::Witness>::from_noun(&witness_cell.tail().noun(), &space)
-                        .map_err(|err| {
-                            NockAppError::OtherError(format!(
-                                "v1 witness-data map did not decode: {err}"
-                            ))
-                        })?;
-                for (name, witness) in witnesses.into_entries() {
-                    let Some((_, v1::Spend::Witness(spend1))) = spends
-                        .0
-                        .iter_mut()
-                        .find(|(candidate, _)| *candidate == name)
-                    else {
-                        return Err(NockAppError::OtherError(format!(
-                            "witness-data referenced unknown spend {} / {}",
-                            name.first.to_base58(),
-                            name.last.to_base58()
-                        )));
-                    };
-                    spend1.witness = witness;
-                }
-            }
-            other => {
-                return Err(NockAppError::OtherError(format!(
-                    "unsupported witness-data tag {other}"
-                )));
-            }
-        }
-        Ok(spends)
-    }
-
-    fn decode_transaction_spends_from_path(
-        transaction_path: &str,
-    ) -> Result<v1::Spends, NockAppError> {
-        let tx_bytes = std::fs::read(transaction_path).map_err(|err| {
-            NockAppError::OtherError(format!("failed to read transaction file: {err}"))
-        })?;
-        Self::decode_transaction_spends_from_bytes(&tx_bytes)
     }
 
     #[cfg(test)]
@@ -2098,7 +1987,7 @@ impl Wallet {
 
         let fee_noun = D(request.fee);
         let order_noun = request.recipients.to_noun(slab);
-        let sign_key_noun = Wallet::encode_sign_keys(slab, request.sign_keys.clone());
+        let sign_key_noun = Wallet::encode_sign_keys(slab, &request.sign_keys);
 
         let refund_noun = if let Some(refund) = request.refund_pkh.as_ref() {
             let refund_hash = Hash::from_base58(refund).map_err(|err| {
@@ -2196,15 +2085,6 @@ impl Wallet {
             note_selection,
             multisig: None,
         })
-    }
-
-    /// Encodes optional sign-key tuples for wallet kernel create-tx commands.
-    fn encode_sign_keys(slab: &mut NounSlab, keys: Vec<(u64, bool)>) -> Noun {
-        if keys.is_empty() {
-            SIG
-        } else {
-            Some(keys).to_noun(slab)
-        }
     }
 
     /// Builds one `update-balance-grpc` poke from a fully assembled balance snapshot.
@@ -2429,7 +2309,13 @@ impl Wallet {
                         ))
                     })?;
 
-                let balance = slab.cue_into(response.as_bytes()?)?;
+                let mut cue_nodes = 8 << 20;
+                let balance = slab.cue_into_with_node_and_logical_budget(
+                    response.as_ref(),
+                    &mut cue_nodes,
+                    2_048,
+                    8 << 20,
+                )?;
                 let space = slab.noun_space();
                 let payload: Option<Option<v1::BalanceUpdate>> =
                     <Option<Option<v1::BalanceUpdate>>>::from_noun(&balance, &space)?;
@@ -2454,7 +2340,13 @@ impl Wallet {
                     ))
                 })?;
 
-                let balance = slab.cue_into(response.as_bytes()?)?;
+                let mut cue_nodes = 8 << 20;
+                let balance = slab.cue_into_with_node_and_logical_budget(
+                    response.as_ref(),
+                    &mut cue_nodes,
+                    2_048,
+                    8 << 20,
+                )?;
                 let space = slab.noun_space();
                 let payload: Option<Option<v1::BalanceUpdate>> =
                     <Option<Option<v1::BalanceUpdate>>>::from_noun(&balance, &space)?;

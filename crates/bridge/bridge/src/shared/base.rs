@@ -381,6 +381,10 @@ impl BaseBridge {
         self.contracts.inbox_contract_address
     }
 
+    pub(crate) fn deposit_confirmation_depth(&self) -> u64 {
+        self.config.confirmation_depth
+    }
+
     pub(crate) fn default_signer_address(&self) -> Address {
         NetworkWallet::<Optimism>::default_signer_address(&self.deps.wallet)
     }

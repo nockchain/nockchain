@@ -3,7 +3,9 @@ use nockchain_math::belt::Belt as DBelt;
 use nockchain_math::crypto::cheetah::{CheetahPoint as DCheetahPoint, F6lt as DF6lt};
 use nockchain_types::tx_engine::v0;
 
-use crate::common::{ConversionError, RPCErrorStatus, Required};
+use crate::common::{
+    require_based, ConversionError, RPCErrorStatus, Required, TransactionBudget, TransactionLimits,
+};
 use crate::pb::common::v1::{
     time_lock_intent, BalanceEntry, Belt, BlockHeight, BlockHeightDelta, CheetahPoint, EightBelt,
     ErrorStatus, Hash, Input as PbInput, Lock, Name, NamedInput as PbNamedInput, Nicks, Note,
@@ -30,6 +32,17 @@ impl From<Belt> for DBelt {
     }
 }
 
+fn checked_belt(belt: Belt, field: &'static str) -> Result<DBelt, ConversionError> {
+    require_based(belt.value, field)?;
+    Ok(belt.into())
+}
+
+pub(crate) fn checked_seed_gift(gift: Nicks) -> Result<v0::Nicks, ConversionError> {
+    // A seed is itself a z-set key; its atoms participate in Tip5 ordering.
+    require_based(gift.value, "Seed.gift")?;
+    Ok(gift.into())
+}
+
 impl From<[DBelt; 8]> for EightBelt {
     fn from(belts: [DBelt; 8]) -> Self {
         EightBelt {
@@ -50,14 +63,14 @@ impl TryFrom<EightBelt> for [DBelt; 8] {
 
     fn try_from(value: EightBelt) -> Result<Self, Self::Error> {
         Ok([
-            value.belt_1.required("EightBelt", "belt_1")?.into(),
-            value.belt_2.required("EightBelt", "belt_2")?.into(),
-            value.belt_3.required("EightBelt", "belt_3")?.into(),
-            value.belt_4.required("EightBelt", "belt_4")?.into(),
-            value.belt_5.required("EightBelt", "belt_5")?.into(),
-            value.belt_6.required("EightBelt", "belt_6")?.into(),
-            value.belt_7.required("EightBelt", "belt_7")?.into(),
-            value.belt_8.required("EightBelt", "belt_8")?.into(),
+            checked_belt(value.belt_1.required("EightBelt", "belt_1")?, "EightBelt")?,
+            checked_belt(value.belt_2.required("EightBelt", "belt_2")?, "EightBelt")?,
+            checked_belt(value.belt_3.required("EightBelt", "belt_3")?, "EightBelt")?,
+            checked_belt(value.belt_4.required("EightBelt", "belt_4")?, "EightBelt")?,
+            checked_belt(value.belt_5.required("EightBelt", "belt_5")?, "EightBelt")?,
+            checked_belt(value.belt_6.required("EightBelt", "belt_6")?, "EightBelt")?,
+            checked_belt(value.belt_7.required("EightBelt", "belt_7")?, "EightBelt")?,
+            checked_belt(value.belt_8.required("EightBelt", "belt_8")?, "EightBelt")?,
         ])
     }
 }
@@ -79,12 +92,12 @@ impl TryFrom<crate::pb::common::v1::SixBelt> for DF6lt {
     type Error = ConversionError;
     fn try_from(v: crate::pb::common::v1::SixBelt) -> Result<Self, Self::Error> {
         Ok(DF6lt([
-            v.belt_1.required("SixBelt", "belt_1")?.into(),
-            v.belt_2.required("SixBelt", "belt_2")?.into(),
-            v.belt_3.required("SixBelt", "belt_3")?.into(),
-            v.belt_4.required("SixBelt", "belt_4")?.into(),
-            v.belt_5.required("SixBelt", "belt_5")?.into(),
-            v.belt_6.required("SixBelt", "belt_6")?.into(),
+            checked_belt(v.belt_1.required("SixBelt", "belt_1")?, "SixBelt")?,
+            checked_belt(v.belt_2.required("SixBelt", "belt_2")?, "SixBelt")?,
+            checked_belt(v.belt_3.required("SixBelt", "belt_3")?, "SixBelt")?,
+            checked_belt(v.belt_4.required("SixBelt", "belt_4")?, "SixBelt")?,
+            checked_belt(v.belt_5.required("SixBelt", "belt_5")?, "SixBelt")?,
+            checked_belt(v.belt_6.required("SixBelt", "belt_6")?, "SixBelt")?,
         ]))
     }
 }
@@ -229,11 +242,11 @@ impl TryFrom<Hash> for v0::Hash {
     type Error = ConversionError;
     fn try_from(h: Hash) -> Result<Self, Self::Error> {
         Ok(v0::Hash([
-            h.belt_1.required("Hash", "belt_1")?.into(),
-            h.belt_2.required("Hash", "belt_2")?.into(),
-            h.belt_3.required("Hash", "belt_3")?.into(),
-            h.belt_4.required("Hash", "belt_4")?.into(),
-            h.belt_5.required("Hash", "belt_5")?.into(),
+            checked_belt(h.belt_1.required("Hash", "belt_1")?, "Hash")?,
+            checked_belt(h.belt_2.required("Hash", "belt_2")?, "Hash")?,
+            checked_belt(h.belt_3.required("Hash", "belt_3")?, "Hash")?,
+            checked_belt(h.belt_4.required("Hash", "belt_4")?, "Hash")?,
+            checked_belt(h.belt_5.required("Hash", "belt_5")?, "Hash")?,
         ]))
     }
 }
@@ -342,7 +355,21 @@ impl TryFrom<PbSeed> for v0::Seed {
             .transpose()?
             .flatten();
 
-        let gift: v0::Nicks = seed.gift.required("Seed", "gift")?.into();
+        if let Some(intent) = &timelock_intent {
+            for height in [&intent.absolute.min, &intent.absolute.max]
+                .into_iter()
+                .flatten()
+            {
+                require_based(height.0 .0, "Seed.timelock_intent.absolute")?;
+            }
+            for delta in [&intent.relative.min, &intent.relative.max]
+                .into_iter()
+                .flatten()
+            {
+                require_based(delta.0 .0, "Seed.timelock_intent.relative")?;
+            }
+        }
+        let gift = checked_seed_gift(seed.gift.required("Seed", "gift")?)?;
 
         let parent_hash: v0::Hash = seed
             .parent_hash
@@ -407,6 +434,35 @@ impl From<v0::RawTx> for PbRawTransaction {
             id: Some(Hash::from(tx.id)),
         }
     }
+}
+
+/// Decode the legacy public send body after bounding all repeated fields.
+pub fn decode_raw_transaction(
+    tx: PbRawTransaction,
+    limits: TransactionLimits,
+) -> Result<v0::RawTx, ConversionError> {
+    let mut budget = TransactionBudget::new(limits);
+    budget.collection(tx.named_inputs.len())?;
+    for named in &tx.named_inputs {
+        let Some(input) = &named.input else {
+            continue;
+        };
+        if let Some(lock) = input.note.as_ref().and_then(|note| note.lock.as_ref()) {
+            budget.collection(lock.schnorr_pubkeys.len())?;
+        }
+        if let Some(spend) = &input.spend {
+            if let Some(signature) = &spend.signature {
+                budget.collection(signature.entries.len())?;
+            }
+            budget.collection(spend.seeds.len())?;
+            for seed in &spend.seeds {
+                if let Some(lock) = &seed.recipient {
+                    budget.collection(lock.schnorr_pubkeys.len())?;
+                }
+            }
+        }
+    }
+    tx.try_into()
 }
 
 impl TryFrom<PbRawTransaction> for v0::RawTx {
@@ -497,10 +553,12 @@ impl From<v0::TimelockRangeAbsolute> for TimeLockRangeAbsolute {
 
 impl From<TimeLockRangeAbsolute> for v0::TimelockRangeAbsolute {
     fn from(range: TimeLockRangeAbsolute) -> Self {
-        v0::TimelockRangeAbsolute::new(
-            range.min.map(|v| v.try_into().unwrap()),
-            range.max.map(|v| v.try_into().unwrap()),
-        )
+        // Present zero is [~ 0], not ~. Preserve the noun for existing notes
+        // and transactions rather than normalizing through the range constructor.
+        Self {
+            min: range.min.map(Into::into),
+            max: range.max.map(Into::into),
+        }
     }
 }
 
@@ -515,10 +573,10 @@ impl From<v0::TimelockRangeRelative> for TimeLockRangeRelative {
 
 impl From<TimeLockRangeRelative> for v0::TimelockRangeRelative {
     fn from(range: TimeLockRangeRelative) -> Self {
-        v0::TimelockRangeRelative::new(
-            range.min.map(|v| v.try_into().unwrap()),
-            range.max.map(|v| v.try_into().unwrap()),
-        )
+        Self {
+            min: range.min.map(Into::into),
+            max: range.max.map(Into::into),
+        }
     }
 }
 
@@ -616,9 +674,13 @@ impl From<v0::NoteV0> for Note {
 impl TryFrom<Note> for v0::NoteV0 {
     type Error = ConversionError;
     fn try_from(n: Note) -> Result<Self, Self::Error> {
+        let version = match n.version.required("Note", "version")?.value {
+            version @ 0..=2 => v0::Version::from(version),
+            _ => return Err(ConversionError::Invalid("Note.version")),
+        };
         Ok(v0::NoteV0 {
             head: v0::NoteHead {
-                version: n.version.required("Note", "version")?.into(),
+                version,
                 origin_page: n.origin_page.required("Note", "origin_page")?.into(),
                 timelock: n
                     .timelock
@@ -719,5 +781,43 @@ impl TryFrom<WalletGetBalanceResponse> for v0::BalanceUpdate {
             }
             wallet_get_balance_response::Result::Error(err) => Err(RPCErrorStatus::from(err))?,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timelock_protobuf_retains_explicit_zero_bounds() {
+        let request = TimeLockIntent {
+            value: Some(time_lock_intent::Value::AbsoluteAndRelative(
+                TimeLockRangeAbsoluteAndRelative {
+                    absolute: Some(TimeLockRangeAbsolute {
+                        min: Some(BlockHeight { value: 0 }),
+                        max: None,
+                    }),
+                    relative: Some(TimeLockRangeRelative {
+                        min: None,
+                        max: Some(BlockHeightDelta { value: 0 }),
+                    }),
+                },
+            )),
+        };
+        let decoded = v0::Timelock::try_from(request.clone()).unwrap();
+        assert_eq!(
+            decoded.0,
+            Some(v0::TimelockIntent {
+                absolute: v0::TimelockRangeAbsolute {
+                    min: Some(v0::BlockHeight(DBelt(0))),
+                    max: None,
+                },
+                relative: v0::TimelockRangeRelative {
+                    min: None,
+                    max: Some(v0::BlockHeightDelta(DBelt(0))),
+                },
+            })
+        );
+        assert_eq!(TimeLockIntent::from(decoded), request);
     }
 }

@@ -10,11 +10,11 @@ use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
 use nockvm::noun::NounHandle;
 use noun_serde::NounSerdeDecodeExt;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex};
 use tracing::{debug, info, trace, warn};
 
 use crate::driver::gen2::*;
-use crate::driver::{Libp2pWire, SwarmAction, SwarmActionDispatcher};
+use crate::driver::{Libp2pWire, SwarmActionDispatcher};
 use crate::messages::{block_id_from_page, NockchainFact, FACT_POKE_VERSION};
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{BlockSource, P2PState};
@@ -646,6 +646,7 @@ pub(super) async fn route_ready_response_fact_with_dispatcher(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn route_response_fact(
     peer: PeerId,
     response: NockchainFact,

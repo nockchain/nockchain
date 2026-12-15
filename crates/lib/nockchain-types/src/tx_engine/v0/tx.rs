@@ -1,12 +1,17 @@
+use nockchain_math::belt::based_check;
 use nockchain_math::noun_ext::NounMathExtHandle;
 use nockchain_math::structs::collect_zmap_entries_strict;
 use nockchain_math::zoon::zmap::ZMap;
 use nockchain_math::zoon::zset::ZSet;
-use nockvm::noun::{Noun, NounAllocator, NounSpace};
+use nockvm::noun::{Noun, NounAllocator, NounSpace, D, SIG, T};
 use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 
 use super::note::{Lock, NoteV0, TimelockIntent};
-use crate::tx_engine::common::{Hash, Name, Nicks, Signature, Source, TimelockRangeAbsolute, TxId};
+use crate::tx_engine::common::{
+    Hash, Name, Nicks, SchnorrPubkey, Signature, Source, TimelockRangeAbsolute,
+    TimelockRangeRelative, TxId,
+};
+use crate::tx_engine::v1::tx::{build_cached_zmap, build_cached_zset, V1NounEncodeError};
 
 //  +$  form
 //    $:  id=tx-id  :: hash of +.raw-tx
@@ -97,6 +102,204 @@ pub struct RawTx {
     pub total_fees: Nicks,
 }
 
+fn ensure_v0_u64_based(value: u64, field: &'static str) -> Result<(), V1NounEncodeError> {
+    if based_check(value) {
+        Ok(())
+    } else {
+        Err(V1NounEncodeError::new(format!(
+            "{field} atom is not based: {value}"
+        )))
+    }
+}
+
+fn ensure_v0_nicks_based(nicks: &Nicks, field: &'static str) -> Result<(), V1NounEncodeError> {
+    let value = u64::try_from(nicks.0)
+        .map_err(|_| V1NounEncodeError::new(format!("{field} exceeded u64")))?;
+    ensure_v0_u64_based(value, field)
+}
+
+fn ensure_v0_hash_based(hash: &Hash, field: &'static str) -> Result<(), V1NounEncodeError> {
+    for belt in &hash.0 {
+        ensure_v0_u64_based(belt.0, field)?;
+    }
+    Ok(())
+}
+
+fn ensure_v0_name_based(name: &Name, field: &'static str) -> Result<(), V1NounEncodeError> {
+    ensure_v0_hash_based(&name.first, field)?;
+    ensure_v0_hash_based(&name.last, field)
+}
+
+fn ensure_v0_pubkey_based(
+    pubkey: &SchnorrPubkey,
+    field: &'static str,
+) -> Result<(), V1NounEncodeError> {
+    for belt in pubkey.0.x.0.iter().chain(pubkey.0.y.0.iter()) {
+        ensure_v0_u64_based(belt.0, field)?;
+    }
+    Ok(())
+}
+
+fn ensure_v0_abs_range_based(range: &TimelockRangeAbsolute) -> Result<(), V1NounEncodeError> {
+    if let Some(min) = &range.min {
+        ensure_v0_u64_based((min.0).0, "v0.timelock.absolute.min")?;
+    }
+    if let Some(max) = &range.max {
+        ensure_v0_u64_based((max.0).0, "v0.timelock.absolute.max")?;
+    }
+    Ok(())
+}
+
+fn ensure_v0_rel_range_based(range: &TimelockRangeRelative) -> Result<(), V1NounEncodeError> {
+    if let Some(min) = &range.min {
+        ensure_v0_u64_based((min.0).0, "v0.timelock.relative.min")?;
+    }
+    if let Some(max) = &range.max {
+        ensure_v0_u64_based((max.0).0, "v0.timelock.relative.max")?;
+    }
+    Ok(())
+}
+
+fn ensure_v0_intent_based(intent: &TimelockIntent) -> Result<(), V1NounEncodeError> {
+    ensure_v0_abs_range_based(&intent.absolute)?;
+    ensure_v0_rel_range_based(&intent.relative)
+}
+
+fn try_encode_v0_lock<A: NounAllocator>(
+    allocator: &mut A,
+    lock: &Lock,
+) -> Result<Noun, V1NounEncodeError> {
+    ensure_v0_u64_based(lock.keys_required, "v0.lock.keys_required")?;
+    for pubkey in &lock.pubkeys {
+        ensure_v0_pubkey_based(pubkey, "v0.lock.pubkey")?;
+    }
+    let m = u64::to_noun(&lock.keys_required, allocator);
+    let keys_noun = if lock.pubkeys.is_empty() {
+        SIG
+    } else {
+        let items = lock
+            .pubkeys
+            .iter()
+            .map(|pk| pk.to_noun(allocator))
+            .collect();
+        build_cached_zset(allocator, items, "v0 lock pubkey z-set")?
+    };
+    Ok(T(allocator, &[m, keys_noun]))
+}
+
+fn try_encode_v0_signature<A: NounAllocator>(
+    allocator: &mut A,
+    signature: &Signature,
+) -> Result<Noun, V1NounEncodeError> {
+    for (pubkey, entry) in &signature.0 {
+        ensure_v0_pubkey_based(pubkey, "v0.signature.pubkey")?;
+        for belt in entry.chal.iter().chain(entry.sig.iter()) {
+            ensure_v0_u64_based(belt.0, "v0.signature.sig")?;
+        }
+    }
+    let entries = signature
+        .0
+        .iter()
+        .map(|(pubkey, entry)| (pubkey.to_noun(allocator), entry.to_noun(allocator)))
+        .collect();
+    build_cached_zmap(allocator, entries, "v0 signature z-map")
+}
+
+fn try_encode_v0_note<A: NounAllocator>(
+    allocator: &mut A,
+    note: &NoteV0,
+) -> Result<Noun, V1NounEncodeError> {
+    ensure_v0_u64_based((note.head.origin_page.0).0, "v0.note.origin_page")?;
+    if let Some(intent) = &note.head.timelock.0 {
+        ensure_v0_intent_based(intent)?;
+    }
+    ensure_v0_name_based(&note.tail.name, "v0.note.name")?;
+    ensure_v0_hash_based(&note.tail.source.hash, "v0.note.source.hash")?;
+    ensure_v0_nicks_based(&note.tail.assets, "v0.note.assets")?;
+
+    let version = note.head.version.to_noun(allocator);
+    let origin_page = note.head.origin_page.to_noun(allocator);
+    let timelock = note.head.timelock.to_noun(allocator);
+    let head = T(allocator, &[version, origin_page, timelock]);
+
+    let name = note.tail.name.to_noun(allocator);
+    let lock = try_encode_v0_lock(allocator, &note.tail.lock)?;
+    let source = note.tail.source.to_noun(allocator);
+    let assets = note.tail.assets.to_noun(allocator);
+    let tail = T(allocator, &[name, lock, source, assets]);
+    Ok(T(allocator, &[head, tail]))
+}
+
+fn try_encode_v0_seed<A: NounAllocator>(
+    allocator: &mut A,
+    seed: &Seed,
+) -> Result<Noun, V1NounEncodeError> {
+    if let Some(source) = &seed.output_source {
+        ensure_v0_hash_based(&source.hash, "v0.seed.output_source.hash")?;
+    }
+    if let Some(intent) = &seed.timelock_intent {
+        ensure_v0_intent_based(intent)?;
+    }
+    ensure_v0_nicks_based(&seed.gift, "v0.seed.gift")?;
+    ensure_v0_hash_based(&seed.parent_hash, "v0.seed.parent_hash")?;
+
+    let output_source = seed.output_source.to_noun(allocator);
+    let recipient = try_encode_v0_lock(allocator, &seed.recipient)?;
+    let timelock_intent = seed.timelock_intent.to_noun(allocator);
+    let gift = seed.gift.to_noun(allocator);
+    let parent_hash = seed.parent_hash.to_noun(allocator);
+    Ok(T(
+        allocator,
+        &[output_source, recipient, timelock_intent, gift, parent_hash],
+    ))
+}
+
+impl RawTx {
+    /// Fallibly validate base-field invariants and encode a v0 transaction to a
+    /// noun using cached Tip5 digests without invoking panicking z-tree paths.
+    pub fn try_to_noun<A: NounAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<Noun, V1NounEncodeError> {
+        ensure_v0_hash_based(&self.id, "v0.raw_tx.id")?;
+        ensure_v0_abs_range_based(&self.timelock_range)?;
+        ensure_v0_nicks_based(&self.total_fees, "v0.raw_tx.total_fees")?;
+        for (name, _) in &self.inputs.0 {
+            ensure_v0_name_based(name, "v0.input.name")?;
+        }
+
+        let mut input_entries = Vec::with_capacity(self.inputs.0.len());
+        for (name, input) in &self.inputs.0 {
+            ensure_v0_nicks_based(&input.spend.fee, "v0.spend.fee")?;
+            let name_noun = name.to_noun(allocator);
+            let note_noun = try_encode_v0_note(allocator, &input.note)?;
+            let sig_noun = match &input.spend.signature {
+                None => D(0),
+                Some(sig) => {
+                    let encoded = try_encode_v0_signature(allocator, sig)?;
+                    T(allocator, &[D(0), encoded])
+                }
+            };
+            let mut seed_nouns = Vec::with_capacity(input.spend.seeds.seeds.len());
+            for seed in &input.spend.seeds.seeds {
+                seed_nouns.push(try_encode_v0_seed(allocator, seed)?);
+            }
+            let seeds_noun = build_cached_zset(allocator, seed_nouns, "v0 seeds z-set")?;
+            let fee_noun = input.spend.fee.to_noun(allocator);
+            let inner = T(allocator, &[seeds_noun, fee_noun]);
+            let spend_noun = T(allocator, &[sig_noun, inner]);
+            let input_noun = T(allocator, &[note_noun, spend_noun]);
+            input_entries.push((name_noun, input_noun));
+        }
+
+        let id = self.id.to_noun(allocator);
+        let inputs = build_cached_zmap(allocator, input_entries, "v0 inputs z-map")?;
+        let range = self.timelock_range.to_noun(allocator);
+        let fees = self.total_fees.to_noun(allocator);
+        Ok(T(allocator, &[id, inputs, range, fees]))
+    }
+}
+
 impl NounEncode for RawTx {
     fn to_noun<A: NounAllocator>(&self, stack: &mut A) -> Noun {
         let id = self.id.to_noun(stack);
@@ -159,14 +362,12 @@ impl NounEncode for Seeds {
 
 impl NounDecode for Seeds {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
-        fn traverse(
-            node: &Noun,
-            space: &NounSpace,
-            acc: &mut Vec<Seed>,
-        ) -> Result<(), NounDecodeError> {
+        let mut seeds = Vec::new();
+        let mut stack = vec![*noun];
+        while let Some(node) = stack.pop() {
             if let Ok(atom) = node.in_space(space).as_atom() {
                 if atom.as_u64()? == 0 {
-                    return Ok(());
+                    continue;
                 }
                 return Err(NounDecodeError::ExpectedCell);
             }
@@ -177,21 +378,16 @@ impl NounDecode for Seeds {
                 .map_err(|_| NounDecodeError::Custom("seed node not a cell".into()))?;
             let seed_noun = cell.head().noun();
             let seed = Seed::from_noun(&seed_noun, space)?;
-            acc.push(seed);
+            seeds.push(seed);
 
             let branches = cell
                 .tail()
                 .as_cell()
                 .map_err(|_| NounDecodeError::Custom("seed branches not a cell".into()))?;
-            let left = branches.head().noun();
-            let right = branches.tail().noun();
-            traverse(&left, space, acc)?;
-            traverse(&right, space, acc)?;
-            Ok(())
+            stack.push(branches.tail().noun());
+            stack.push(branches.head().noun());
         }
 
-        let mut seeds = Vec::new();
-        traverse(noun, space, &mut seeds)?;
         Ok(Seeds { seeds })
     }
 }

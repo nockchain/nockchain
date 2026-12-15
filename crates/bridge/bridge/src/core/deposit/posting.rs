@@ -32,7 +32,7 @@ pub struct PostingReadyProposal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostingCandidateDecision {
-    MarkConfirmedOnChain,
+    BehindCursor,
     WaitForEarlierNonce,
     NotMyTurn,
     Submit { is_proposer: bool },
@@ -146,7 +146,7 @@ impl PostingPlanner {
 
     pub fn plan_candidate(input: PostingCandidateDecisionInput) -> PostingCandidateDecision {
         if input.proposal_nonce < input.next_nonce {
-            return PostingCandidateDecision::MarkConfirmedOnChain;
+            return PostingCandidateDecision::BehindCursor;
         }
 
         if input.proposal_nonce > input.next_nonce {
@@ -185,7 +185,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marks_confirmed_when_nonce_is_behind_chain() {
+    fn does_not_schedule_posting_when_nonce_is_behind_cursor() {
         let decision = PostingPlanner::plan_candidate(PostingCandidateDecisionInput {
             proposal_nonce: 4,
             next_nonce: 5,
@@ -196,7 +196,7 @@ mod tests {
             now_secs: 200,
             failover_backoff_secs: 120,
         });
-        assert_eq!(decision, PostingCandidateDecision::MarkConfirmedOnChain);
+        assert_eq!(decision, PostingCandidateDecision::BehindCursor);
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(
             decisions,
             vec![
-                PostingCandidateDecision::MarkConfirmedOnChain,
+                PostingCandidateDecision::BehindCursor,
                 PostingCandidateDecision::WaitForEarlierNonce,
                 PostingCandidateDecision::NotMyTurn,
             ]
@@ -350,7 +350,7 @@ mod tests {
                             nonce: 4,
                             ready_at: Some(100),
                         },
-                        decision: PostingCandidateDecision::MarkConfirmedOnChain
+                        decision: PostingCandidateDecision::BehindCursor,
                     },
                     PostingTickPlannedCandidate {
                         proposal: PostingReadyProposal {

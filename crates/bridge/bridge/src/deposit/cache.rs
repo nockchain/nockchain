@@ -1,14 +1,35 @@
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
 
+use crate::deposit::ports::{ConfirmedDepositReceipt, DepositSettlementCandidate};
 use crate::deposit::types::{DepositId, NockDepositRequestData};
 
 /// Signature threshold for multisig aggregation (3-of-5).
 pub const SIGNATURE_THRESHOLD: usize = 3;
+
+/// Maximum number of deposit proposals retained concurrently in `ProposalCache`.
+pub const MAX_CACHED_PROPOSALS: usize = 4096;
+
+/// Maximum number of unknown deposit IDs tracked in `pending_signatures`.
+pub const MAX_PENDING_DEPOSIT_SIGNATURES: usize = 4096;
+
+/// Maximum number of peer signatures retained per deposit (active or pending).
+pub const MAX_PENDING_SIGNATURES_PER_DEPOSIT: usize = 20;
+
+/// Maximum number of distinct pending proposal hashes retained per signer for an
+/// unknown deposit before evicting that signer's oldest pending entry.
+pub const MAX_PENDING_SIGNATURES_PER_SIGNER_PER_DEPOSIT: usize = 4;
+
+/// Default periodic garbage-collection interval for the deposit proposal cache.
+pub const DEFAULT_PROPOSAL_CACHE_GC_INTERVAL_SECS: u64 = 60;
+
+/// Default retention window (in seconds) for terminal proposals and orphaned pending signatures.
+pub const DEFAULT_PROPOSAL_CACHE_RETENTION_SECS: u64 = 3600;
 
 /// Status of a proposal in the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,7 +38,7 @@ pub enum ProposalStatus {
     Collecting,
     /// Threshold reached, ready to post on-chain
     Ready,
-    /// Currently being posted to Ethereum
+    /// Submitted to Base, awaiting inclusion or exact confirmation.
     Posting,
     /// Successfully confirmed on-chain
     Confirmed,
@@ -59,6 +80,8 @@ pub struct ProposalState {
     pub failed_at: Option<u64>,
     /// Current status of the proposal
     pub status: ProposalStatus,
+    /// Authoritative Base metadata, set only after verifying settlement.
+    pub confirmed_receipt: Option<ConfirmedDepositReceipt>,
 }
 
 impl ProposalState {
@@ -79,6 +102,7 @@ impl ProposalState {
             ready_at: None,
             failed_at: None,
             status: ProposalStatus::Collecting,
+            confirmed_receipt: None,
         }
     }
 
@@ -171,8 +195,10 @@ pub struct ProposalCacheMetricsSnapshot {
 #[derive(Debug, Clone)]
 pub struct ProposalCache {
     inner: Arc<RwLock<HashMap<DepositId, ProposalState>>>,
-    /// Signatures received before we processed the deposit ourselves
-    pending_signatures: Arc<RwLock<HashMap<DepositId, Vec<PendingSignature>>>>,
+    /// Signatures received before we processed the deposit ourselves, paired with a
+    /// monotonic insertion sequence for deterministic oldest-entry eviction.
+    pending_signatures: Arc<RwLock<HashMap<DepositId, (u64, Vec<PendingSignature>)>>>,
+    next_pending_seq: Arc<AtomicU64>,
 }
 
 impl Default for ProposalCache {
@@ -187,6 +213,7 @@ impl ProposalCache {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             pending_signatures: Arc::new(RwLock::new(HashMap::new())),
+            next_pending_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -245,63 +272,232 @@ impl ProposalCache {
             });
         }
 
-        // Get existing entry or create new one if we have proposal data
-        let state = match cache.entry(deposit_id.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                // For new entries, we need proposal data
-                let Some(proposal) = proposal else {
-                    // Peer sent signature for deposit we haven't processed yet
-                    // Queue it for later application
-                    drop(cache); // Release cache lock before acquiring pending lock
-                    let mut pending = self
-                        .pending_signatures
-                        .write()
-                        .map_err(|e| format!("Pending lock poisoned: {}", e))?;
+        if let Some(state) = cache.get_mut(deposit_id) {
+            // Early reject if already confirmed on-chain
+            if state.status == ProposalStatus::Confirmed {
+                return Ok(SignatureAddResult::Stale);
+            }
 
-                    let received_at = SystemTime::now()
+            if sig_data.proposal_hash != state.proposal_hash {
+                metrics.proposal_cache_signature_verify_failed.increment();
+                return Ok(SignatureAddResult::Invalid(
+                    "proposal hash mismatch".to_string(),
+                ));
+            }
+
+            // Verify signature recovers to expected address
+            let recovered = match verify_fn(&state.proposal_hash, &sig_data.signature) {
+                Some(address) => address,
+                None => {
+                    metrics.proposal_cache_signature_verify_failed.increment();
+                    return Ok(SignatureAddResult::Invalid(
+                        "Signature verification failed".to_string(),
+                    ));
+                }
+            };
+
+            if recovered != sig_data.signer_address {
+                metrics
+                    .proposal_cache_signature_address_mismatch
+                    .increment();
+                return Ok(SignatureAddResult::Invalid(format!(
+                    "Signature address mismatch: expected {}, recovered {}",
+                    sig_data.signer_address, recovered
+                )));
+            }
+
+            // Reject conflicting signatures from the same signer without overwriting
+            if sig_data.is_mine {
+                if let Some(existing) = state.my_signature.as_ref() {
+                    if existing.as_slice() == sig_data.signature.as_slice() {
+                        metrics.proposal_cache_signature_duplicate.increment();
+                        return Ok(SignatureAddResult::Duplicate);
+                    }
+                    metrics.proposal_cache_signature_verify_failed.increment();
+                    return Ok(SignatureAddResult::Invalid(
+                        "conflicting signature already stored for local signer".to_string(),
+                    ));
+                }
+                state.my_signature = Some(sig_data.signature);
+            } else if let Some(existing) = state.peer_signatures.get(&sig_data.signer_address) {
+                if existing.as_slice() == sig_data.signature.as_slice() {
+                    metrics.proposal_cache_signature_duplicate.increment();
+                    return Ok(SignatureAddResult::Duplicate);
+                }
+                metrics.proposal_cache_signature_verify_failed.increment();
+                return Ok(SignatureAddResult::Invalid(format!(
+                    "conflicting signature already stored for signer {}",
+                    sig_data.signer_address
+                )));
+            } else {
+                if state.peer_signatures.len() >= MAX_PENDING_SIGNATURES_PER_DEPOSIT {
+                    return Err(format!(
+                        "peer signature limit reached for deposit ({})",
+                        MAX_PENDING_SIGNATURES_PER_DEPOSIT
+                    ));
+                }
+                state
+                    .peer_signatures
+                    .insert(sig_data.signer_address, sig_data.signature);
+            }
+
+            // Check if threshold reached
+            if state.has_threshold() && state.status == ProposalStatus::Collecting {
+                state.status = ProposalStatus::Ready;
+                state.ready_at = Some(
+                    SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
-                        .as_secs();
-
-                    let pending_sig = PendingSignature {
-                        signer_address: sig_data.signer_address,
-                        signature: sig_data.signature,
-                        proposal_hash: sig_data.proposal_hash,
-                        received_at,
-                    };
-
-                    pending
-                        .entry(deposit_id.clone())
-                        .or_insert_with(Vec::new)
-                        .push(pending_sig);
-                    metrics
-                        .proposal_cache_pending_signature_queued_unknown_deposit
-                        .increment();
-
-                    tracing::info!(
-                        target: "bridge.cache",
-                        deposit_id = %hex::encode(deposit_id.to_bytes()),
-                        signer = %sig_data.signer_address,
-                        "Queued signature for unknown deposit - will apply when processed"
-                    );
-                    return Ok(SignatureAddResult::Added);
-                };
-                entry.insert(ProposalState::new(proposal))
+                        .as_secs(),
+                );
+                return Ok(SignatureAddResult::ThresholdReached);
             }
-        };
-
-        // Early reject if already confirmed on-chain
-        if state.status == ProposalStatus::Confirmed {
-            return Ok(SignatureAddResult::Stale);
+            return Ok(SignatureAddResult::Added);
         }
 
-        // Verify signature recovers to expected address
+        let Some(proposal) = proposal else {
+            // Peer sent signature for deposit we haven't processed yet.
+            // Verify signature strictly before queuing and enforce cache bounds.
+            drop(cache);
+
+            let recovered = match verify_fn(&sig_data.proposal_hash, &sig_data.signature) {
+                Some(address) => address,
+                None => {
+                    metrics.proposal_cache_signature_verify_failed.increment();
+                    return Ok(SignatureAddResult::Invalid(
+                        "Signature verification failed".to_string(),
+                    ));
+                }
+            };
+
+            if recovered != sig_data.signer_address {
+                metrics
+                    .proposal_cache_signature_address_mismatch
+                    .increment();
+                return Ok(SignatureAddResult::Invalid(format!(
+                    "Signature address mismatch: expected {}, recovered {}",
+                    sig_data.signer_address, recovered
+                )));
+            }
+
+            let mut pending = self
+                .pending_signatures
+                .write()
+                .map_err(|e| format!("Pending lock poisoned: {}", e))?;
+
+            let received_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            if let Some((_, existing_sigs)) = pending.get_mut(deposit_id) {
+                if let Some(existing) = existing_sigs.iter().find(|entry| {
+                    entry.signer_address == sig_data.signer_address
+                        && entry.proposal_hash == sig_data.proposal_hash
+                }) {
+                    if existing.signature.as_slice() == sig_data.signature.as_slice() {
+                        metrics.proposal_cache_signature_duplicate.increment();
+                        return Ok(SignatureAddResult::Duplicate);
+                    }
+                    metrics.proposal_cache_signature_verify_failed.increment();
+                    return Ok(SignatureAddResult::Invalid(format!(
+                        "conflicting pending signature already stored for signer {}",
+                        sig_data.signer_address
+                    )));
+                }
+                // Allow multiple distinct proposal hashes per signer (bounded by a
+                // per-signer FIFO window) so replayed historical signatures for an
+                // authorized signer cannot lock out that signer's real broadcast.
+                let signer_count = existing_sigs
+                    .iter()
+                    .filter(|entry| entry.signer_address == sig_data.signer_address)
+                    .count();
+                if signer_count >= MAX_PENDING_SIGNATURES_PER_SIGNER_PER_DEPOSIT {
+                    if let Some(oldest_pos) = existing_sigs
+                        .iter()
+                        .position(|entry| entry.signer_address == sig_data.signer_address)
+                    {
+                        existing_sigs.remove(oldest_pos);
+                    }
+                } else if existing_sigs.len() >= MAX_PENDING_SIGNATURES_PER_DEPOSIT {
+                    let mut counts: HashMap<Address, usize> = HashMap::new();
+                    for entry in existing_sigs.iter() {
+                        *counts.entry(entry.signer_address).or_insert(0) += 1;
+                    }
+                    let evict_pos = existing_sigs
+                        .iter()
+                        .position(|entry| {
+                            counts.get(&entry.signer_address).copied().unwrap_or(0) > 1
+                        })
+                        .unwrap_or(0);
+                    existing_sigs.remove(evict_pos);
+                }
+                existing_sigs.push(PendingSignature {
+                    signer_address: sig_data.signer_address,
+                    signature: sig_data.signature,
+                    proposal_hash: sig_data.proposal_hash,
+                    received_at,
+                });
+            } else {
+                if pending.len() >= MAX_PENDING_DEPOSIT_SIGNATURES {
+                    let oldest_deposit_id = pending
+                        .iter()
+                        .min_by_key(|(_, (inserted_seq, sigs))| {
+                            let oldest_ts = sigs
+                                .iter()
+                                .map(|entry| entry.received_at)
+                                .min()
+                                .unwrap_or(u64::MAX);
+                            (oldest_ts, *inserted_seq)
+                        })
+                        .map(|(id, _)| id.clone());
+                    if let Some(evict_id) = oldest_deposit_id {
+                        pending.remove(&evict_id);
+                    }
+                }
+                let seq = self.next_pending_seq.fetch_add(1, Ordering::Relaxed);
+                pending.insert(
+                    deposit_id.clone(),
+                    (
+                        seq,
+                        vec![PendingSignature {
+                            signer_address: sig_data.signer_address,
+                            signature: sig_data.signature,
+                            proposal_hash: sig_data.proposal_hash,
+                            received_at,
+                        }],
+                    ),
+                );
+            }
+
+            metrics
+                .proposal_cache_pending_signature_queued_unknown_deposit
+                .increment();
+
+            tracing::info!(
+                target: "bridge.cache",
+                deposit_id = %hex::encode(deposit_id.to_bytes()),
+                signer = %sig_data.signer_address,
+                "Queued signature for unknown deposit - will apply when processed"
+            );
+            return Ok(SignatureAddResult::Added);
+        };
+
+        let mut state = ProposalState::new(proposal);
+        if sig_data.proposal_hash != state.proposal_hash {
+            metrics.proposal_cache_signature_verify_failed.increment();
+            return Ok(SignatureAddResult::Invalid(
+                "proposal hash mismatch".to_string(),
+            ));
+        }
+
         let recovered = match verify_fn(&state.proposal_hash, &sig_data.signature) {
             Some(address) => address,
             None => {
                 metrics.proposal_cache_signature_verify_failed.increment();
-                return Err("Signature verification failed".to_string());
+                return Ok(SignatureAddResult::Invalid(
+                    "Signature verification failed".to_string(),
+                ));
             }
         };
 
@@ -309,23 +505,31 @@ impl ProposalCache {
             metrics
                 .proposal_cache_signature_address_mismatch
                 .increment();
-            return Err(format!(
+            return Ok(SignatureAddResult::Invalid(format!(
                 "Signature address mismatch: expected {}, recovered {}",
                 sig_data.signer_address, recovered
-            ));
+            )));
         }
 
-        // Check for duplicate
-        if sig_data.is_mine && state.my_signature.is_some() {
-            metrics.proposal_cache_signature_duplicate.increment();
-            return Ok(SignatureAddResult::Duplicate);
-        }
-        if !sig_data.is_mine && state.peer_signatures.contains_key(&sig_data.signer_address) {
-            metrics.proposal_cache_signature_duplicate.increment();
-            return Ok(SignatureAddResult::Duplicate);
+        if cache.len() >= MAX_CACHED_PROPOSALS {
+            let oldest_terminal_id = cache
+                .iter()
+                .filter(|(_, existing)| {
+                    existing.status == ProposalStatus::Confirmed
+                        || existing.status == ProposalStatus::Failed
+                })
+                .min_by_key(|(_, existing)| existing.created_at)
+                .map(|(id, _)| id.clone());
+            if let Some(evict_id) = oldest_terminal_id {
+                cache.remove(&evict_id);
+            } else {
+                return Err(format!(
+                    "proposal cache capacity reached ({})",
+                    MAX_CACHED_PROPOSALS
+                ));
+            }
         }
 
-        // Add signature
         if sig_data.is_mine {
             state.my_signature = Some(sig_data.signature);
         } else {
@@ -334,8 +538,8 @@ impl ProposalCache {
                 .insert(sig_data.signer_address, sig_data.signature);
         }
 
-        // Check if threshold reached
-        if state.has_threshold() && state.status == ProposalStatus::Collecting {
+        let reached = state.has_threshold() && state.status == ProposalStatus::Collecting;
+        if reached {
             state.status = ProposalStatus::Ready;
             state.ready_at = Some(
                 SystemTime::now()
@@ -343,6 +547,10 @@ impl ProposalCache {
                     .unwrap_or_default()
                     .as_secs(),
             );
+        }
+        cache.insert(deposit_id.clone(), state);
+
+        if reached {
             Ok(SignatureAddResult::ThresholdReached)
         } else {
             Ok(SignatureAddResult::Added)
@@ -368,7 +576,10 @@ impl ProposalCache {
                 .pending_signatures
                 .write()
                 .map_err(|e| format!("Pending lock poisoned: {}", e))?;
-            pending.remove(deposit_id).unwrap_or_default()
+            pending
+                .remove(deposit_id)
+                .map(|(_, sigs)| sigs)
+                .unwrap_or_default()
         };
 
         if pending_sigs.is_empty() {
@@ -384,31 +595,25 @@ impl ProposalCache {
             return Err("Deposit not found in cache".to_string());
         };
 
+        if state.status == ProposalStatus::Confirmed {
+            return Ok(PendingSignatureReport::default());
+        }
+
         let mut report = PendingSignatureReport::default();
+        let mut mismatched_entries = Vec::new();
         for pending in pending_sigs {
-            // Verify proposal hash matches
+            // Defer mismatched proposal hashes until matching signatures are
+            // applied so a replayed stale hash from a signer that also sent a
+            // valid matching signature does not trigger a false divergence alert.
             if pending.proposal_hash != state.proposal_hash {
-                tracing::warn!(
-                    target: "bridge.cache",
-                    deposit_id = %hex::encode(deposit_id.to_bytes()),
-                    signer = %pending.signer_address,
-                    expected_hash = %hex::encode(state.proposal_hash),
-                    received_hash = %hex::encode(pending.proposal_hash),
-                    "Pending signature has wrong proposal hash - discarding"
-                );
-                report.mismatched.push(PendingSignatureMismatch {
-                    signer_address: pending.signer_address,
-                    expected_hash: state.proposal_hash,
-                    received_hash: pending.proposal_hash,
-                });
-                metrics
-                    .proposal_cache_pending_signature_mismatched
-                    .increment();
+                mismatched_entries.push(pending);
                 continue;
             }
 
-            // Skip if already have signature from this address
-            if state.peer_signatures.contains_key(&pending.signer_address) {
+            // Skip if already have signature from this address or deposit reached peer sig cap
+            if state.peer_signatures.contains_key(&pending.signer_address)
+                || state.peer_signatures.len() >= MAX_PENDING_SIGNATURES_PER_DEPOSIT
+            {
                 continue;
             }
 
@@ -453,6 +658,36 @@ impl ProposalCache {
                 signer = %pending.signer_address,
                 "Applied pending signature"
             );
+        }
+
+        for pending in mismatched_entries {
+            if state.peer_signatures.contains_key(&pending.signer_address) {
+                tracing::debug!(
+                    target: "bridge.cache",
+                    deposit_id = %hex::encode(deposit_id.to_bytes()),
+                    signer = %pending.signer_address,
+                    expected_hash = %hex::encode(state.proposal_hash),
+                    received_hash = %hex::encode(pending.proposal_hash),
+                    "Discarding stale mismatched pending signature for signer with matching signature"
+                );
+                continue;
+            }
+            tracing::warn!(
+                target: "bridge.cache",
+                deposit_id = %hex::encode(deposit_id.to_bytes()),
+                signer = %pending.signer_address,
+                expected_hash = %hex::encode(state.proposal_hash),
+                received_hash = %hex::encode(pending.proposal_hash),
+                "Pending signature has wrong proposal hash - discarding"
+            );
+            report.mismatched.push(PendingSignatureMismatch {
+                signer_address: pending.signer_address,
+                expected_hash: state.proposal_hash,
+                received_hash: pending.proposal_hash,
+            });
+            metrics
+                .proposal_cache_pending_signature_mismatched
+                .increment();
         }
 
         // Check if threshold reached after applying pending signatures
@@ -508,17 +743,20 @@ impl ProposalCache {
             .unwrap_or(false))
     }
 
-    /// Get all signatures for a proposal that's ready to post.
-    pub fn get_signatures_for_posting(
+    /// Take the signatures and move Ready -> Posting under the same lock, so a
+    /// confirmation or replacement racing with the posting plan wins.
+    pub(crate) fn begin_posting(
         &self,
         deposit_id: &DepositId,
+        proposal_hash: &[u8; 32],
     ) -> Result<Option<Vec<Vec<u8>>>, String> {
-        let cache = self
+        let mut cache = self
             .inner
-            .read()
+            .write()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        Ok(cache.get(deposit_id).and_then(|state| {
-            if state.status == ProposalStatus::Ready && state.has_threshold() {
+        Ok(cache.get_mut(deposit_id).and_then(|state| {
+            if state.proposal_hash == *proposal_hash && state.status == ProposalStatus::Ready {
+                state.status = ProposalStatus::Posting;
                 Some(state.all_signatures())
             } else {
                 None
@@ -526,75 +764,156 @@ impl ProposalCache {
         }))
     }
 
-    /// Mark a proposal as currently being posted to Ethereum.
-    pub fn mark_posting(&self, deposit_id: &DepositId) -> Result<(), String> {
+    pub(crate) fn has_unconfirmed_deposits(&self) -> Result<bool, String> {
+        let cache = self
+            .inner
+            .read()
+            .map_err(|e| format!("Lock poisoned: {}", e))?;
+        Ok(cache
+            .values()
+            .any(|state| state.status != ProposalStatus::Confirmed))
+    }
+
+    pub(crate) fn proposal_for_settlement(
+        &self,
+        deposit_id: &DepositId,
+        proposal_hash: &[u8; 32],
+    ) -> Result<Option<(NockDepositRequestData, Option<ConfirmedDepositReceipt>)>, String> {
+        let cache = self
+            .inner
+            .read()
+            .map_err(|e| format!("Lock poisoned: {}", e))?;
+        Ok(cache
+            .get(deposit_id)
+            .filter(|state| state.proposal_hash == *proposal_hash)
+            .map(|state| (state.proposal.clone(), state.confirmed_receipt)))
+    }
+
+    /// Snapshot every unconfirmed proposal reached by the latest Base cursor.
+    /// The posting loop is serial: a Posting entry above the current cursor
+    /// had an inclusion receipt, but is no longer included on the observed tip.
+    pub(crate) fn settlement_candidates(
+        &self,
+        last_chain_nonce: u64,
+    ) -> Result<Vec<DepositSettlementCandidate>, String> {
         let mut cache = self
             .inner
             .write()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        if let Some(state) = cache.get_mut(deposit_id) {
-            state.status = ProposalStatus::Posting;
+        let mut candidates = Vec::new();
+        for (deposit_id, state) in cache.iter_mut() {
+            if state.status == ProposalStatus::Confirmed {
+                continue;
+            }
+            if state.proposal.nonce <= last_chain_nonce {
+                candidates.push(DepositSettlementCandidate {
+                    deposit_id: deposit_id.clone(),
+                    proposal_hash: state.proposal_hash,
+                    proposal: state.proposal.clone(),
+                });
+            } else if state.status == ProposalStatus::Posting {
+                state.status = ProposalStatus::Ready;
+            }
         }
-        Ok(())
+        candidates.sort_unstable_by_key(|candidate| candidate.proposal.nonce);
+        Ok(candidates)
     }
 
-    /// Mark a proposal as confirmed on-chain.
-    pub fn mark_confirmed(&self, deposit_id: &DepositId) -> Result<(), String> {
+    /// Commit verified Base evidence only to the proposal that was checked.
+    /// Returns its previous status, or `None` if the cache entry no longer matches.
+    pub(crate) fn mark_confirmed(
+        &self,
+        deposit_id: &DepositId,
+        proposal_hash: &[u8; 32],
+        receipt: ConfirmedDepositReceipt,
+    ) -> Result<Option<ProposalStatus>, String> {
         let mut cache = self
             .inner
             .write()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        if let Some(state) = cache.get_mut(deposit_id) {
-            state.status = ProposalStatus::Confirmed;
+        let Some(state) = cache.get_mut(deposit_id) else {
+            return Ok(None);
+        };
+        if state.proposal_hash != *proposal_hash {
+            return Ok(None);
         }
-        Ok(())
+        if let Some(existing) = state.confirmed_receipt {
+            return Ok((existing == receipt).then_some(ProposalStatus::Confirmed));
+        }
+        let previous = state.status;
+        state.status = ProposalStatus::Confirmed;
+        state.confirmed_receipt = Some(receipt);
+        Ok(Some(previous))
     }
 
-    /// Mark a proposal as failed.
-    pub fn mark_failed(&self, deposit_id: &DepositId) -> Result<(), String> {
+    /// Mark the same proposal as failed, unless it was concurrently confirmed.
+    pub fn mark_failed(
+        &self,
+        deposit_id: &DepositId,
+        proposal_hash: &[u8; 32],
+    ) -> Result<bool, String> {
         let mut cache = self
             .inner
             .write()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        if let Some(state) = cache.get_mut(deposit_id) {
-            state.status = ProposalStatus::Failed;
-            state.failed_at = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
+        let Some(state) = cache.get_mut(deposit_id) else {
+            return Ok(false);
+        };
+        if state.proposal_hash != *proposal_hash || state.status == ProposalStatus::Confirmed {
+            return Ok(false);
         }
-        Ok(())
+        state.status = ProposalStatus::Failed;
+        state.failed_at = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+        Ok(true)
     }
 
-    /// Garbage collect old confirmed or failed proposals.
+    /// Garbage collect old confirmed or failed proposals and expired orphaned
+    /// pending signatures.
     ///
     /// # Arguments
-    /// * `max_age_secs` - Remove proposals older than this many seconds
+    /// * `max_age_secs` - Remove entries at least this many seconds old
     pub fn gc(&self, max_age_secs: u64) -> Result<usize, String> {
         let metrics = crate::observability::metrics::init_metrics();
         metrics.proposal_cache_gc_runs.increment();
-        let mut cache = self
-            .inner
-            .write()
-            .map_err(|e| format!("Lock poisoned: {}", e))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        let mut removed = 0;
-        cache.retain(|_, state| {
-            let age = now.saturating_sub(state.created_at);
-            let should_remove = age >= max_age_secs
-                && (state.status == ProposalStatus::Confirmed
-                    || state.status == ProposalStatus::Failed);
-            if should_remove {
-                removed += 1;
-            }
-            !should_remove
-        });
+        let mut removed: usize = 0;
+        {
+            let mut cache = self
+                .inner
+                .write()
+                .map_err(|e| format!("Lock poisoned: {}", e))?;
+            cache.retain(|_, state| {
+                let age = now.saturating_sub(state.created_at);
+                let should_remove = age >= max_age_secs
+                    && (state.status == ProposalStatus::Confirmed
+                        || state.status == ProposalStatus::Failed);
+                if should_remove {
+                    removed = removed.saturating_add(1);
+                }
+                !should_remove
+            });
+        }
+        {
+            let mut pending = self
+                .pending_signatures
+                .write()
+                .map_err(|e| format!("Pending lock poisoned: {}", e))?;
+            pending.retain(|_, (_, sigs)| {
+                let before = sigs.len();
+                sigs.retain(|entry| now.saturating_sub(entry.received_at) < max_age_secs);
+                removed = removed.saturating_add(before.saturating_sub(sigs.len()));
+                !sigs.is_empty()
+            });
+        }
 
         metrics.proposal_cache_gc_last_removed.swap(removed as f64);
         Ok(removed)
@@ -697,7 +1016,7 @@ impl ProposalCache {
                 .map_err(|e| format!("Pending lock poisoned: {}", e))?;
             snapshot.pending_signature_deposit_count = pending.len();
 
-            for pending_sigs in pending.values() {
+            for (_, pending_sigs) in pending.values() {
                 snapshot.pending_signature_total = snapshot
                     .pending_signature_total
                     .saturating_add(pending_sigs.len());
@@ -839,6 +1158,11 @@ mod tests {
 
     use super::*;
     use crate::shared::types::{zero_tip5_hash, EthAddress};
+
+    const RECEIPT: ConfirmedDepositReceipt = ConfirmedDepositReceipt {
+        tx_hash: alloy::primitives::B256::repeat_byte(7),
+        block_number: 200,
+    };
 
     fn test_proposal() -> NockDepositRequestData {
         NockDepositRequestData {
@@ -986,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_get_signatures_for_posting() {
+    fn test_cache_begin_posting_returns_threshold_signatures() {
         let cache = ProposalCache::new();
         let proposal = test_proposal();
         let proposal_hash = proposal.compute_proposal_hash();
@@ -1033,14 +1357,19 @@ mod tests {
             )
             .unwrap();
 
-        // Get signatures
-        let sigs = cache.get_signatures_for_posting(&deposit_id).unwrap();
-        assert!(sigs.is_some());
-        assert_eq!(sigs.unwrap().len(), 3);
+        let sigs = cache
+            .begin_posting(&deposit_id, &proposal_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sigs.len(), 3);
+        assert_eq!(
+            cache.get_state(&deposit_id).unwrap().unwrap().status,
+            ProposalStatus::Posting
+        );
     }
 
     #[test]
-    fn test_cache_status_transitions() {
+    fn confirmation_cannot_be_overwritten_by_late_posting_failure() {
         let cache = ProposalCache::new();
         let proposal = test_proposal();
         let proposal_hash = proposal.compute_proposal_hash();
@@ -1061,15 +1390,13 @@ mod tests {
             )
             .unwrap();
 
-        // Mark posting
-        cache.mark_posting(&deposit_id).unwrap();
-        let state = cache.get_state(&deposit_id).unwrap().unwrap();
-        assert_eq!(state.status, ProposalStatus::Posting);
-
-        // Mark confirmed
-        cache.mark_confirmed(&deposit_id).unwrap();
+        cache
+            .mark_confirmed(&deposit_id, &proposal_hash, RECEIPT)
+            .unwrap();
+        assert!(!cache.mark_failed(&deposit_id, &proposal_hash).unwrap());
         let state = cache.get_state(&deposit_id).unwrap().unwrap();
         assert_eq!(state.status, ProposalStatus::Confirmed);
+        assert_eq!(state.confirmed_receipt, Some(RECEIPT));
     }
 
     #[test]
@@ -1093,7 +1420,9 @@ mod tests {
                 mock_verify,
             )
             .unwrap();
-        cache.mark_confirmed(&deposit_id).unwrap();
+        cache
+            .mark_confirmed(&deposit_id, &proposal_hash, RECEIPT)
+            .unwrap();
 
         // GC with 0 max age should remove it
         let removed = cache.gc(0).unwrap();
@@ -1238,7 +1567,9 @@ mod tests {
                 mock_verify,
             )
             .unwrap();
-        cache.mark_confirmed(&deposit_id).unwrap();
+        cache
+            .mark_confirmed(&deposit_id, &proposal_hash, RECEIPT)
+            .unwrap();
 
         // Now confirmed
         assert!(cache.is_confirmed(&deposit_id));
@@ -1267,7 +1598,9 @@ mod tests {
             .unwrap();
 
         // Mark as confirmed
-        cache.mark_confirmed(&deposit_id).unwrap();
+        cache
+            .mark_confirmed(&deposit_id, &proposal_hash, RECEIPT)
+            .unwrap();
 
         // Try to add another signature - should be rejected
         let result = cache
@@ -1285,5 +1618,192 @@ mod tests {
             .unwrap();
 
         assert_eq!(result, SignatureAddResult::Stale);
+    }
+
+    #[test]
+    fn test_cache_rejects_conflicting_signature_and_bounds_pending_gc() {
+        let cache = ProposalCache::new();
+        let proposal = test_proposal();
+        let proposal_hash = proposal.compute_proposal_hash();
+        let deposit_id = DepositId::from_effect_payload(&proposal);
+        let peer = Address::from([9u8; 20]);
+
+        // Unverified pending signature is rejected before entering pending queue.
+        let invalid = cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: peer,
+                    signature: vec![1, 2, 3],
+                    proposal_hash,
+                    is_mine: false,
+                },
+                None,
+                |_, _| None,
+            )
+            .unwrap();
+        assert!(matches!(invalid, SignatureAddResult::Invalid(_)));
+        assert_eq!(cache.metrics_snapshot().unwrap().pending_signature_total, 0);
+
+        // Verified pending signature queues cleanly, duplicate returns Duplicate,
+        // and conflicting signature bytes from the same signer are rejected.
+        let added = cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: peer,
+                    signature: vec![1, 2, 3],
+                    proposal_hash,
+                    is_mine: false,
+                },
+                None,
+                move |_, _| Some(peer),
+            )
+            .unwrap();
+        assert_eq!(added, SignatureAddResult::Added);
+
+        let dup = cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: peer,
+                    signature: vec![1, 2, 3],
+                    proposal_hash,
+                    is_mine: false,
+                },
+                None,
+                move |_, _| Some(peer),
+            )
+            .unwrap();
+        assert_eq!(dup, SignatureAddResult::Duplicate);
+
+        let conflict = cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: peer,
+                    signature: vec![4, 5, 6],
+                    proposal_hash,
+                    is_mine: false,
+                },
+                None,
+                move |_, _| Some(peer),
+            )
+            .unwrap();
+        assert!(matches!(conflict, SignatureAddResult::Invalid(_)));
+
+        // GC with max_age_secs = 0 prunes expired orphaned pending signatures.
+        assert_eq!(cache.gc(0).unwrap(), 1);
+        assert_eq!(cache.metrics_snapshot().unwrap().pending_signature_total, 0);
+    }
+
+    #[test]
+    fn test_replayed_historical_signatures_do_not_poison_unknown_deposit_slot() {
+        let cache = ProposalCache::new();
+        let proposal = test_proposal();
+        let real_hash = proposal.compute_proposal_hash();
+        let deposit_id = DepositId::from_effect_payload(&proposal);
+        let peer1 = Address::from([0x11u8; 20]);
+        let peer2 = Address::from([0x22u8; 20]);
+        let diverging_peer = Address::from([0x33u8; 20]);
+
+        // Attacker sprays many scraped historical (old_hash, old_sig) pairs for
+        // peer1 under an upcoming deposit_id before the local node processes it.
+        for i in 0..10u8 {
+            let mut old_hash = [i.wrapping_add(1); 32];
+            if old_hash == real_hash {
+                old_hash[0] ^= 0xff;
+            }
+            let res = cache
+                .add_signature(
+                    &deposit_id,
+                    SignatureData {
+                        signer_address: peer1,
+                        signature: vec![0xaa, i],
+                        proposal_hash: old_hash,
+                        is_mine: false,
+                    },
+                    None,
+                    move |_, _| Some(peer1),
+                )
+                .unwrap();
+            assert_eq!(res, SignatureAddResult::Added);
+        }
+        assert_eq!(
+            cache.metrics_snapshot().unwrap().pending_signature_total,
+            MAX_PENDING_SIGNATURES_PER_SIGNER_PER_DEPOSIT
+        );
+
+        // Honest peers broadcast the real signature for this deposit_id; both
+        // must be accepted rather than rejected due to the poisoned entries.
+        for (peer, sig) in [(peer1, vec![1, 2, 3]), (peer2, vec![4, 5, 6])] {
+            let res = cache
+                .add_signature(
+                    &deposit_id,
+                    SignatureData {
+                        signer_address: peer,
+                        signature: sig,
+                        proposal_hash: real_hash,
+                        is_mine: false,
+                    },
+                    None,
+                    move |_, _| Some(peer),
+                )
+                .unwrap();
+            assert_eq!(res, SignatureAddResult::Added);
+        }
+
+        // A genuinely diverging peer that only sends a wrong proposal hash is
+        // still surfaced in report.mismatched.
+        let mut diverged_hash = [0xeeu8; 32];
+        if diverged_hash == real_hash {
+            diverged_hash[0] ^= 0xff;
+        }
+        cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: diverging_peer,
+                    signature: vec![7, 8, 9],
+                    proposal_hash: diverged_hash,
+                    is_mine: false,
+                },
+                None,
+                move |_, _| Some(diverging_peer),
+            )
+            .unwrap();
+
+        // Local node now signs the proposal and applies pending signatures.
+        cache
+            .add_signature(
+                &deposit_id,
+                SignatureData {
+                    signer_address: Address::ZERO,
+                    signature: vec![0, 0, 1],
+                    proposal_hash: real_hash,
+                    is_mine: true,
+                },
+                Some(proposal),
+                mock_verify,
+            )
+            .unwrap();
+
+        let report = cache
+            .apply_pending_signatures(&deposit_id, |hash, sig| {
+                if *hash != real_hash {
+                    return None;
+                }
+                match sig {
+                    [1, 2, 3] => Some(peer1),
+                    [4, 5, 6] => Some(peer2),
+                    _ => None,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(report.applied, 2);
+        assert!(cache.is_ready(&deposit_id).unwrap());
+        assert_eq!(report.mismatched.len(), 1);
+        assert_eq!(report.mismatched[0].signer_address, diverging_peer);
     }
 }

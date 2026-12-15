@@ -601,6 +601,91 @@ mod tests {
             .expect_err("miner cannot Poke an arbitrary wire");
         assert_eq!(poke.code(), Code::PermissionDenied);
 
+        let spoofed_libp2p = client
+            .poke(with_token(
+                PokeRequest {
+                    pid: 1,
+                    wire: Some(Wire {
+                        source: "libp2p".to_string(),
+                        version: 0,
+                        tags: vec![
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("gossip".to_string())),
+                            },
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("peer-id".to_string())),
+                            },
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("victim-peer".to_string())),
+                            },
+                        ],
+                    }),
+                    payload: vec![],
+                },
+                operator,
+            ))
+            .await
+            .expect_err("operator gRPC must not spoof internal libp2p driver wire");
+        assert_eq!(spoofed_libp2p.code(), Code::PermissionDenied);
+
+        // Trailing or embedded NUL bytes in wire.source / WireTag::Text must
+        // be rejected before reaching the kernel because Nock cords strip
+        // trailing zero bytes (making `"libp2p\0"` encode identically to
+        // `"libp2p"`).
+        let nul_spoof_resp = client
+            .poke(with_token(
+                PokeRequest {
+                    pid: 1,
+                    wire: Some(Wire {
+                        source: "libp2p\0".to_string(),
+                        version: 0,
+                        tags: vec![
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("gossip".to_string())),
+                            },
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("peer-id".to_string())),
+                            },
+                            WireTag {
+                                value: Some(wire_tag::Value::Text("victim-peer".to_string())),
+                            },
+                        ],
+                    }),
+                    payload: vec![],
+                },
+                operator,
+            ))
+            .await
+            .expect("invalid wire returns structured PokeResponse error")
+            .into_inner();
+        assert!(
+            matches!(nul_spoof_resp.result, Some(poke_response::Result::Error(_))),
+            "trailing-NUL libp2p wire source must be rejected, got: {nul_spoof_resp:?}"
+        );
+
+        let nul_tag_resp = client
+            .poke(with_token(
+                PokeRequest {
+                    pid: 1,
+                    wire: Some(Wire {
+                        source: "grpc".to_string(),
+                        version: 1,
+                        tags: vec![WireTag {
+                            value: Some(wire_tag::Value::Text("gossip\0".to_string())),
+                        }],
+                    }),
+                    payload: vec![],
+                },
+                operator,
+            ))
+            .await
+            .expect("invalid wire tag returns structured PokeResponse error")
+            .into_inner();
+        assert!(
+            matches!(nul_tag_resp.result, Some(poke_response::Result::Error(_))),
+            "trailing-NUL wire tag must be rejected, got: {nul_tag_resp:?}"
+        );
+
         let allowed = client
             .watch_effects(with_token(
                 WatchEffectsRequest {

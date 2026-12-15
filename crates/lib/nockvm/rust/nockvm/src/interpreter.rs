@@ -639,6 +639,12 @@ where
 }
 
 macro_rules! try_or_bail {
+    ($label:lifetime, $expr:expr) => {
+        match $expr {
+            Ok(val) => val,
+            Err(err) => break $label cold_err(err),
+        }
+    };
     ($expr:expr) => {
         match $expr {
             Ok(val) => val,
@@ -726,489 +732,536 @@ pub fn interpret(context: &mut Context, mut subject: Noun, formula: Noun) -> Res
     //
     // (See https://docs.rs/assert_no_alloc/latest/assert_no_alloc/#advanced-use)
     let space = context.stack.fast_noun_space();
-    let nock = unsafe {
-        try_or_bail!(push_formula_with_space(
-            &mut context.stack, formula, true, &space
-        ));
+    let nock: Result = 'exec: {
+        unsafe {
+            try_or_bail!(
+                'exec,
+                push_formula_with_space(&mut context.stack, formula, true, &space)
+            );
 
-        loop {
-            if let Some(budget) = context.op_budget.as_mut() {
-                if *budget == 0 {
-                    break BAIL_FAIL;
+            loop {
+                if let Some(budget) = context.op_budget.as_mut() {
+                    if *budget == 0 {
+                        break BAIL_FAIL;
+                    }
+                    *budget -= 1;
                 }
-                *budget -= 1;
-            }
-            let work_ptr = context.stack.top::<NockWork>();
-            match &mut *work_ptr {
-                NockWork::Work0(zero) => {
-                    opcode_tick!(WORK0);
-                    let noun = subject.slot_atom_trusted_or_checked(zero.axis, &space);
-                    if let Ok(noun) = noun {
-                        res = noun;
-                        context.stack.pop::<NockWork>();
-                    } else {
-                        // Axis invalid for input Noun
-                        break BAIL_EXIT;
-                    }
-                }
-                NockWork::Work6(ref mut cond) => match cond.todo {
-                    Todo6::ComputeTest => {
-                        opcode_tick!(WORK6);
-                        cond.todo = Todo6::ComputeBranch;
-                        *work_ptr = NockWork::Work6(cond.clone());
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, cond.test, false, &space,
-                        ));
-                    }
-                    Todo6::ComputeBranch => {
-                        opcode_tick!(WORK6);
-                        let stack = &mut context.stack;
-                        stack.pop::<NockWork>();
-                        if res.is_direct() {
-                            let direct = res.as_direct().unwrap_unchecked();
-                            if direct.data() == 0 {
-                                try_or_bail!(push_formula_with_space(
-                                    stack, cond.zero, cond.tail, &space,
-                                ));
-                            } else if direct.data() == 1 {
-                                try_or_bail!(push_formula_with_space(
-                                    stack, cond.once, cond.tail, &space,
-                                ));
-                            } else {
-                                // Test branch of Nock 6 must return 0 or 1
-                                break BAIL_EXIT;
-                            }
-                        } else {
-                            // Test branch of Nock 6 must return a direct atom
-                            break BAIL_EXIT;
-                        }
-                    }
-                },
-                NockWork::Work8(ref mut pins) => match pins.todo {
-                    Todo8::ComputeSubject => {
-                        opcode_tick!(WORK8);
-                        pins.todo = Todo8::ComputeResult;
-                        *work_ptr = NockWork::Work8(pins.clone());
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, pins.pin, false, &space,
-                        ));
-                    }
-                    Todo8::ComputeResult => {
-                        opcode_tick!(WORK8);
-                        let stack = &mut context.stack;
-                        if pins.tail {
-                            subject = T(stack, &[res, subject]);
-                            stack.pop::<NockWork>();
-                            try_or_bail!(push_formula_with_space(
-                                stack, pins.formula, true, &space,
-                            ));
-                        } else {
-                            pins.todo = Todo8::RestoreSubject;
-                            pins.pin = subject;
-                            subject = T(stack, &[res, subject]);
-                            try_or_bail!(push_formula_with_space(
-                                stack, pins.formula, false, &space,
-                            ));
-                        }
-                    }
-                    Todo8::RestoreSubject => {
-                        opcode_tick!(WORK8);
-                        subject = pins.pin;
-                        context.stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Work5(ref mut five) => match five.todo {
-                    Todo5::ComputeLeftChild => {
-                        opcode_tick!(WORK5);
-                        five.todo = Todo5::ComputeRightChild;
-                        *work_ptr = NockWork::Work5(five.clone());
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, five.left, false, &space,
-                        ));
-                    }
-                    Todo5::ComputeRightChild => {
-                        opcode_tick!(WORK5);
-                        five.todo = Todo5::TestEquals;
-                        five.left = res;
-                        *work_ptr = NockWork::Work5(five.clone());
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, five.right, false, &space,
-                        ));
-                    }
-                    Todo5::TestEquals => {
-                        opcode_tick!(WORK5);
-                        let stack = &mut context.stack;
-                        let saved_value_ptr = &mut five.left;
-                        res = if unifying_equality(stack, &mut res, saved_value_ptr) {
-                            D(0)
-                        } else {
-                            D(1)
-                        };
-                        stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Work9(ref mut kale) => {
-                    match kale.todo {
-                        Todo9::ComputeCore => {
-                            opcode_tick!(WORK9);
-                            kale.todo = Todo9::ComputeResult;
-                            *work_ptr = NockWork::Work9(kale.clone());
-                            try_or_bail!(push_formula_with_space(
-                                &mut context.stack, kale.core, false, &space,
-                            ));
-                        }
-                        Todo9::ComputeResult => {
-                            opcode_tick!(WORK9);
-                            let formula = res.slot_atom_trusted_or_checked(kale.axis, &space);
-                            if let Ok(mut formula) = formula {
-                                let dispatch = context.jet_dispatch;
-                                if let Some((jet, _path, test)) = context
-                                    .warm
-                                    .find_jet_with_space(
-                                        &mut context.stack, &mut res, &mut formula, &space,
-                                        dispatch,
-                                    )
-                                    .next()
-                                {
-                                    match jet(context, res) {
-                                        Ok(mut jet_res) => {
-                                            if test {
-                                                let mut test_res =
-                                                    try_or_bail!(interpret(context, res, formula));
-                                                if !unifying_equality(
-                                                    &mut context.stack, &mut test_res, &mut jet_res,
-                                                ) {
-                                                    break BAIL_JEST;
-                                                }
-                                            }
-                                            res = jet_res;
-                                            context.stack.pop::<NockWork>();
-                                            continue;
-                                        }
-                                        Err(JetErr::Punt) => {}
-                                        Err(err) => {
-                                            break Err(err.into());
-                                        }
-                                    }
-                                }
-
-                                let stack = &mut context.stack;
-                                if kale.tail {
-                                    stack.pop::<NockWork>();
-
-                                    // We could trace on 2 as well, but 2 only comes from Hoon via
-                                    // '.*', so we can assume it's never directly used to invoke
-                                    // jetted code.
-                                    if let Some((path, trace_info)) =
-                                        context.trace_info.as_mut().and_then(|v| {
-                                            context
-                                                .cold
-                                                .matches(stack, &mut res, dispatch)
-                                                .zip(Some(v))
-                                        })
-                                    {
-                                        trace_info.append_trace(stack, path);
-                                    }
-
-                                    subject = res;
-                                    try_or_bail!(push_formula_with_space(
-                                        stack, formula, true, &space,
-                                    ));
-                                } else {
-                                    kale.todo = Todo9::RestoreSubject;
-                                    kale.core = subject;
-
-                                    debug_assertions(stack, orig_subject);
-                                    debug_assertions(stack, subject);
-                                    debug_assertions(stack, res);
-
-                                    subject = res;
-                                    mean_frame_push(stack, 0);
-                                    *stack.push() = NockWork::Ret;
-                                    try_or_bail!(push_formula_with_space(
-                                        stack, formula, true, &space,
-                                    ));
-
-                                    // We could trace on 2 as well, but 2 only comes from Hoon via
-                                    // '.*', so we can assume it's never directly used to invoke
-                                    // jetted code.
-                                    if let Some((path, trace_info)) =
-                                        context.trace_info.as_mut().and_then(|v| {
-                                            context
-                                                .cold
-                                                .matches(stack, &mut res, dispatch)
-                                                .zip(Some(v))
-                                        })
-                                    {
-                                        trace_info.append_trace(stack, path);
-                                    }
-                                }
-                            } else {
-                                // Axis into core must be atom
-                                break BAIL_EXIT;
-                            }
-                        }
-                        Todo9::RestoreSubject => {
-                            opcode_tick!(WORK9);
-                            let stack = &mut context.stack;
-
-                            subject = kale.core;
-                            stack.pop::<NockWork>();
-
-                            debug_assertions(stack, orig_subject);
-                            debug_assertions(stack, subject);
-                            debug_assertions(stack, res);
-                        }
-                    }
-                }
-                NockWork::Work1(once) => {
-                    opcode_tick!(WORK1);
-                    res = once.noun;
-                    context.stack.pop::<NockWork>();
-                }
-                NockWork::WorkCons(ref mut cons) => match cons.todo {
-                    TodoCons::ComputeHead => {
-                        opcode_tick!(WORK_CONS);
-                        cons.todo = TodoCons::ComputeTail;
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, cons.head, false, &space,
-                        ));
-                    }
-                    TodoCons::ComputeTail => {
-                        opcode_tick!(WORK_CONS);
-                        cons.todo = TodoCons::Cons;
-                        cons.head = res;
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, cons.tail, false, &space,
-                        ));
-                    }
-                    TodoCons::Cons => {
-                        opcode_tick!(WORK_CONS);
-                        let stack = &mut context.stack;
-                        res = T(stack, &[cons.head, res]);
-                        stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Work10(ref mut diet) => {
-                    opcode_tick!(WORK10);
-                    match diet.todo {
-                        Todo10::ComputeTree => {
-                            diet.todo = Todo10::ComputePatch; // should we compute patch then tree?
-                            try_or_bail!(push_formula_with_space(
-                                &mut context.stack, diet.tree, false, &space,
-                            ));
-                        }
-                        Todo10::ComputePatch => {
-                            diet.todo = Todo10::Edit;
-                            diet.tree = res;
-                            try_or_bail!(push_formula_with_space(
-                                &mut context.stack, diet.patch, false, &space,
-                            ));
-                        }
-                        Todo10::Edit => {
-                            // Invalid edit axes (0, or descending into an atom) bail like slot —
-                            // Deterministic Exit, not unwinding panic via .expect().
-                            match edit_with_space(
-                                &mut context.stack, diet.axis, res, diet.tree, &space,
-                            ) {
-                                Some(edited) => {
-                                    res = edited;
-                                    context.stack.pop::<NockWork>();
-                                }
-                                None => break BAIL_EXIT,
-                            }
-                        }
-                    }
-                }
-                NockWork::Work7(ref mut pose) => match pose.todo {
-                    Todo7::ComputeSubject => {
-                        opcode_tick!(WORK7);
-                        pose.todo = Todo7::ComputeResult;
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, pose.subject, false, &space,
-                        ));
-                    }
-                    Todo7::ComputeResult => {
-                        opcode_tick!(WORK7);
-                        let stack = &mut context.stack;
-                        if pose.tail {
-                            stack.pop::<NockWork>();
-                            subject = res;
-                            try_or_bail!(push_formula_with_space(
-                                stack, pose.formula, true, &space,
-                            ));
-                        } else {
-                            pose.todo = Todo7::RestoreSubject;
-                            pose.subject = subject;
-                            subject = res;
-                            try_or_bail!(push_formula_with_space(
-                                stack, pose.formula, false, &space,
-                            ));
-                        }
-                    }
-                    Todo7::RestoreSubject => {
-                        opcode_tick!(WORK7);
-                        subject = pose.subject;
-                        context.stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Work3(ref mut thee) => match thee.todo {
-                    Todo3::ComputeChild => {
-                        opcode_tick!(WORK3);
-                        thee.todo = Todo3::ComputeType;
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, thee.child, false, &space,
-                        ));
-                    }
-                    Todo3::ComputeType => {
-                        opcode_tick!(WORK3);
-                        res = if res.is_cell() { D(0) } else { D(1) };
-                        context.stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Work11D(ref mut dint) => match dint.todo {
-                    Todo11D::ComputeHint => {
-                        opcode_tick!(WORK11D);
-                        if let Some(ret) =
-                            hint::match_pre_hint(context, subject, dint.tag, dint.hint, dint.body)
-                        {
-                            match ret {
-                                Ok(found) => {
-                                    res = found;
-                                    context.stack.pop::<NockWork>();
-                                }
-                                Err(err) => {
-                                    break Err(err);
-                                }
-                            }
-                        } else {
-                            dint.todo = Todo11D::ComputeResult;
-                            try_or_bail!(push_formula_with_space(
-                                &mut context.stack, dint.hint, false, &space,
-                            ));
-                        }
-                    }
-                    Todo11D::ComputeResult => {
-                        opcode_tick!(WORK11D);
-                        if let Some(ret) = hint::match_pre_nock(
-                            context,
-                            subject,
-                            dint.tag,
-                            Some((dint.hint, res)),
-                            dint.body,
-                        ) {
-                            match ret {
-                                Ok(found) => {
-                                    res = found;
-                                    context.stack.pop::<NockWork>();
-                                }
-                                Err(err) => {
-                                    break Err(err);
-                                }
-                            }
-                        } else {
-                            if dint.tail {
-                                context.stack.pop::<NockWork>();
-                            } else {
-                                dint.todo = Todo11D::Done;
-                                dint.hint = res;
-                            }
-                            try_or_bail!(push_formula_with_space(
-                                &mut context.stack, dint.body, dint.tail, &space,
-                            ));
-                        }
-                    }
-                    Todo11D::Done => {
-                        opcode_tick!(WORK11D);
-                        if let Some(found) = hint::match_post_nock(
-                            context,
-                            subject,
-                            dint.tag,
-                            Some(dint.hint),
-                            dint.body,
-                            res,
-                        ) {
-                            res = found;
-                        }
-                        context.stack.pop::<NockWork>();
-                    }
-                },
-                NockWork::Ret => {
-                    opcode_tick!(RET);
-                    write_trace(context);
-
-                    let stack = &mut context.stack;
-                    debug_assertions(stack, orig_subject);
-                    debug_assertions(stack, subject);
-                    debug_assertions(stack, res);
-
-                    stack.preserve(&mut context.cache);
-                    stack.preserve(&mut context.cold);
-                    stack.preserve(&mut context.warm);
-                    stack.preserve(&mut res);
-                    stack.frame_pop();
-
-                    debug_assertions(stack, orig_subject);
-                    debug_assertions(stack, res);
-                }
-                NockWork::Work4(ref mut four) => match four.todo {
-                    Todo4::ComputeChild => {
-                        opcode_tick!(WORK4);
-                        four.todo = Todo4::Increment;
-                        try_or_bail!(push_formula_with_space(
-                            &mut context.stack, four.child, false, &space,
-                        ));
-                    }
-                    Todo4::Increment => {
-                        opcode_tick!(WORK4);
-                        if let Ok(atom) = res.as_atom() {
-                            res = inc_with_space(&mut context.stack, atom, &space).as_noun();
+                let work_ptr = context.stack.top::<NockWork>();
+                match &mut *work_ptr {
+                    NockWork::Work0(zero) => {
+                        opcode_tick!(WORK0);
+                        let noun = subject.slot_atom_trusted_or_checked(zero.axis, &space);
+                        if let Ok(noun) = noun {
+                            res = noun;
                             context.stack.pop::<NockWork>();
                         } else {
-                            // Cannot increment (Nock 4) a cell
+                            // Axis invalid for input Noun
                             break BAIL_EXIT;
                         }
                     }
-                },
-                NockWork::Done => {
-                    opcode_tick!(DONE);
-                    write_trace(context);
-
-                    let stack = &mut context.stack;
-                    debug_assertions(stack, orig_subject);
-                    debug_assertions(stack, subject);
-                    debug_assertions(stack, res);
-
-                    stack.preserve(&mut context.cache);
-                    stack.preserve(&mut context.cold);
-                    stack.preserve(&mut context.warm);
-                    stack.preserve(&mut res);
-                    stack.frame_pop();
-
-                    debug_assertions(stack, orig_subject);
-                    debug_assertions(stack, res);
-
-                    break Ok(res);
-                }
-                NockWork::Work2(ref mut vale) => {
-                    cold_paths::step_work2(context, vale, &mut subject, &mut res, &space)?;
-                    continue;
-                }
-                NockWork::Work11S(ref mut sint) => {
-                    match cold_paths::step_work11s(context, sint, &mut subject, &mut res, &space) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            break Err(err);
+                    NockWork::Work6(ref mut cond) => match cond.todo {
+                        Todo6::ComputeTest => {
+                            opcode_tick!(WORK6);
+                            cond.todo = Todo6::ComputeBranch;
+                            *work_ptr = NockWork::Work6(cond.clone());
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, cond.test, false, &space)
+                            );
                         }
-                    };
-                }
-                NockWork::Work12(scry) => {
-                    match cold_paths::step_work12(context, scry, &mut res, &space) {
-                        Ok(_) => continue,
-                        Err(err) => break Err(err),
+                        Todo6::ComputeBranch => {
+                            opcode_tick!(WORK6);
+                            let stack = &mut context.stack;
+                            stack.pop::<NockWork>();
+                            if res.is_direct() {
+                                let direct = res.as_direct().unwrap_unchecked();
+                                if direct.data() == 0 {
+                                    try_or_bail!(
+                                        'exec,
+                                        push_formula_with_space(stack, cond.zero, cond.tail, &space)
+                                    );
+                                } else if direct.data() == 1 {
+                                    try_or_bail!(
+                                        'exec,
+                                        push_formula_with_space(stack, cond.once, cond.tail, &space)
+                                    );
+                                } else {
+                                    // Test branch of Nock 6 must return 0 or 1
+                                    break BAIL_EXIT;
+                                }
+                            } else {
+                                // Test branch of Nock 6 must return a direct atom
+                                break BAIL_EXIT;
+                            }
+                        }
+                    },
+                    NockWork::Work8(ref mut pins) => match pins.todo {
+                        Todo8::ComputeSubject => {
+                            opcode_tick!(WORK8);
+                            pins.todo = Todo8::ComputeResult;
+                            *work_ptr = NockWork::Work8(pins.clone());
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, pins.pin, false, &space)
+                            );
+                        }
+                        Todo8::ComputeResult => {
+                            opcode_tick!(WORK8);
+                            let stack = &mut context.stack;
+                            if pins.tail {
+                                subject = T(stack, &[res, subject]);
+                                stack.pop::<NockWork>();
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(stack, pins.formula, true, &space)
+                                );
+                            } else {
+                                pins.todo = Todo8::RestoreSubject;
+                                pins.pin = subject;
+                                subject = T(stack, &[res, subject]);
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(stack, pins.formula, false, &space)
+                                );
+                            }
+                        }
+                        Todo8::RestoreSubject => {
+                            opcode_tick!(WORK8);
+                            subject = pins.pin;
+                            context.stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Work5(ref mut five) => match five.todo {
+                        Todo5::ComputeLeftChild => {
+                            opcode_tick!(WORK5);
+                            five.todo = Todo5::ComputeRightChild;
+                            *work_ptr = NockWork::Work5(five.clone());
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, five.left, false, &space)
+                            );
+                        }
+                        Todo5::ComputeRightChild => {
+                            opcode_tick!(WORK5);
+                            five.todo = Todo5::TestEquals;
+                            five.left = res;
+                            *work_ptr = NockWork::Work5(five.clone());
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, five.right, false, &space)
+                            );
+                        }
+                        Todo5::TestEquals => {
+                            opcode_tick!(WORK5);
+                            let stack = &mut context.stack;
+                            let saved_value_ptr = &mut five.left;
+                            res = if unifying_equality(stack, &mut res, saved_value_ptr) {
+                                D(0)
+                            } else {
+                                D(1)
+                            };
+                            stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Work9(ref mut kale) => {
+                        match kale.todo {
+                            Todo9::ComputeCore => {
+                                opcode_tick!(WORK9);
+                                kale.todo = Todo9::ComputeResult;
+                                *work_ptr = NockWork::Work9(kale.clone());
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(&mut context.stack, kale.core, false, &space)
+                                );
+                            }
+                            Todo9::ComputeResult => {
+                                opcode_tick!(WORK9);
+                                let formula = res.slot_atom_trusted_or_checked(kale.axis, &space);
+                                if let Ok(mut formula) = formula {
+                                    let dispatch = context.jet_dispatch;
+                                    if let Some((jet, _path, test)) = context
+                                        .warm
+                                        .find_jet_with_space(
+                                            &mut context.stack, &mut res, &mut formula, &space,
+                                            dispatch,
+                                        )
+                                        .next()
+                                    {
+                                        match jet(context, res) {
+                                            Ok(mut jet_res) => {
+                                                if test {
+                                                    let mut test_res = try_or_bail!(
+                                                        'exec,
+                                                        interpret(context, res, formula)
+                                                    );
+                                                    if !unifying_equality(
+                                                        &mut context.stack, &mut test_res,
+                                                        &mut jet_res,
+                                                    ) {
+                                                        break BAIL_JEST;
+                                                    }
+                                                }
+                                                res = jet_res;
+                                                context.stack.pop::<NockWork>();
+                                                continue;
+                                            }
+                                            Err(JetErr::Punt) => {}
+                                            Err(err) => {
+                                                break Err(err.into());
+                                            }
+                                        }
+                                    }
+
+                                    let stack = &mut context.stack;
+                                    if kale.tail {
+                                        stack.pop::<NockWork>();
+
+                                        // We could trace on 2 as well, but 2 only comes from Hoon via
+                                        // '.*', so we can assume it's never directly used to invoke
+                                        // jetted code.
+                                        if let Some((path, trace_info)) =
+                                            context.trace_info.as_mut().and_then(|v| {
+                                                context
+                                                    .cold
+                                                    .matches(stack, &mut res, dispatch)
+                                                    .zip(Some(v))
+                                            })
+                                        {
+                                            trace_info.append_trace(stack, path);
+                                        }
+
+                                        subject = res;
+                                        try_or_bail!(
+                                            'exec,
+                                            push_formula_with_space(stack, formula, true, &space)
+                                        );
+                                    } else {
+                                        kale.todo = Todo9::RestoreSubject;
+                                        kale.core = subject;
+
+                                        debug_assertions(stack, orig_subject);
+                                        debug_assertions(stack, subject);
+                                        debug_assertions(stack, res);
+
+                                        subject = res;
+                                        mean_frame_push(stack, 0);
+                                        *stack.push() = NockWork::Ret;
+                                        try_or_bail!(
+                                            'exec,
+                                            push_formula_with_space(stack, formula, true, &space)
+                                        );
+
+                                        // We could trace on 2 as well, but 2 only comes from Hoon via
+                                        // '.*', so we can assume it's never directly used to invoke
+                                        // jetted code.
+                                        if let Some((path, trace_info)) =
+                                            context.trace_info.as_mut().and_then(|v| {
+                                                context
+                                                    .cold
+                                                    .matches(stack, &mut res, dispatch)
+                                                    .zip(Some(v))
+                                            })
+                                        {
+                                            trace_info.append_trace(stack, path);
+                                        }
+                                    }
+                                } else {
+                                    // Axis into core must be atom
+                                    break BAIL_EXIT;
+                                }
+                            }
+                            Todo9::RestoreSubject => {
+                                opcode_tick!(WORK9);
+                                let stack = &mut context.stack;
+
+                                subject = kale.core;
+                                stack.pop::<NockWork>();
+
+                                debug_assertions(stack, orig_subject);
+                                debug_assertions(stack, subject);
+                                debug_assertions(stack, res);
+                            }
+                        }
                     }
-                }
-            };
+                    NockWork::Work1(once) => {
+                        opcode_tick!(WORK1);
+                        res = once.noun;
+                        context.stack.pop::<NockWork>();
+                    }
+                    NockWork::WorkCons(ref mut cons) => match cons.todo {
+                        TodoCons::ComputeHead => {
+                            opcode_tick!(WORK_CONS);
+                            cons.todo = TodoCons::ComputeTail;
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, cons.head, false, &space)
+                            );
+                        }
+                        TodoCons::ComputeTail => {
+                            opcode_tick!(WORK_CONS);
+                            cons.todo = TodoCons::Cons;
+                            cons.head = res;
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(&mut context.stack, cons.tail, false, &space)
+                            );
+                        }
+                        TodoCons::Cons => {
+                            opcode_tick!(WORK_CONS);
+                            let stack = &mut context.stack;
+                            res = T(stack, &[cons.head, res]);
+                            stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Work10(ref mut diet) => {
+                        opcode_tick!(WORK10);
+                        match diet.todo {
+                            Todo10::ComputeTree => {
+                                diet.todo = Todo10::ComputePatch; // should we compute patch then tree?
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(
+                                        &mut context.stack, diet.tree, false, &space
+                                    )
+                                );
+                            }
+                            Todo10::ComputePatch => {
+                                diet.todo = Todo10::Edit;
+                                diet.tree = res;
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(
+                                        &mut context.stack, diet.patch, false, &space
+                                    )
+                                );
+                            }
+                            Todo10::Edit => {
+                                // Invalid edit axes (0, or descending into an atom) bail like slot —
+                                // Deterministic Exit, not unwinding panic via .expect().
+                                match edit_with_space(
+                                    &mut context.stack, diet.axis, res, diet.tree, &space,
+                                ) {
+                                    Some(edited) => {
+                                        res = edited;
+                                        context.stack.pop::<NockWork>();
+                                    }
+                                    None => break BAIL_EXIT,
+                                }
+                            }
+                        }
+                    }
+                    NockWork::Work7(ref mut pose) => match pose.todo {
+                        Todo7::ComputeSubject => {
+                            opcode_tick!(WORK7);
+                            pose.todo = Todo7::ComputeResult;
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(
+                                    &mut context.stack, pose.subject, false, &space
+                                )
+                            );
+                        }
+                        Todo7::ComputeResult => {
+                            opcode_tick!(WORK7);
+                            let stack = &mut context.stack;
+                            if pose.tail {
+                                stack.pop::<NockWork>();
+                                subject = res;
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(stack, pose.formula, true, &space)
+                                );
+                            } else {
+                                pose.todo = Todo7::RestoreSubject;
+                                pose.subject = subject;
+                                subject = res;
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(stack, pose.formula, false, &space)
+                                );
+                            }
+                        }
+                        Todo7::RestoreSubject => {
+                            opcode_tick!(WORK7);
+                            subject = pose.subject;
+                            context.stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Work3(ref mut thee) => match thee.todo {
+                        Todo3::ComputeChild => {
+                            opcode_tick!(WORK3);
+                            thee.todo = Todo3::ComputeType;
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(
+                                    &mut context.stack, thee.child, false, &space
+                                )
+                            );
+                        }
+                        Todo3::ComputeType => {
+                            opcode_tick!(WORK3);
+                            res = if res.is_cell() { D(0) } else { D(1) };
+                            context.stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Work11D(ref mut dint) => match dint.todo {
+                        Todo11D::ComputeHint => {
+                            opcode_tick!(WORK11D);
+                            if let Some(ret) = hint::match_pre_hint(
+                                context, subject, dint.tag, dint.hint, dint.body,
+                            ) {
+                                match ret {
+                                    Ok(found) => {
+                                        res = found;
+                                        context.stack.pop::<NockWork>();
+                                    }
+                                    Err(err) => {
+                                        break Err(err);
+                                    }
+                                }
+                            } else {
+                                dint.todo = Todo11D::ComputeResult;
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(
+                                        &mut context.stack, dint.hint, false, &space
+                                    )
+                                );
+                            }
+                        }
+                        Todo11D::ComputeResult => {
+                            opcode_tick!(WORK11D);
+                            if let Some(ret) = hint::match_pre_nock(
+                                context,
+                                subject,
+                                dint.tag,
+                                Some((dint.hint, res)),
+                                dint.body,
+                            ) {
+                                match ret {
+                                    Ok(found) => {
+                                        res = found;
+                                        context.stack.pop::<NockWork>();
+                                    }
+                                    Err(err) => {
+                                        break Err(err);
+                                    }
+                                }
+                            } else {
+                                if dint.tail {
+                                    context.stack.pop::<NockWork>();
+                                } else {
+                                    dint.todo = Todo11D::Done;
+                                    dint.hint = res;
+                                }
+                                try_or_bail!(
+                                    'exec,
+                                    push_formula_with_space(
+                                        &mut context.stack, dint.body, dint.tail, &space
+                                    )
+                                );
+                            }
+                        }
+                        Todo11D::Done => {
+                            opcode_tick!(WORK11D);
+                            if let Some(found) = hint::match_post_nock(
+                                context,
+                                subject,
+                                dint.tag,
+                                Some(dint.hint),
+                                dint.body,
+                                res,
+                            ) {
+                                res = found;
+                            }
+                            context.stack.pop::<NockWork>();
+                        }
+                    },
+                    NockWork::Ret => {
+                        opcode_tick!(RET);
+                        write_trace(context);
+
+                        let stack = &mut context.stack;
+                        debug_assertions(stack, orig_subject);
+                        debug_assertions(stack, subject);
+                        debug_assertions(stack, res);
+
+                        stack.preserve(&mut context.cache);
+                        stack.preserve(&mut context.cold);
+                        stack.preserve(&mut context.warm);
+                        stack.preserve(&mut res);
+                        stack.frame_pop();
+
+                        debug_assertions(stack, orig_subject);
+                        debug_assertions(stack, res);
+                    }
+                    NockWork::Work4(ref mut four) => match four.todo {
+                        Todo4::ComputeChild => {
+                            opcode_tick!(WORK4);
+                            four.todo = Todo4::Increment;
+                            try_or_bail!(
+                                'exec,
+                                push_formula_with_space(
+                                    &mut context.stack, four.child, false, &space
+                                )
+                            );
+                        }
+                        Todo4::Increment => {
+                            opcode_tick!(WORK4);
+                            if let Ok(atom) = res.as_atom() {
+                                res = inc_with_space(&mut context.stack, atom, &space).as_noun();
+                                context.stack.pop::<NockWork>();
+                            } else {
+                                // Cannot increment (Nock 4) a cell
+                                break BAIL_EXIT;
+                            }
+                        }
+                    },
+                    NockWork::Done => {
+                        opcode_tick!(DONE);
+                        write_trace(context);
+
+                        let stack = &mut context.stack;
+                        debug_assertions(stack, orig_subject);
+                        debug_assertions(stack, subject);
+                        debug_assertions(stack, res);
+
+                        stack.preserve(&mut context.cache);
+                        stack.preserve(&mut context.cold);
+                        stack.preserve(&mut context.warm);
+                        stack.preserve(&mut res);
+                        stack.frame_pop();
+
+                        debug_assertions(stack, orig_subject);
+                        debug_assertions(stack, res);
+
+                        break Ok(res);
+                    }
+                    NockWork::Work2(ref mut vale) => {
+                        match cold_paths::step_work2(context, vale, &mut subject, &mut res, &space)
+                        {
+                            Ok(_) => continue,
+                            Err(err) => break Err(err),
+                        }
+                    }
+                    NockWork::Work11S(ref mut sint) => {
+                        match cold_paths::step_work11s(
+                            context, sint, &mut subject, &mut res, &space,
+                        ) {
+                            Ok(_) => {}
+                            Err(err) => {
+                                break Err(err);
+                            }
+                        };
+                    }
+                    NockWork::Work12(scry) => {
+                        match cold_paths::step_work12(context, scry, &mut res, &space) {
+                            Ok(_) => continue,
+                            Err(err) => break Err(err),
+                        }
+                    }
+                };
+            }
         }
     };
 
@@ -2073,10 +2126,8 @@ mod hint {
 
                         let toon_cell = CellHandle::new(toon, &space);
                         if unsafe { !toon_cell.head().noun().raw_equals(&D(2)) } {
-                            // +mook will only ever return a $toon with non-%2 head if that's what it was given as
-                            // input. Since we control the input for this call exactly, there must exist a programming
-                            // error in Ares if this occurs.
-                            panic!("serf: %hela: mook returned invalid tone");
+                            flog!(context, "serf: %hela: mook returned invalid tone");
+                            return None;
                         }
 
                         let mut list = toon_cell.tail().noun();
@@ -2096,9 +2147,8 @@ mod hint {
                         None
                     }
                     Err(_) => {
-                        // +mook should only ever bail if the input is not [%2 (list)]. Since we control the input
-                        // for this call exactly, there must exist a programming error in Ares if this occurs.
-                        panic!("serf: unrecoverable stack trace error");
+                        flog!(context, "serf: %hela: failed to format stack trace");
+                        None
                     }
                 }
             }
@@ -2130,7 +2180,9 @@ mod hint {
                 context.cache = cache.insert(stack, &mut key, res);
             }
             tas!(b"hand") | tas!(b"hunk") | tas!(b"lose") | tas!(b"mean") | tas!(b"spot") => {
-                mean_pop(stack);
+                if hint.is_some() {
+                    mean_pop(stack);
+                }
             }
             tas!(b"fast") => {
                 if let Some(clue) = hint {
@@ -2374,5 +2426,49 @@ mod tests {
             matches!(result, Err(Error::Deterministic(Mote::Exit, _))),
             "expected deterministic BAIL_EXIT, got {result:?}"
         );
+    }
+
+    #[test]
+    fn interpret_restores_frame_pointer_and_running_status_on_try_or_bail_and_work2_bail() {
+        let context = &mut init_context();
+        let frame_before = context.stack.get_frame_pointer();
+
+        // Invalid atom formula hits `try_or_bail!` before entering the main loop.
+        let direct_bail = interpret(context, D(0), D(99));
+        assert!(direct_bail.is_err());
+        assert!(
+            std::ptr::eq(context.stack.get_frame_pointer(), frame_before),
+            "frame pointer leaked on top-level try_or_bail!"
+        );
+        assert_eq!(
+            context.running_status.load(Ordering::SeqCst),
+            NockCancelToken::RUNNING_IDLE
+        );
+
+        // `[0 2 [1 0] [1 99]]` fails inside `cold_paths::step_work2` pushing atom formula `99`.
+        let sub_formula = T(&mut context.stack, &[D(1), D(0)]);
+        let bad_formula = T(&mut context.stack, &[D(1), D(99)]);
+        let work2_formula = T(&mut context.stack, &[D(2), sub_formula, bad_formula]);
+        let work2_bail = interpret(context, D(0), work2_formula);
+        assert!(work2_bail.is_err());
+        assert!(
+            std::ptr::eq(context.stack.get_frame_pointer(), frame_before),
+            "frame pointer leaked on Work2 bail"
+        );
+        assert_eq!(
+            context.running_status.load(Ordering::SeqCst),
+            NockCancelToken::RUNNING_IDLE
+        );
+    }
+
+    #[test]
+    fn static_mean_hint_does_not_underflow_mean_stack() {
+        let context = &mut init_context();
+        let body = T(&mut context.stack, &[D(0), D(1)]);
+        let hint_formula = T(&mut context.stack, &[D(11), D(tas!(b"mean")), body]);
+        // Wrap in Nock 4 so the static hint runs in non-tail position and enters match_post_nock.
+        let formula = T(&mut context.stack, &[D(4), hint_formula]);
+        let res = interpret(context, D(42), formula).expect("static %mean hint should succeed");
+        assert!(unsafe { res.raw_equals(&D(43)) });
     }
 }
