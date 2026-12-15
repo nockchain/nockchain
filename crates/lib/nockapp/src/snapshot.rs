@@ -562,11 +562,7 @@ pub(crate) fn maybe_create_rotating_snapshot(
     let Some(interval) = rotating_snapshot_interval_time else {
         return Ok(RotatingSnapshotBuildStatus::NotCreated);
     };
-    if cumulative_processing_time < interval
-        || retention.pending()
-        || retention.stopping()
-        || event_log.pruning_pending()
-    {
+    if cumulative_processing_time < interval || retention.pending() || retention.stopping() {
         return Ok(RotatingSnapshotBuildStatus::NotCreated);
     }
     let created_at_ms = current_time_ms()?;
@@ -2072,33 +2068,61 @@ mod tests {
     }
 
     #[test]
-    fn rollover_drains_authorized_batches_before_retiring_the_pair() {
+    fn rollover_supersedes_backlogged_pruning_and_preserves_replay_on_restart() {
         let mut fixture = RotationFixture::new();
-        for n in 1..=20 {
+        // Start rotating over an existing archive. By the time verification
+        // finishes, another rotation is due and most of the prefix remains.
+        for n in 1..=60 {
             fixture.log.append_event(&rotation_entry(n)).unwrap();
-            if n == 10 || n == 20 {
+            if n == 40 || n == 50 {
                 assert!(fixture.rotate(n).created());
             }
         }
         let pair = fixture.log.ready_rotating_snapshots().unwrap();
-        // The verifier returns after ten more accepted events; rollover
-        // is already due, but the first four deletes cannot cover a cycle.
-        for n in 21..=30 {
+        fixture.retention.finish(&mut fixture.log, 60).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 4);
+        assert!(matches!(
+            fixture.rotate(60),
+            RotatingSnapshotBuildStatus::Created
+        ));
+        assert!(!Path::new(&pair[1].pma_path).exists());
+
+        // An append before the new pair is verified must not use the old target.
+        fixture.log.append_event(&rotation_entry(61)).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 4);
+        fixture.retention.finish(&mut fixture.log, 61).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 8);
+        let tip = 73;
+        for n in 62..=tip {
             fixture.log.append_event(&rotation_entry(n)).unwrap();
         }
-        fixture.retention.finish(&mut fixture.log, 30).unwrap();
-        for (n, floor) in [(30, 4), (31, 8)] {
-            assert_eq!(fixture.log.replay_floor().unwrap(), floor);
-            assert!(!fixture.rotate(n).created());
-            assert_eq!(fixture.log.ready_rotating_snapshots().unwrap(), pair);
-            fixture.log.append_event(&rotation_entry(n + 1)).unwrap();
+        assert_eq!(fixture.log.replay_floor().unwrap(), 50);
+
+        let config = EventLogConfig {
+            path: fixture.log.path().to_owned(),
+            rotating_retention: true,
+        };
+        let path = fixture.pma.path().clone();
+        drop(fixture.retention);
+        drop(fixture.log);
+        drop(fixture.pma);
+        fs::remove_file(&path).unwrap();
+        let mut log = EventLog::open(config).unwrap();
+        let next = log.ready_rotating_snapshots().unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0].event_num, 60);
+        assert_eq!(next[1], pair[0]);
+        assert_eq!(log.replay_floor().unwrap(), 50);
+        for snapshot in next {
+            let restored = restore_verified_snapshot(&snapshot, &path).unwrap();
+            assert_eq!(restored.event_num, snapshot.event_num);
+            let suffix = log.replay_events_after(restored.event_num).unwrap();
+            assert_eq!(suffix.len() as u64, tip - restored.event_num);
+            for (n, entry) in (restored.event_num + 1..=tip).zip(suffix) {
+                assert_eq!(entry.event_num, n);
+                assert_eq!(entry.job_jam, [n as u8]);
+            }
         }
-        assert_eq!(fixture.log.replay_floor().unwrap(), 10);
-        assert!(fixture.rotate(32).created());
-        assert!(!Path::new(&pair[1].pma_path).exists());
-        fixture.log.append_event(&rotation_entry(33)).unwrap();
-        assert_eq!(fixture.log.replay_floor().unwrap(), 10);
-        assert_eq!(fixture.log.replay_events_after(10).unwrap().len(), 23);
     }
 
     #[test]

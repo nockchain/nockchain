@@ -2813,12 +2813,7 @@ impl Serf {
                 return;
             }
         }
-        if self.cumulative_event_processing_time_since_snapshot < interval
-            || self
-                .event_log
-                .as_ref()
-                .is_some_and(EventLog::pruning_pending)
-        {
+        if self.cumulative_event_processing_time_since_snapshot < interval {
             return;
         }
         let kernel_root_raw = {

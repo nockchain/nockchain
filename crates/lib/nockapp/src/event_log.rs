@@ -311,12 +311,6 @@ impl EventLog {
         event_num_from_sqlite(load_meta_i64(&mut self.conn, PRUNED_THROUGH)?.unwrap_or(0))
     }
 
-    // A successful append advances this finite target by up to four rows.
-    // Do not retire either authorizing image until the target is drained.
-    pub(crate) fn pruning_pending(&self) -> bool {
-        self.prune_target.is_some()
-    }
-
     // Only called by the single writer after both rotating images were verified.
     // A restart discards the pending target until another successful rotation.
     pub(crate) fn retain_after_rotation(
@@ -388,14 +382,20 @@ impl EventLog {
         snapshot: &ReadySnapshotRecord,
     ) -> Result<i64, EventLogError> {
         let row = NewSnapshotRow::try_from_record(snapshot)?;
-        self.conn.immediate_transaction(|conn| {
-            diesel::insert_into(snapshots::table)
-                .values(&row)
-                .execute(conn)?;
-            let snapshot_id = last_insert_rowid(conn)?;
-            store_meta_i64(conn, ACTIVE_SNAPSHOT_ID_KEY, snapshot_id)?;
-            Ok(snapshot_id)
-        })
+        let snapshot_id = self
+            .conn
+            .immediate_transaction::<_, EventLogError, _>(|conn| {
+                diesel::insert_into(snapshots::table)
+                    .values(&row)
+                    .execute(conn)?;
+                let snapshot_id = last_insert_rowid(conn)?;
+                store_meta_i64(conn, ACTIVE_SNAPSHOT_ID_KEY, snapshot_id)?;
+                Ok(snapshot_id)
+            })?;
+        // Publication supersedes the verified pair, even if retiring its
+        // oldest image fails. Only a fresh verification can resume pruning.
+        self.prune_target = None;
+        Ok(snapshot_id)
     }
 
     pub(crate) fn quick_check(&mut self) -> Result<(), EventLogError> {
