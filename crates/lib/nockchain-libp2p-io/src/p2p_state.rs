@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use libp2p::core::ConnectedPoint;
@@ -193,7 +193,31 @@ struct PeerRequestHealth {
     failures: u64,
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
-    last_chain_progress: Option<Instant>,
+    last_exhausted_height_error: Option<Instant>,
+    last_chain_progress: Option<(Instant, u64)>,
+    direct_selection: Option<(Arc<OnceLock<Instant>>, u64)>,
+}
+
+impl PeerRequestHealth {
+    fn latest_progress(&self) -> Option<(Instant, u64)> {
+        let direct = self
+            .direct_selection
+            .as_ref()
+            .and_then(|(selection, height)| selection.get().map(|at| (*at, *height)));
+        self.last_chain_progress.max(direct)
+    }
+
+    fn recent_progress_height(&self, now: Instant) -> Option<u64> {
+        let (at, height) = self.latest_progress()?;
+        (now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW).then_some(height)
+    }
+
+    fn has_recent_height_error(&self, now: Instant) -> bool {
+        self.last_exhausted_height_error.is_some_and(|failed_at| {
+            now.duration_since(failed_at) < PREFETCH_BANDWIDTH_WINDOW
+                && self.latest_progress().is_none_or(|(at, _)| at <= failed_at)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -289,10 +313,7 @@ pub enum BlockSource {
     /// Block arrived via inbound gossip / request-response with a height
     /// above the current frontier. The original deferred-block flow.
     Gossip,
-    /// Block arrived via an explicit catch-up prefetch request. Phase 4
-    /// will mint these; Phase 2 only adds the variant so the buffer can
-    /// distinguish provenance for metrics and invalidation.
-    #[allow(dead_code)]
+    /// Explicit catch-up prefetch. Delivery also requires kernel demand.
     Prefetch,
 }
 
@@ -301,12 +322,16 @@ struct DeferredHeardBlock {
     peer_id: PeerId,
     fact: NockchainFact,
     retained_bytes: u64,
-    /// Provenance of the buffered block. Phase 4 (catch-up prefetch trigger)
-    /// reads this for cache-hit attribution and reorg invalidation; Phase 2
-    /// only sets it. The `dead_code` allow keeps the field visible to
-    /// downstream phases without churning the warning.
-    #[allow(dead_code)]
     source: BlockSource,
+}
+
+impl DeferredHeardBlock {
+    fn eligible_at_frontier(&self, requested: bool) -> bool {
+        match self.source {
+            BlockSource::Gossip => true,
+            BlockSource::Prefetch => requested,
+        }
+    }
 }
 
 pub(crate) struct DeferredFlushEntry {
@@ -321,6 +346,7 @@ pub(crate) struct DeferredFlushEntry {
 struct DeferredFlushLease {
     peer_id: PeerId,
     retained_bytes: u64,
+    request_generation: Option<u64>,
     valid: bool,
 }
 
@@ -538,7 +564,8 @@ pub struct OutboundRequestContext {
     // Cache both range and non-range classification once issued; response
     // accounting must not cue the original request again.
     pub(crate) issued_prefetch_range: Option<Option<(u64, u8)>>,
-    pub(crate) response_bytes: Option<usize>,
+    response_received_at: Option<Instant>,
+    session_closed: bool,
 }
 
 impl OutboundRequestContext {
@@ -555,7 +582,8 @@ impl OutboundRequestContext {
             request_endpoints: RequestEndpoints::new(),
             response_endpoint: None,
             issued_prefetch_range: None,
-            response_bytes: None,
+            response_received_at: None,
+            session_closed: false,
         }
     }
 
@@ -689,7 +717,8 @@ pub struct P2PState {
     seen_tx_order: VecDeque<(u64, String)>,
     seen_tx_generation: BTreeMap<String, u64>,
     next_seen_tx_generation: u64,
-    processing_blocks: BTreeMap<String, Instant>,
+    processing_blocks: BTreeMap<String, (Instant, u64)>,
+    block_claim_generation: u64,
     processing_txs: BTreeMap<String, Instant>,
     pub block_cache: BTreeMap<u64, NounSlab>,
     pub tx_cache: BTreeMap<String, NounSlab>,
@@ -703,9 +732,10 @@ pub struct P2PState {
     /// Bounded by the connected peer set.
     elders_inflight: BTreeMap<PeerId, Instant>,
     peer_request_health: BTreeMap<PeerId, PeerRequestHealth>,
-    /// Independent round-robin positions for progress, configured and ordinary peers.
-    block_height_peer_cursors: [AtomicUsize; 3],
+    /// Independent round-robin positions for progress, configured, ordinary and fallback peers.
+    block_height_peer_cursors: [AtomicUsize; 4],
     deferred_heard_blocks: BTreeMap<u64, BTreeMap<String, DeferredHeardBlock>>,
+    deferred_ready: Arc<tokio::sync::Notify>,
     /// Leased worker entries still occupy buffer capacity until completed.
     deferred_flush_inflight: BTreeMap<u64, BTreeMap<String, DeferredFlushLease>>,
     deferred_heard_block_count_by_peer: BTreeMap<PeerId, usize>,
@@ -715,7 +745,8 @@ pub struct P2PState {
     deferred_heard_block_total_bytes_cap: u64,
     deferred_heard_block_per_peer_bytes_cap: u64,
     kernel_block_height_request_order: VecDeque<u64>,
-    kernel_requested_block_heights: BTreeSet<u64>,
+    kernel_requested_block_heights: BTreeMap<u64, u64>,
+    kernel_request_generation: u64,
     /// Peers that returned a `Decode` error for a block-with-txs bundle
     /// request. We stick them on this set so subsequent `by-height` requests
     /// to the same peer fall back to the classic `%block %by-height` shape
@@ -830,6 +861,7 @@ impl P2PState {
             seen_tx_generation: BTreeMap::new(),
             next_seen_tx_generation: 0,
             processing_blocks: BTreeMap::new(),
+            block_claim_generation: 0,
             processing_txs: BTreeMap::new(),
             block_cache: BTreeMap::new(),
             tx_cache: BTreeMap::new(),
@@ -843,6 +875,7 @@ impl P2PState {
             peer_request_health: BTreeMap::new(),
             block_height_peer_cursors: std::array::from_fn(|_| AtomicUsize::new(0)),
             deferred_heard_blocks: BTreeMap::new(),
+            deferred_ready: Arc::new(tokio::sync::Notify::new()),
             deferred_flush_inflight: BTreeMap::new(),
             deferred_heard_block_count_by_peer: BTreeMap::new(),
             deferred_heard_block_total_count: 0,
@@ -851,7 +884,8 @@ impl P2PState {
             deferred_heard_block_total_bytes_cap: DEFERRED_HEARD_BLOCK_TOTAL_BYTES_CAP,
             deferred_heard_block_per_peer_bytes_cap: DEFERRED_HEARD_BLOCK_PER_PEER_BYTES_CAP,
             kernel_block_height_request_order: VecDeque::new(),
-            kernel_requested_block_heights: BTreeSet::new(),
+            kernel_requested_block_heights: BTreeMap::new(),
+            kernel_request_generation: 0,
             non_bundle_capable_peers: BTreeSet::new(),
             non_range_capable_peers: BTreeSet::new(),
             inflight_prefetches: BTreeMap::new(),
@@ -1174,9 +1208,11 @@ impl P2PState {
                     matches!(protocol, libp2p::multiaddr::Protocol::P2p(expected) if expected == *peer)
                 }) || self.outbound_connection_matches_address(*id, peer, configured)
             });
-            let useful = self.peer_request_health.get(peer).is_some_and(|health| {
-                health.last_chain_progress.is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
-            });
+            let useful = self
+                .peer_request_health
+                .get(peer)
+                .and_then(|health| health.recent_progress_height(now))
+                .is_some();
             (!protected && !useful).then_some(*id)
         })
     }
@@ -1447,6 +1483,30 @@ impl P2PState {
         health.last_failure = Some(now);
     }
 
+    pub(crate) fn record_exhausted_height_response(
+        &mut self,
+        request_id: OutboundRequestId,
+        peer_id: PeerId,
+        received_at: Instant,
+    ) {
+        // Recheck the retained entry under the same lock as the health update:
+        // the consumer may have cloned its context before the last socket closed.
+        if let Some(context) = self.current_outbound_request(request_id, peer_id) {
+            self.record_exhausted_height_error(
+                peer_id,
+                context.response_received_at.unwrap_or(received_at),
+            );
+        }
+    }
+
+    pub(crate) fn record_exhausted_height_error(&mut self, peer_id: PeerId, at: Instant) {
+        // A delayed response must not recreate health for a closed session.
+        if self.peer_connections.contains_key(&peer_id) {
+            let health = self.peer_request_health.entry(peer_id).or_default();
+            health.last_exhausted_height_error = health.last_exhausted_height_error.max(Some(at));
+        }
+    }
+
     pub(crate) fn set_configured_recovery_peers(
         &mut self,
         initial: Arc<[Multiaddr]>,
@@ -1458,8 +1518,11 @@ impl P2PState {
 
     /// Height demand and alternate retries rank only after the caller removes
     /// attempted peers and the shared health policy removes ineligible peers.
+    /// Progress favors extending the chain, not fetching a competing block at
+    /// an accepted height. Direct selection can precede the frontier's %seen.
     pub(crate) fn select_block_height_request_peer(
         &self,
+        height: u64,
         target_peers: Vec<PeerId>,
         exclusions: &PeerExclusions,
     ) -> Option<PeerId> {
@@ -1468,12 +1531,14 @@ impl P2PState {
             .eligible_request_peers(target_peers, exclusions)
             .into_iter()
             .map(|peer| {
-                let recent_progress = self.peer_request_health.get(&peer).is_some_and(|health| {
-                    health
-                        .last_chain_progress
-                        .is_some_and(|at| now.duration_since(at) < PREFETCH_BANDWIDTH_WINDOW)
-                });
-                let priority = if recent_progress {
+                let health = self.peer_request_health.get(&peer);
+                let priority = if health.is_some_and(|health| health.has_recent_height_error(now)) {
+                    3
+                } else if height >= self.first_negative
+                    && health
+                        .and_then(|health| health.recent_progress_height(now))
+                        .is_some_and(|supplied| height > supplied)
+                {
                     0
                 } else if self.has_configured_recovery_connection(&peer) {
                     1
@@ -1760,10 +1825,53 @@ impl P2PState {
         }
     }
 
+    /// Directly accepted pages skip %track. The native result can publish
+    /// their source before %request for the next height, without locking the
+    /// async driver state from the kernel callback. The traffic cop dispatches
+    /// one poke at a time, so the preceding observation has already retired.
+    pub(crate) fn watch_direct_block_selection(
+        &mut self,
+        peer: PeerId,
+        block_id: &str,
+        height: u64,
+        selection: Arc<OnceLock<Instant>>,
+    ) {
+        if height < self.first_negative
+            || !self.peer_connections.contains_key(&peer)
+            || self.validated_block_sources.contains_key(block_id)
+        {
+            return;
+        }
+        let health = self.peer_request_health.entry(peer).or_default();
+        health.last_chain_progress = health.latest_progress();
+        health.direct_selection = Some((selection, height));
+    }
+
     pub(crate) fn record_accepted_chain_progress(&mut self, block_id: &str, height: u64) {
         if height < self.first_negative {
             return;
         }
+        // A height-bearing %seen can arrive before or after the worker retires
+        // its lease. A direct response has no lease cleanup at all. Retire the
+        // accepted digest in either case, not competing material at this height.
+        if self.remove_deferred_entry(height, block_id).is_some() {
+            self.note_deferred_changed();
+        }
+        let other_leases = self
+            .deferred_flush_inflight
+            .get_mut(&height)
+            .is_some_and(|leases| {
+                let Some(lease) = leases.get_mut(block_id) else {
+                    return true;
+                };
+                // Keep charging this slab until retirement, including on cancellation.
+                lease.valid = false;
+                leases.len() > 1
+            });
+        if !other_leases && !self.has_deferred_block_at_height(height) {
+            self.forget_kernel_block_height_request(height);
+        }
+
         let Some(peers) = self.validated_block_sources.get(block_id) else {
             return;
         };
@@ -1773,7 +1881,7 @@ impl P2PState {
                 self.peer_request_health
                     .entry(*peer)
                     .or_default()
-                    .last_chain_progress = Some(now);
+                    .last_chain_progress = Some((now, height));
                 debug!(peer_id = %peer, block_id, height, "Peer supplied newly accepted chain data");
             }
         }
@@ -1865,7 +1973,11 @@ impl P2PState {
     }
 
     fn forget_kernel_block_height_request(&mut self, height: u64) {
-        if self.kernel_requested_block_heights.remove(&height) {
+        if self
+            .kernel_requested_block_heights
+            .remove(&height)
+            .is_some()
+        {
             self.kernel_block_height_request_order
                 .retain(|requested_height| *requested_height != height);
         }
@@ -1920,6 +2032,13 @@ impl P2PState {
         // Request-response emits actual response/failure events for closing
         // streams. Retain their issued endpoint snapshots until that terminal
         // event (and any already-running response consumer) retires them.
+        if let Some(requests) = self.peer_to_outbound_requests.get(peer_id) {
+            for id in requests {
+                if let Some(context) = self.outbound_requests.get_mut(id) {
+                    context.session_closed = true;
+                }
+            }
+        }
         self.inbound_req_res_inflight.remove(peer_id);
         self.peer_stats.remove(peer_id);
         self.peer_request_health.remove(peer_id);
@@ -2349,7 +2468,7 @@ impl P2PState {
                     && self
                         .outbound_requests
                         .get(*id)
-                        .is_some_and(|context| context.response_bytes.is_none())
+                        .is_some_and(|context| context.response_received_at.is_none())
             })
             .count()
     }
@@ -2799,14 +2918,20 @@ impl P2PState {
     /// fills demand-driven: a prefetched deferred block is flushable only
     /// after the matching `%request %block %by-height` has been observed.
     pub fn note_kernel_block_height_requested(&mut self, height: u64) {
-        if self.kernel_requested_block_heights.insert(height) {
+        // Repeated demand supersedes outstanding leases without growing the FIFO.
+        self.kernel_request_generation = self.kernel_request_generation.wrapping_add(1);
+        if self
+            .kernel_requested_block_heights
+            .insert(height, self.kernel_request_generation)
+            .is_none()
+        {
             self.kernel_block_height_request_order.push_back(height);
             self.evict_kernel_block_height_requests();
         }
     }
 
     pub fn has_kernel_block_height_request(&self, height: u64) -> bool {
-        self.kernel_requested_block_heights.contains(&height)
+        self.kernel_requested_block_heights.contains_key(&height)
     }
 
     /// Returns true when an elders request identified by `key` (block id +
@@ -2885,7 +3010,7 @@ impl P2PState {
         allow_seen_replay: bool,
         now: Instant,
     ) -> bool {
-        if let Some(claimed_at) = self.processing_blocks.get(block_id) {
+        if let Some((claimed_at, _)) = self.processing_blocks.get(block_id) {
             // A poke completes in milliseconds; a claim this old means some
             // delivery path failed to release it (livenet wedges 2026-06-06
             // and 2026-06-11 were exactly this). Expire it so the leak
@@ -2908,7 +3033,9 @@ impl P2PState {
             self.processing_blocks.remove(block_id);
             return false;
         }
-        self.processing_blocks.insert(block_id.to_owned(), now);
+        self.block_claim_generation = self.block_claim_generation.wrapping_add(1);
+        self.processing_blocks
+            .insert(block_id.to_owned(), (now, self.block_claim_generation));
         true
     }
 
@@ -3020,6 +3147,19 @@ impl P2PState {
                 self.seen_txs.remove(&tx_id);
                 self.seen_tx_generation.remove(&tx_id);
             }
+        }
+    }
+
+    pub(crate) fn processing_block_claim(&self, block_id: &str) -> Option<u64> {
+        self.processing_blocks
+            .get(block_id)
+            .map(|(_, generation)| *generation)
+    }
+
+    // Retirement can race a new claim for the same digest, even in one clock tick.
+    pub(crate) fn cancel_processing_block_claim(&mut self, block_id: &str, claim: u64) {
+        if self.processing_block_claim(block_id) == Some(claim) {
+            self.cancel_processing_block(block_id);
         }
     }
 
@@ -3168,16 +3308,21 @@ impl P2PState {
             .get(&height)
             .is_some_and(|blocks| blocks.contains_key(&block_id));
         self.note_deferred_changed();
+        if retained {
+            debug!(
+                target: "nockchain::deferred_flush",
+                monotonic_us = crate::traffic_cop::observation_time_us(),
+                %block_id, height, frontier = self.first_negative, ?source,
+                "Retained deferred heard-block"
+            );
+            self.wake_deferred_at_height(height);
+        }
         retained
     }
 
     /// Returns true if at least one block at `height` is currently held in
-    /// the deferred buffer. Used by `handle_effect_with_dispatcher` to
-    /// suppress redundant outbound block-by-height requests when the block
-    /// is already locally buffered (Phase 2 of catch-up prefetch). The
-    /// buffered block is delivered to the kernel by the existing
-    /// `FlushDeferredHeardBlocks` path after the next `%seen %block`
-    /// effect advances `first_negative`.
+    /// the deferred buffer. A retained prefetch still needs kernel demand
+    /// and a sufficient seen frontier before the worker can lease it.
     pub fn has_deferred_block_at_height(&self, height: u64) -> bool {
         self.deferred_heard_blocks
             .get(&height)
@@ -3208,10 +3353,7 @@ impl P2PState {
         if height > self.first_negative {
             return false;
         }
-        match block.source {
-            BlockSource::Gossip => true,
-            BlockSource::Prefetch => self.kernel_requested_block_heights.contains(&height),
-        }
+        block.eligible_at_frontier(self.has_kernel_block_height_request(height))
     }
 
     /// Returns true when `height` is buffered and no longer ahead of the
@@ -3267,6 +3409,38 @@ impl P2PState {
         self.note_deferred_changed();
     }
 
+    pub(crate) fn deferred_ready(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.deferred_ready)
+    }
+
+    // One permit covers any number of insertions. Only the state under the
+    // mutex determines eligibility; the permit never authorizes a route.
+    fn notify_deferred_ready(&self) {
+        debug!(
+            target: "nockchain::deferred_flush",
+            monotonic_us = crate::traffic_cop::observation_time_us(),
+            frontier = self.first_negative,
+            "Deferred work eligible"
+        );
+        self.deferred_ready.notify_one();
+    }
+
+    pub(crate) fn wake_deferred_at_height(&self, height: u64) -> bool {
+        if height > self.first_negative || !self.has_ready_deferred_block_at_height(height) {
+            return false;
+        }
+        self.notify_deferred_ready();
+        true
+    }
+
+    pub(crate) fn wake_deferred_if_ready(&self) -> bool {
+        let ready = self.has_ready_deferred_heard_blocks();
+        if ready {
+            self.notify_deferred_ready();
+        }
+        ready
+    }
+
     pub fn has_ready_deferred_heard_blocks(&self) -> bool {
         self.deferred_heard_blocks
             .iter()
@@ -3279,52 +3453,46 @@ impl P2PState {
     }
 
     pub(crate) fn take_ready_deferred_heard_block_entries(&mut self) -> Vec<DeferredFlushEntry> {
-        let ready_heights = self
-            .deferred_heard_blocks
-            .keys()
-            .copied()
-            .take_while(|height| *height <= self.first_negative)
-            .collect::<Vec<_>>();
         let mut ready = Vec::new();
-        for height in ready_heights {
-            let Some(blocks) = self.deferred_heard_blocks.remove(&height) else {
-                continue;
-            };
-            let requested = self.kernel_requested_block_heights.contains(&height);
-            let mut retained = BTreeMap::new();
-            for (block_id, block) in blocks {
-                let flushable = match block.source {
-                    BlockSource::Gossip => true,
-                    BlockSource::Prefetch => requested,
-                };
-                if flushable {
-                    self.deferred_flush_inflight
-                        .entry(height)
-                        .or_default()
-                        .insert(
+        let requests = &self.kernel_requested_block_heights;
+        let inflight = &mut self.deferred_flush_inflight;
+        // Neither an empty wake nor a busy height should rebuild retained
+        // prefetches. Drain in height and digest order, removing empty buckets.
+        let drained =
+            self.deferred_heard_blocks
+                .extract_if(..=self.first_negative, |height, blocks| {
+                    let request_generation = requests.get(height).copied();
+                    let requested = request_generation.is_some();
+                    for (block_id, block) in
+                        blocks.extract_if(.., |_, block| block.eligible_at_frontier(requested))
+                    {
+                        debug!(
+                            target: "nockchain::deferred_flush",
+                            monotonic_us = crate::traffic_cop::observation_time_us(),
+                            %block_id, height = *height,
+                            "Leased deferred heard-block"
+                        );
+                        inflight.entry(*height).or_default().insert(
                             block_id.clone(),
                             DeferredFlushLease {
                                 peer_id: block.peer_id,
                                 retained_bytes: block.retained_bytes,
+                                request_generation,
                                 valid: true,
                             },
                         );
-                    ready.push(DeferredFlushEntry {
-                        height,
-                        block_id,
-                        peer_id: block.peer_id,
-                        fact: block.fact,
-                        source: block.source,
-                        retained_bytes: block.retained_bytes,
-                    });
-                } else {
-                    retained.insert(block_id, block);
-                }
-            }
-            if !retained.is_empty() {
-                self.deferred_heard_blocks.insert(height, retained);
-            }
-        }
+                        ready.push(DeferredFlushEntry {
+                            height: *height,
+                            block_id,
+                            peer_id: block.peer_id,
+                            fact: block.fact,
+                            source: block.source,
+                            retained_bytes: block.retained_bytes,
+                        });
+                    }
+                    blocks.is_empty()
+                });
+        drained.for_each(drop);
         if !ready.is_empty() {
             self.note_deferred_changed();
         }
@@ -3353,13 +3521,20 @@ impl P2PState {
         {
             self.deferred_flush_inflight.remove(&entry.height);
         }
-        self.decrement_deferred_accounting(lease.peer_id, lease.retained_bytes);
-        if !self.deferred_flush_inflight.contains_key(&entry.height)
-            && !self.deferred_heard_blocks.contains_key(&entry.height)
-        {
-            self.forget_kernel_block_height_request(entry.height);
-        }
+        self.retire_deferred_lease(entry.height, lease);
         self.note_deferred_changed();
+    }
+
+    fn retire_deferred_lease(&mut self, height: u64, lease: DeferredFlushLease) {
+        self.decrement_deferred_accounting(lease.peer_id, lease.retained_bytes);
+        // Acceptance can release the request while its slab is still on loan.
+        // Retirement must never release a later request for that same height.
+        if !self.deferred_flush_inflight.contains_key(&height)
+            && !self.deferred_heard_blocks.contains_key(&height)
+            && self.kernel_requested_block_heights.get(&height) == lease.request_generation.as_ref()
+        {
+            self.forget_kernel_block_height_request(height);
+        }
     }
 
     pub(crate) fn requeue_deferred_heard_block_entries(
@@ -3384,15 +3559,12 @@ impl P2PState {
             if !lease.valid {
                 let height = entry.height;
                 drop(entry);
-                self.decrement_deferred_accounting(lease.peer_id, lease.retained_bytes);
-                if !self.deferred_flush_inflight.contains_key(&height)
-                    && !self.deferred_heard_blocks.contains_key(&height)
-                {
-                    self.forget_kernel_block_height_request(height);
-                }
+                self.retire_deferred_lease(height, lease);
                 continue;
             }
-            if entry.source == BlockSource::Prefetch {
+            if entry.source == BlockSource::Prefetch
+                && !self.has_kernel_block_height_request(entry.height)
+            {
                 self.note_kernel_block_height_requested(entry.height);
             }
             self.deferred_heard_blocks
@@ -3615,6 +3787,15 @@ impl P2PState {
         self.outbound_requests.get(&request_id)
     }
 
+    pub(crate) fn current_outbound_request(
+        &self,
+        request_id: OutboundRequestId,
+        peer_id: PeerId,
+    ) -> Option<&OutboundRequestContext> {
+        self.outbound_request_context(request_id)
+            .filter(|context| context.peer_id == peer_id && !context.session_closed)
+    }
+
     pub(crate) fn charge_received_response(
         &mut self,
         request_id: OutboundRequestId,
@@ -3639,7 +3820,7 @@ impl P2PState {
             if is_prefetch && selected.is_none() {
                 return Err("range response ConnectionId is absent from issued endpoint snapshot");
             }
-            if context.response_bytes.is_some() {
+            if context.response_received_at.is_some() {
                 return Ok(None);
             }
             context.response_endpoint = selected.or_else(|| {
@@ -3652,7 +3833,7 @@ impl P2PState {
                     })
                 }
             });
-            context.response_bytes = Some(response_bytes);
+            context.response_received_at = Some(Instant::now());
             if !is_prefetch {
                 return Ok(None);
             }
@@ -5736,6 +5917,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release timing probe for retained prefetches"]
+    fn deferred_retained_scan_latency() {
+        for count in [1, 32, 128] {
+            let mut state = P2PState::new(isolated_test_metrics(), 100);
+            state.first_negative = count;
+            for height in 1..=count {
+                assert!(state.defer_heard_block_with_source(
+                    PeerId::random(),
+                    height,
+                    height.to_string(),
+                    dummy_heard_block_fact(),
+                    BlockSource::Prefetch,
+                ));
+            }
+            let bytes = state.deferred_heard_block_total_bytes();
+            let start = Instant::now();
+            for _ in 0..1000 {
+                assert!(
+                    std::hint::black_box(state.take_ready_deferred_heard_block_entries())
+                        .is_empty()
+                );
+            }
+            let elapsed_ns = start.elapsed().as_nanos();
+            assert_eq!(state.deferred_heard_block_total() as u64, count);
+            assert_eq!(state.deferred_heard_block_total_bytes(), bytes);
+            println!("parked={count} ns_per_scan={}", elapsed_ns / 1000);
+        }
+    }
+
+    #[test]
+    fn late_deferred_cleanup_cannot_cancel_a_replacement_block_claim() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let now = Instant::now();
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", false, now));
+        let old = state.processing_block_claim("a").unwrap();
+        state.finish_processing_block_seen("a");
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", true, now));
+        let current = state.processing_block_claim("a").unwrap();
+        state.cancel_processing_block_claim("a", old);
+        assert!(!state.try_start_processing_block_with_seen_replay_at("a", true, now));
+        state.cancel_processing_block_claim("a", current);
+        assert!(state.try_start_processing_block_with_seen_replay_at("a", true, now));
+    }
+
+    #[test]
     fn retained_future_gossip_hint_requires_current_frontier_and_pending_gossip() {
         let mut state = P2PState::new(isolated_test_metrics(), 100);
         let peer = PeerId::random();
@@ -5852,6 +6078,47 @@ mod tests {
     }
 
     #[test]
+    fn mixed_deferred_height_keeps_unrequested_prefetch_until_kernel_demand() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let peer = PeerId::random();
+        state.first_negative = 11;
+        for (id, source) in [
+            ("a", BlockSource::Gossip),
+            ("b", BlockSource::Prefetch),
+            ("c", BlockSource::Gossip),
+        ] {
+            assert!(state.defer_heard_block_with_source(
+                peer,
+                11,
+                id.into(),
+                dummy_heard_block_fact(),
+                source,
+            ));
+        }
+        let bytes = state.deferred_heard_block_total_bytes();
+        let ready = state.take_ready_deferred_heard_block_entries();
+        assert_eq!(
+            ready
+                .iter()
+                .map(|entry| entry.block_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert!(state.take_ready_deferred_heard_block_entries().is_empty());
+        assert_eq!(state.deferred_heard_block_total_bytes(), bytes);
+        for entry in &ready {
+            state.complete_deferred_heard_block_entry(entry);
+        }
+        assert_eq!(state.deferred_heard_block_total(), 1);
+        state.note_kernel_block_height_requested(11);
+        let final_batch = state.take_ready_deferred_heard_block_entries();
+        assert_eq!(final_batch.len(), 1);
+        assert_eq!(final_batch[0].block_id, "b");
+        state.complete_deferred_heard_block_entry(&final_batch[0]);
+        assert_eq!(state.deferred_heard_block_total_bytes(), 0);
+    }
+
+    #[test]
     fn prefetched_deferred_blocks_require_kernel_height_request_to_flush() {
         let mut state = P2PState::new(isolated_test_metrics(), 100);
         let peer_id = PeerId::random();
@@ -5904,6 +6171,83 @@ mod tests {
             state.complete_deferred_heard_block_entry(entry);
         }
         assert!(!state.has_deferred_block_at_height(11));
+    }
+
+    #[test]
+    fn accepted_digest_retires_only_its_own_deferred_copy() {
+        for leased in [false, true] {
+            let mut state = P2PState::new(isolated_test_metrics(), 100);
+            state.first_negative = 11;
+            state.note_kernel_block_height_requested(11);
+            let peer = PeerId::random();
+            for id in ["winner", "fork"] {
+                assert!(state.defer_heard_block_with_source(
+                    peer,
+                    11,
+                    id.into(),
+                    dummy_heard_block_fact(),
+                    BlockSource::Prefetch,
+                ));
+            }
+            let bytes = state.deferred_heard_block_total_bytes();
+            let active = leased.then(|| state.take_ready_deferred_heard_block_entries());
+            state.finish_processing_block_seen("winner");
+            state.record_accepted_chain_progress("winner", 11);
+            assert!(state.advance_seen_frontier(11));
+            assert!(state.has_kernel_block_height_request(11));
+            if let Some(active) = active {
+                assert_eq!(state.deferred_heard_block_total_bytes(), bytes);
+                assert!(!state.has_deferred_heard_block_lease(11, "winner"));
+                assert!(state.has_deferred_heard_block_lease(11, "fork"));
+                // Cancellation must not resurrect the already accepted copy.
+                state.requeue_deferred_heard_block_entries(active);
+            }
+            let ready = state.take_ready_deferred_heard_block_entries();
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].block_id, "fork");
+            state.complete_deferred_heard_block_entry(&ready[0]);
+            assert_eq!(state.deferred_heard_block_total_bytes(), 0);
+            assert!(!state.has_kernel_block_height_request(11));
+        }
+    }
+
+    #[test]
+    fn completed_deferred_lease_preserves_renewed_height_demand() {
+        for accepted in [false, true] {
+            let mut state = P2PState::new(isolated_test_metrics(), 100);
+            state.first_negative = 11;
+            state.note_kernel_block_height_requested(11);
+            let peer = PeerId::random();
+            assert!(state.defer_heard_block_with_source(
+                peer,
+                11,
+                "old".into(),
+                dummy_heard_block_fact(),
+                BlockSource::Prefetch,
+            ));
+            let old = state.take_ready_deferred_heard_block_entries();
+            if accepted {
+                state.finish_processing_block_seen("old");
+                state.record_accepted_chain_progress("old", 11);
+                assert!(state.advance_seen_frontier(11));
+                assert!(!state.has_kernel_block_height_request(11));
+            }
+            state.note_kernel_block_height_requested(11);
+            state.complete_deferred_heard_block_entry(&old[0]);
+            assert_eq!(state.deferred_heard_block_total_bytes(), 0);
+            assert!(state.defer_heard_block_with_source(
+                peer,
+                11,
+                "new".into(),
+                dummy_heard_block_fact(),
+                BlockSource::Prefetch,
+            ));
+            let renewed = state.take_ready_deferred_heard_block_entries();
+            assert_eq!(renewed.len(), 1);
+            assert_eq!(renewed[0].block_id, "new");
+            state.complete_deferred_heard_block_entry(&renewed[0]);
+            assert!(!state.has_kernel_block_height_request(11));
+        }
     }
 
     #[test]
@@ -6365,7 +6709,7 @@ mod tests {
         assert!(state
             .outbound_request_context(request_id)
             .unwrap()
-            .response_bytes
+            .response_received_at
             .is_none());
         state.remove_outbound_request(request_id);
         assert_eq!(state.total_outbound_request_count(), 0);
@@ -6826,12 +7170,9 @@ mod tests {
         state.record_accepted_chain_progress("pending", 1);
         assert_eq!(state.recovery_connection_to_reclaim(&[], &[]), None);
         state.first_negative = 2;
-        state
-            .peer_request_health
-            .get_mut(&peer)
-            .unwrap()
-            .last_chain_progress =
-            Some(Instant::now() - PREFETCH_BANDWIDTH_WINDOW - Duration::from_secs(1));
+        let expired = Instant::now() - PREFETCH_BANDWIDTH_WINDOW - Duration::from_secs(1);
+        let health = state.peer_request_health.get_mut(&peer).unwrap();
+        health.last_chain_progress = Some((expired, 1));
         state.record_accepted_chain_progress("pending", 1);
         state.record_request_success(peer);
         state.release_inbound_req_res(peer);
@@ -6905,7 +7246,7 @@ mod tests {
                 peers[0]
             };
             assert_eq!(
-                state.select_block_height_request_peer(peers.to_vec(), &exclusions),
+                state.select_block_height_request_peer(1, peers.to_vec(), &exclusions),
                 Some(expected),
                 "condition={condition}",
             );
@@ -6941,7 +7282,7 @@ mod tests {
             Arc::default(),
         );
         let configured_first = state
-            .select_block_height_request_peer(peers.clone(), &exclusions)
+            .select_block_height_request_peer(1, peers.clone(), &exclusions)
             .unwrap();
         assert!(peers[1..3].contains(&configured_first));
         state.track_block_id_str_and_peer("accepted".to_owned(), peers[4]);
@@ -6950,32 +7291,39 @@ mod tests {
         state.record_accepted_chain_progress("accepted", 1);
         state.first_negative = 2;
         let progress_first = state
-            .select_block_height_request_peer(peers.clone(), &exclusions)
+            .select_block_height_request_peer(2, peers.clone(), &exclusions)
             .unwrap();
         let progress_second = state
-            .select_block_height_request_peer(peers.clone(), &exclusions)
+            .select_block_height_request_peer(2, peers.clone(), &exclusions)
             .unwrap();
         assert_eq!(
             BTreeSet::from([progress_first, progress_second]),
             BTreeSet::from([peers[3], peers[4]]),
         );
         assert_eq!(
-            state.select_block_height_request_peer(vec![peers[4], peers[2]], &exclusions),
+            state.select_block_height_request_peer(2, vec![peers[4], peers[2]], &exclusions),
             Some(peers[4]),
         );
+        // Once another block advances the frontier, even a height above
+        // the supplier's last contribution can be a branch recovery.
+        state.advance_seen_frontier(2);
+        for height in [1, 2] {
+            let candidates = vec![peers[4], peers[2]];
+            assert_eq!(
+                state.select_block_height_request_peer(height, candidates, &exclusions),
+                Some(peers[2]),
+            );
+        }
+        let expired = Instant::now() - PREFETCH_BANDWIDTH_WINDOW - Duration::from_secs(1);
         for peer in &peers[3..] {
-            state
-                .peer_request_health
-                .get_mut(peer)
-                .unwrap()
-                .last_chain_progress =
-                Some(Instant::now() - PREFETCH_BANDWIDTH_WINDOW - Duration::from_secs(1));
+            let health = state.peer_request_health.get_mut(peer).unwrap();
+            health.last_chain_progress = Some((expired, 1));
         }
         // Reobserving an older accepted height cannot refresh source preference.
         state.record_accepted_chain_progress("accepted", 1);
         state.record_request_success(peers[3]);
         let configured_second = state
-            .select_block_height_request_peer(peers.clone(), &exclusions)
+            .select_block_height_request_peer(3, peers.clone(), &exclusions)
             .unwrap();
         assert_eq!(
             BTreeSet::from([configured_first, configured_second]),
@@ -6986,11 +7334,49 @@ mod tests {
         let ordinary = (0..peers.len())
             .map(|_| {
                 state
-                    .select_block_height_request_peer(peers.clone(), &exclusions)
+                    .select_block_height_request_peer(3, peers.clone(), &exclusions)
                     .unwrap()
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(ordinary, peers.iter().copied().collect());
+    }
+
+    #[test]
+    fn block_height_source_preference_recovers_after_expiry_or_verified_progress() {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        let exclusions = PeerExclusions::default();
+        let source = PeerId::random();
+        let other = PeerId::random();
+        let address: Multiaddr = "/ip4/203.0.113.9/udp/3000/quic-v1".parse().unwrap();
+        let alternate: Multiaddr = "/ip4/203.0.113.10/udp/3000/quic-v1".parse().unwrap();
+        for (index, peer, addr) in [(1, source, &address), (2, other, &alternate)] {
+            state.track_connection(
+                ConnectionId::new_unchecked(index),
+                peer,
+                addr,
+                dialer_endpoint(addr.clone()),
+            );
+        }
+        state.set_configured_recovery_peers(Arc::from([address]), Arc::default());
+        let select = |state: &P2PState| {
+            state.select_block_height_request_peer(2, vec![source, other], &exclusions)
+        };
+        let now = Instant::now();
+        state.record_exhausted_height_error(source, now - PREFETCH_BANDWIDTH_WINDOW);
+        assert_eq!(select(&state), Some(source));
+
+        state.record_exhausted_height_error(source, now - Duration::from_secs(1));
+        state.record_request_success(source);
+        assert_eq!(select(&state), Some(other));
+        assert!(exclusions.record_peer_request_failure(other));
+        assert_eq!(select(&state), Some(source));
+        exclusions.record_peer_request_success(&other);
+        assert_eq!(select(&state), Some(other));
+
+        let selection = Arc::new(OnceLock::new());
+        state.watch_direct_block_selection(source, "accepted", 1, selection.clone());
+        selection.set(now).unwrap();
+        assert_eq!(select(&state), Some(source));
     }
 
     #[test]
@@ -7001,7 +7387,7 @@ mod tests {
         let first_round = (0..peers.len())
             .map(|_| {
                 state
-                    .select_block_height_request_peer(peers.clone(), &exclusions)
+                    .select_block_height_request_peer(1, peers.clone(), &exclusions)
                     .unwrap()
             })
             .collect::<Vec<_>>();
@@ -7011,18 +7397,18 @@ mod tests {
         );
         for expected in first_round.iter().cycle().take(6) {
             assert_eq!(
-                state.select_block_height_request_peer(peers.clone(), &exclusions),
+                state.select_block_height_request_peer(1, peers.clone(), &exclusions),
                 Some(*expected),
             );
         }
         for _ in 0..4 {
             assert_eq!(
-                state.select_block_height_request_peer(vec![peers[1]], &exclusions),
+                state.select_block_height_request_peer(1, vec![peers[1]], &exclusions),
                 Some(peers[1]),
             );
         }
         assert_eq!(
-            state.select_block_height_request_peer(Vec::new(), &exclusions),
+            state.select_block_height_request_peer(1, Vec::new(), &exclusions),
             None
         );
     }

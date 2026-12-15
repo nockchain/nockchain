@@ -5419,7 +5419,7 @@ async fn raw_tx_request_replay_clears_processing_without_seen_effect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn buffered_seen_effect_queues_deferred_flush_without_waiting_on_swarm_queue() {
+async fn buffered_seen_effect_wakes_deferred_worker_without_swarm_actions() {
     let metrics = isolated_test_metrics();
     let state_arc = Arc::new(Mutex::new(P2PState::new(
         metrics.clone(),
@@ -5459,27 +5459,19 @@ async fn buffered_seen_effect_queues_deferred_flush_without_waiting_on_swarm_que
     .expect("buffered seen-effect dispatch should not block")
     .expect("seen effect should succeed");
 
-    match buffered_swarm_actions.pop_front() {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!(
-            "expected buffered deferred heard-block flush action, got {:?}",
-            other
-        ),
-    }
-    assert!(
-        buffered_swarm_actions.is_empty(),
-        "seen effect should only queue a single deferred flush action"
-    );
+    assert!(buffered_swarm_actions.is_empty());
+    assert!(take_deferred_wake(&state_arc).await);
+    assert!(!take_deferred_wake(&state_arc).await);
 
     let state_guard = state_arc.lock().await;
     assert_eq!(
         state_guard.first_negative, 11,
-        "seen height should still advance the frontier before queueing the flush"
+        "seen height should advance the frontier before waking the worker"
     );
     assert_eq!(
         state_guard.deferred_heard_block_heights(),
         vec![11],
-        "queued flush should leave deferred blocks buffered until the action runs"
+        "the block must stay buffered until the worker takes it"
     );
 }
 
@@ -5538,6 +5530,7 @@ async fn seen_effect_does_not_flush_prefetch_without_kernel_height_request() {
         assert!(state_guard.has_deferred_block_at_height(11));
         assert!(!state_guard.has_ready_deferred_heard_blocks());
     }
+    assert!(!take_deferred_wake(&state_arc).await);
 
     let request_slab = request_slab_from_message(block_by_height_message(11).as_ref())
         .expect("block-by-height request slab should decode");
@@ -5565,15 +5558,12 @@ async fn seen_effect_does_not_flush_prefetch_without_kernel_height_request() {
         .expect("kernel height request should authorize prefetched flush");
     }
 
-    match buffered_swarm_actions.pop_front() {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!("expected deferred flush action, got {other:?}"),
-    }
+    assert!(take_deferred_wake(&state_arc).await);
     let queued = match buffered_swarm_actions.pop_front() {
         Some(SwarmAction::QueueKernelRequest {
             request_message, ..
         }) => request_message,
-        other => panic!("expected outbound request after deferred flush, got {other:?}"),
+        other => panic!("expected outbound request, got {other:?}"),
     };
     let parsed = crate::messages::decode_request_item_message(&queued)
         .expect("queued request should decode");
@@ -5586,13 +5576,13 @@ async fn seen_effect_does_not_flush_prefetch_without_kernel_height_request() {
     );
     assert!(
         buffered_swarm_actions.is_empty(),
-        "authorized cache hit should queue only flush plus the kernel singleton"
+        "authorized cache hit should queue only the kernel singleton"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn block_by_height_request_with_buffered_block_and_prefetch_disabled_dispatches_outbound() {
-    // A ready deferred-buffer hit queues local flush work without replacing
+    // A ready deferred-buffer hit wakes the local worker without replacing
     // the kernel's normal by-height request path.
     let metrics = isolated_test_metrics();
     let state_arc = Arc::new(Mutex::new(P2PState::new(
@@ -5613,6 +5603,7 @@ async fn block_by_height_request_with_buffered_block_and_prefetch_disabled_dispa
             "test setup should buffer one heard-block at requested height"
         );
     }
+    assert!(take_deferred_wake(&state_arc).await, "ready insertion");
 
     let request_slab = request_slab_from_message(block_by_height_message(height).as_ref())
         .expect("block-by-height request slab should decode");
@@ -5633,10 +5624,7 @@ async fn block_by_height_request_with_buffered_block_and_prefetch_disabled_dispa
     .await
     .expect("block-by-height effect should keep the disabled path unchanged");
 
-    match buffered_swarm_actions.pop_front() {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!("expected deferred flush action, got {other:?}"),
-    }
+    assert!(take_deferred_wake(&state_arc).await, "kernel request");
     let queued = match buffered_swarm_actions.pop_front() {
         Some(SwarmAction::QueueKernelRequest {
             request_message, ..
@@ -5654,7 +5642,7 @@ async fn block_by_height_request_with_buffered_block_and_prefetch_disabled_dispa
     );
     assert!(
         buffered_swarm_actions.is_empty(),
-        "ready cache hit should queue only flush plus the kernel singleton"
+        "ready cache hit should queue only the kernel singleton"
     );
 
     let state_guard = state_arc.lock().await;
@@ -5685,6 +5673,7 @@ async fn deferred_candidate_does_not_suppress_kernel_singleton() {
             "test setup should buffer one heard-block at requested height"
         );
     }
+    assert!(take_deferred_wake(&state_arc).await, "ready insertion");
 
     let request_slab = request_slab_from_message(block_by_height_message(height).as_ref())
         .expect("block-by-height request slab should decode");
@@ -5710,17 +5699,14 @@ async fn deferred_candidate_does_not_suppress_kernel_singleton() {
         PeerExclusions::default(),
     )
     .await
-    .expect("frontier cache hit should queue deferred flush and keep singleton live");
+    .expect("frontier cache hit should wake the worker and keep the singleton live");
 
-    match buffered_swarm_actions.pop_front() {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!("expected deferred flush action, got {other:?}"),
-    }
+    assert!(take_deferred_wake(&state_arc).await, "kernel request");
     let queued = match buffered_swarm_actions.pop_front() {
         Some(SwarmAction::QueueKernelRequest {
             request_message, ..
         }) => request_message,
-        other => panic!("expected outbound request after deferred flush, got {other:?}"),
+        other => panic!("expected outbound request, got {other:?}"),
     };
     let parsed = crate::messages::decode_request_item_message(&queued)
         .expect("queued request should decode");
@@ -5733,7 +5719,7 @@ async fn deferred_candidate_does_not_suppress_kernel_singleton() {
     );
     assert!(
         buffered_swarm_actions.is_empty(),
-        "deferred candidate should queue only flush plus the kernel singleton"
+        "deferred candidate should queue only the kernel singleton"
     );
 }
 
@@ -5785,6 +5771,7 @@ async fn prefetch_enabled_buffered_block_ahead_of_frontier_dispatches_outbound()
     )
     .await
     .expect("future cache hit should continue to outbound path");
+    assert!(!take_deferred_wake(&state_arc).await);
 
     let queued = match buffered_swarm_actions.pop_front() {
         Some(SwarmAction::QueueKernelRequest {
@@ -6934,10 +6921,8 @@ async fn payload_only_seen_block_effect_tracks_id_without_advancing_frontier() {
     .await
     .expect("payload-only seen effect should succeed");
 
-    assert!(
-        buffered_swarm_actions.is_empty(),
-        "payload-only seen effect must not queue a deferred flush without frontier progress"
-    );
+    assert!(buffered_swarm_actions.is_empty());
+    assert!(!take_deferred_wake(&state_arc).await);
 
     let state_guard = state_arc.lock().await;
     assert!(
@@ -7074,15 +7059,12 @@ async fn route_response_fact_defers_future_heard_blocks_until_seen_frontier_adva
     )
     .await
     .expect("seen height 10 should advance the frontier");
-    match swarm_rx.recv().await {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!("expected deferred heard-block flush action, got {other:?}"),
-    }
-    let flushed = flush_ready_deferred_heard_blocks(
-        &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
-    )
-    .await
-    .expect("flushing ready deferred block height 11 should succeed");
+    assert!(take_deferred_wake(&state_arc).await);
+    assert!(swarm_rx.try_recv().is_err());
+    let flushed =
+        flush_ready_deferred_heard_blocks(&scripted_traffic.traffic, &metrics, &state_arc)
+            .await
+            .expect("flushing ready deferred block height 11 should succeed");
     assert_eq!(flushed, 1, "only the next frontier height should flush");
     assert_eq!(
         scripted_traffic.poke_count.load(Ordering::SeqCst),
@@ -7108,15 +7090,12 @@ async fn route_response_fact_defers_future_heard_blocks_until_seen_frontier_adva
     )
     .await
     .expect("seen height 11 should advance the frontier again");
-    match swarm_rx.recv().await {
-        Some(SwarmAction::FlushDeferredHeardBlocks) => {}
-        other => panic!("expected deferred heard-block flush action, got {other:?}"),
-    }
-    let flushed = flush_ready_deferred_heard_blocks(
-        &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
-    )
-    .await
-    .expect("flushing ready deferred block height 12 should succeed");
+    assert!(take_deferred_wake(&state_arc).await);
+    assert!(swarm_rx.try_recv().is_err());
+    let flushed =
+        flush_ready_deferred_heard_blocks(&scripted_traffic.traffic, &metrics, &state_arc)
+            .await
+            .expect("flushing ready deferred block height 12 should succeed");
     assert_eq!(
         flushed, 1,
         "height 12 should flush after height 11 becomes seen"
@@ -7249,6 +7228,77 @@ async fn route_response_fact_deferred_future_heard_block_records_tx_hints_withou
             .is_err(),
         "duplicate future heard-block must not issue raw-tx prefetches",
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn elders_by_id_real_kernel_returns_genesis_and_nothing_for_unknown() {
+    use nockapp::utils::scry::ScryResult;
+
+    let live = build_live_traffic_cop(start_nockchain_app().await);
+    seed_fakenet_pre_genesis(&live.effect_handle).await;
+    send_born(&live.effect_handle).await;
+    let peer = PeerId::random();
+    let NockchainFact::HeardBlock(genesis_id, poke) = fake_genesis_block_message_fact() else {
+        panic!("expected a fakenet genesis block");
+    };
+    let result = live
+        .effect_handle
+        .poke(Libp2pWire::Response(peer).to_wire(), poke)
+        .await
+        .expect("genesis poke should complete");
+    assert!(matches!(result, PokeResult::Ack));
+    let tip = live
+        .traffic
+        .peek(None, kernel_io::heaviest_chain_scry_slab())
+        .await
+        .expect("tip peek should complete")
+        .expect("kernel should return the tip scry");
+    assert_eq!(
+        kernel_io::heaviest_chain_height_from_scry(&tip).expect("valid tip scry"),
+        Some(0),
+        "genesis must be accepted before looking up elders"
+    );
+
+    let peek_elders = async |id: &str| {
+        let mut slab = NounSlab::new();
+        let block_id = base58_tip5_hash_noun(&mut slab, id);
+        slab.set_root(block_id);
+        let path =
+            request_to_scry_slab(NockchainDataRequest::EldersById(id.to_owned(), peer, slab))
+                .expect("elders scry path should build");
+        live.traffic
+            .peek(Some(peer), path)
+            .await
+            .unwrap_or_else(|err| panic!("elders peek failed for {id}: {err:?}"))
+            .unwrap_or_else(|| panic!("kernel returned no elders scry for {id}"))
+    };
+
+    let known = peek_elders(&genesis_id).await;
+    let space = known.noun_space();
+    // SAFETY: the payload and its children are read while `known` is alive.
+    let ScryResult::Some(payload) = ScryResult::from_noun(unsafe { known.root() }, &space) else {
+        panic!("accepted genesis should have an elders payload");
+    };
+    let elders = payload.as_cell().expect("[oldest ids]");
+    let oldest = elders.head().as_atom().expect("oldest height");
+    assert_eq!(oldest.as_u64().expect("numeric height"), 0);
+    let ids = elders.tail().as_cell().expect("nonempty elders list");
+    assert_eq!(
+        tip5_hash_to_base58(ids.head().noun(), &space).expect("valid elder ID"),
+        genesis_id
+    );
+    let end = ids.tail().as_atom().expect("genesis has no earlier elders");
+    assert_eq!(end.as_u64().expect("list terminator"), 0);
+
+    let unknown_id = base58_for_tip5_seed(0x0123_4567_89ab_cdef);
+    assert_ne!(unknown_id, genesis_id);
+    let unknown = peek_elders(&unknown_id).await;
+    // Check before response conversion, which maps both BadPath and Nothing to a miss.
+    // SAFETY: the raw result is inspected while `unknown` is alive.
+    assert!(matches!(
+        ScryResult::from_noun(unsafe { unknown.root() }, &unknown.noun_space()),
+        ScryResult::Nothing
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9335,6 +9385,144 @@ fn runtime_limits_from_config(config: &LibP2PConfig) -> ReqResRuntimeLimits {
     }
 }
 
+#[test]
+#[cfg_attr(miri, ignore)]
+fn raw_tx_request_enters_batch_while_gossip_burst_proofs_are_blocked() {
+    use futures::FutureExt;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("test runtime");
+    rt.block_on(async {
+        let mut swarm = observed_address_test_swarm();
+        let mut builder = equix::EquiXBuilder::new();
+        let limits = runtime_limits_from_config(&LIBP2P_CONFIG);
+        let mut proofs = GossipProofs::new(
+            *swarm.local_peer_id(),
+            builder.clone(),
+            LIBP2P_CONFIG
+                .gen2_swarm_action_queue_capacity()
+                .min(limits.gen2_max_inflight_per_peer),
+            limits.gen2_batch_max_bytes,
+        );
+        let metrics = isolated_test_metrics();
+        let state = Arc::new(Mutex::new(P2PState::new(
+            metrics.clone(),
+            LIBP2P_CONFIG.seen_tx_clear_interval,
+        )));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut tasks = TrackedJoinSet::new();
+        let mut batches = BTreeMap::new();
+        let exclusions = PeerExclusions::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || wait.recv());
+
+        // A catch-up burst followed by demand for a missing body. Hold the
+        // only proof worker throughout: no recipient can finish a proof.
+        let peers: [PeerId; 31] = std::array::from_fn(|_| PeerId::random());
+        let connected = |peer: &PeerId| peers.contains(peer);
+        let burst = (0..108u8).flat_map(|seed| {
+            let message = bytes::Bytes::from(vec![seed; 64 * 1024]);
+            peers
+                .into_iter()
+                .map(move |peer_id| SwarmAction::SendGossip {
+                    peer_id,
+                    message: message.clone(),
+                    span: tracing::Span::none(),
+                })
+        });
+        let request = jam_raw_tx_request(77);
+        let demand = SwarmAction::QueueKernelRequest {
+            peer_id: peers[0],
+            request_message: ByteBuf::from(request.as_slice()),
+        };
+        let mut actions = ActionBuffers::default();
+        let started = Instant::now();
+        for action in burst.chain([demand]) {
+            actions.effect.push_back(action);
+            let action = actions
+                .pop_ready(&proofs, connected)
+                .expect("burst fits before the raw-tx request");
+            process_swarm_action(
+                action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
+                &mut proofs, &mut batches, limits,
+            )
+            .now_or_never()
+            .expect("kernel demand must not depend on previous proofs")
+            .expect("dispatch");
+        }
+        let elapsed = started.elapsed();
+        let batch = batches.get(&peers[0]).expect("raw-tx batch");
+        assert_eq!(batch.items[0].message.as_slice(), request.as_slice());
+
+        // A larger jam cannot fit behind this burst. Leave the front
+        // recipient in place while servicing a network request and the
+        // two coalescing ticks required by the outstanding raw-tx batch.
+        let large = bytes::Bytes::from(vec![7; 4 * 1024 * 1024]);
+        for peer_id in &peers[..2] {
+            actions.effect.push_back(SwarmAction::SendGossip {
+                peer_id: *peer_id,
+                message: large.clone(),
+                span: tracing::Span::none(),
+            });
+        }
+        assert!(actions.pop_ready(&proofs, connected).is_none());
+        tx.try_send(SwarmAction::QueueKernelRequest {
+            peer_id: peers[1],
+            request_message: block_by_height_message(500),
+        })
+        .expect("network action");
+        tokio::select! {
+            biased;
+            _ = proofs.next() => panic!("proof worker must still be blocked"),
+            Some(action) = rx.recv() => actions.network.push_back(action),
+        }
+        let action = actions
+            .pop_ready(&proofs, connected)
+            .expect("network action ready");
+        process_swarm_action(
+            action, &mut swarm, &tx, &mut tasks, &state, &metrics, &exclusions, &mut builder,
+            &mut proofs, &mut batches, limits,
+        )
+        .now_or_never()
+        .expect("network progress must not depend on proofs")
+        .expect("network request");
+        assert_eq!(
+            batches[&peers[1]].items[0].message,
+            block_by_height_message(500)
+        );
+        tokio::time::pause();
+        let window = Duration::from_millis(10);
+        let mut interval = new_gen2_batch_flush_interval(window);
+        for should_flush in [false, true] {
+            tokio::time::advance(window + Duration::from_millis(1)).await;
+            assert!(actions.pop_ready(&proofs, connected).is_none());
+            tokio::select! {
+                biased;
+                _ = proofs.next() => panic!("proof worker must still be blocked"),
+                _ = interval.tick() => {
+                    assert_eq!(
+                        batches.get_mut(&peers[0]).expect("raw tx").should_flush_on_tick(),
+                        should_flush,
+                    );
+                }
+            }
+        }
+        assert!(
+            matches!(actions.effect.front(), Some(SwarmAction::SendGossip {
+            peer_id, message, ..
+        }) if *peer_id == peers[0] && message.as_ptr() == large.as_ptr())
+        );
+        assert!(proofs.next().now_or_never().is_none());
+        eprintln!("108 gossip fanouts x 31 recipients to raw-tx queue: {elapsed:?}");
+        drop(proofs);
+        release.send(()).expect("release proof worker");
+        blocker.await.expect("worker").expect("release");
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_outbound_gossip_conversion_records_send_metric() {
     let transcript = DriverTranscript::default();
@@ -9417,7 +9605,12 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         metrics.clone(),
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
-    let mut proofs = GossipProofs::new(requester_peer_id, equix::EquiXBuilder::new(), 1);
+    let mut proofs = GossipProofs::new(
+        requester_peer_id,
+        equix::EquiXBuilder::new(),
+        1,
+        LIBP2P_CONFIG.gen2_batch_max_bytes(),
+    );
     let gossip_message = ByteBuf::from(jam_heard_tx_response(61_001, 32));
 
     // A recipient can disconnect before the proof completes. At capacity one,
@@ -9425,17 +9618,29 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
     let message = bytes::Bytes::copy_from_slice(&gossip_message);
     proofs.push(PeerId::random(), message.clone(), tracing::Span::none());
     assert!(!proofs.has_room(&message));
-    let (traffic, _kernel, _tasks) = controlled_frontier_traffic().await;
     let (tx, _rx) = mpsc::channel(1);
+    let mut actions = ActionBuffers::default();
+    actions.effect.push_back(SwarmAction::SendGossip {
+        peer_id: responder_peer_id,
+        message,
+        span: tracing::Span::none(),
+    });
+    assert!(actions
+        .pop_ready(&proofs, |peer| requester.is_connected(peer))
+        .is_none());
+    proofs
+        .next()
+        .await
+        .expect("stale proof")
+        .expect("valid proof")
+        .send(&mut requester, &driver_state, &metrics)
+        .await;
     process_swarm_action(
-        SwarmAction::SendGossip {
-            peer_id: responder_peer_id,
-            message,
-            span: tracing::Span::none(),
-        },
+        actions
+            .pop_ready(&proofs, |peer| requester.is_connected(peer))
+            .expect("live recipient resumed"),
         &mut requester,
         &tx,
-        &Arc::new(AtomicBool::new(false)),
         &mut TrackedJoinSet::new(),
         &driver_state,
         &metrics,
@@ -9444,7 +9649,6 @@ async fn authenticated_outbound_gossip_conversion_records_send_metric() {
         &mut proofs,
         &mut BTreeMap::new(),
         runtime_limits_from_config(&LIBP2P_CONFIG),
-        &traffic,
     )
     .await
     .expect("drain stale destination and enqueue live recipient");
@@ -11099,6 +11303,65 @@ async fn block_height_source_preference_primary_and_alternate_keep_eligibility()
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_height_source_preference_direct_selection_precedes_broadcast_and_ignores_replay() {
+    let live = build_live_traffic_cop(start_nockchain_app().await);
+    seed_fakenet_pre_genesis(&live.effect_handle).await;
+    send_born(&live.effect_handle).await;
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut peers = [PeerId::random(), PeerId::random()];
+    peers.sort_unstable();
+    let [duplicate, supplier] = peers;
+    {
+        let mut guard = state.lock().await;
+        seed_connected_peer(&mut guard, duplicate, 800);
+        seed_connected_peer(&mut guard, supplier, 801);
+        let (future, _) = heard_block_fact_with_tx_ids(2, &[]);
+        let NockchainFact::HeardBlock(id, _) = &future else {
+            unreachable!()
+        };
+        assert!(guard.defer_heard_block(duplicate, 2, id.clone(), future));
+    }
+
+    // Do not feed the broadcast back to the driver. The successful direct
+    // path omits %track and emits the next request before heighted %seen.
+    for peer in [supplier, duplicate, supplier] {
+        route_response_fact(
+            peer,
+            fake_genesis_block_message_fact(),
+            &live.traffic,
+            &metrics,
+            &state,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let guard = state.lock().await;
+        assert_eq!(
+            guard.first_negative, 0,
+            "source credit cannot move the frontier"
+        );
+        assert!(!guard.has_ready_deferred_heard_blocks());
+        assert!(!guard.has_kernel_block_height_request(1));
+        let exclusions = PeerExclusions::default();
+        for expected in peers {
+            assert_eq!(
+                guard.select_block_height_request_peer(0, peers.to_vec(), &exclusions),
+                Some(expected),
+                "credit for genesis cannot pin a replay even before %seen"
+            );
+            assert_eq!(
+                guard.select_block_height_request_peer(1, peers.to_vec(), &exclusions),
+                Some(supplier),
+            );
+        }
+    }
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 3);
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn block_height_source_preference_accepted_supplier_follows_frontier_not_gossip_ack() {
     let metrics = isolated_test_metrics();
@@ -11243,6 +11506,103 @@ async fn block_height_source_preference_accepted_supplier_follows_frontier_not_g
         }
         assert!(actions.is_empty());
     }
+}
+
+#[tokio::test]
+async fn block_height_source_preference_revisits_a_fork_after_an_old_tip_duplicate() {
+    let metrics = isolated_test_metrics();
+    let mut state = P2PState::new(metrics.clone(), 100);
+    let mut peers = [PeerId::random(), PeerId::random()];
+    peers.sort_unstable();
+    let [supplier, configured] = peers;
+    seed_connected_peer(&mut state, supplier, 800);
+    let address: Multiaddr = "/ip4/203.0.113.9/udp/3000/quic-v1".parse().unwrap();
+    state.track_connection(
+        ConnectionId::new_unchecked(801),
+        configured,
+        &address,
+        libp2p::core::ConnectedPoint::Dialer {
+            address: address.clone(),
+            role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        },
+    );
+    state.set_configured_recovery_peers(Arc::from([address]), Arc::default());
+    state.first_negative = 42;
+    let selection = Arc::new(std::sync::OnceLock::new());
+    state.watch_direct_block_selection(
+        supplier,
+        &base58_for_tip5_seed(10_042),
+        42,
+        selection.clone(),
+    );
+    selection.set(Instant::now()).unwrap();
+    let state = Arc::new(Mutex::new(state));
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let effect = async |slab| {
+        handle_effect(
+            slab,
+            tx.clone(),
+            peers.to_vec(),
+            false,
+            state.clone(),
+            metrics.clone(),
+        )
+        .await
+        .unwrap();
+    };
+    let retry = async || {
+        assert!(queue_block_height_retry_to_alternate_peer(
+            &tx,
+            &state,
+            &PeerExclusions::default(),
+            42,
+            block_by_height_message(42),
+        )
+        .await
+        .unwrap());
+    };
+    let mut expect_request = |height, expected| {
+        let SwarmAction::QueueKernelRequest {
+            peer_id,
+            request_message,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a singleton height request");
+        };
+        assert_eq!(peer_id, expected);
+        assert_eq!(request_message, block_by_height_message(height));
+        assert!(rx.try_recv().is_err());
+    };
+    effect(seen_block_effect_slab(10_042, 42)).await;
+
+    // The configured peer's branch shares the old tip's parent at 41.
+    let elders = heard_elders_fact(
+        41,
+        &[base58_for_tip5_seed(30_042), base58_for_tip5_seed(20_042)],
+    );
+    route_response_fact(configured, elders, &traffic.traffic, &metrics, &state, &tx)
+        .await
+        .unwrap();
+    effect(request_slab_from_message(&block_by_height_message(42)).unwrap()).await;
+    expect_request(42, configured);
+
+    // With the configured peer already attempted, the old supplier remains
+    // eligible. Reobserving its tip must not pin the next retry to it.
+    retry().await;
+    expect_request(42, supplier);
+    let (old_tip, _) = heard_block_fact_with_tx_ids(42, &[]);
+    route_response_fact(supplier, old_tip, &traffic.traffic, &metrics, &state, &tx)
+        .await
+        .unwrap();
+    assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 2);
+    effect(seen_block_effect_slab(10_042, 42)).await;
+    retry().await;
+    expect_request(42, configured);
+
+    effect(request_slab_from_message(&block_by_height_message(43)).unwrap()).await;
+    expect_request(43, supplier);
 }
 
 #[tokio::test]
@@ -14209,6 +14569,192 @@ fn build_bundle_envelope(
     (envelope, block_id_base58, bundled_tx_ids, unincluded_tx_ids)
 }
 
+#[test]
+fn borrowed_batch_result_size_matches_transport_at_array_boundaries() {
+    let (bundle, ..) = build_bundle_envelope(55, &[500], &[501]);
+    let block = bundled_block_from_fact(&heard_block_fact_with_tx_ids(56, &[]).0);
+    let range = ResponseEnvelope::heard_block_range_with_txs(vec![block]);
+    for count in [0, 1, 23, 24, 255, 256] {
+        let mut results: Vec<_> = (0..count)
+            .map(|id| batch_error_result(id, BatchErrorClass::Backpressure))
+            .collect();
+        for (item, envelope) in results.iter_mut().zip([&bundle, &range]) {
+            *item = RequestExecutionOutcome::Result {
+                envelope: envelope.clone(),
+            }
+            .into_batch_result_item(item.item_id);
+        }
+        let response = NockchainResponse::BatchResult { results };
+        let wire_bytes = cbor4ii_transport::serde::to_vec(Vec::new(), &response)
+            .unwrap()
+            .len();
+        let NockchainResponse::BatchResult { results } = response else {
+            unreachable!()
+        };
+        assert_eq!(batch_result_encoded_bytes(&results).unwrap(), wire_bytes);
+        assert!(batch_results_fit(&results, wire_bytes).unwrap());
+        assert!(!batch_results_fit(&results, wire_bytes - 1).unwrap());
+    }
+}
+
+// Exercise the actual response consumer and traffic queues. Check the
+// delivered jams against the previous deep-copy handoff outside the timer.
+async fn run_bundle_handoff(height: u64, envelope: ResponseEnvelope, samples: usize) -> Duration {
+    let (traffic, mut kernel, _tasks) = controlled_frontier_traffic().await;
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    state.lock().await.first_negative = height;
+    let (tx, rx) = mpsc::channel(4);
+    let peer = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let local = PeerId::from_bytes(&[0, 1, 2]).unwrap();
+    let request_id = fresh_outbound_request_id();
+    let mut builder = equix::EquiXBuilder::new();
+    let request = NockchainRequest::new_batch_request(
+        &mut builder,
+        &local,
+        &peer,
+        vec![BatchRequestItem {
+            item_id: 65536,
+            message: block_with_txs_by_height_request_message(height).unwrap(),
+        }],
+    )
+    .unwrap();
+    let expected: Vec<_> = envelope
+        .tx_envelopes
+        .iter()
+        .flatten()
+        .map(|tx| &tx.message)
+        .chain(std::iter::once(&envelope.message))
+        .map(|message| {
+            NockchainFact::from_message_bytes(message)
+                .unwrap()
+                .fact_poke()
+                .clone()
+                .jam()
+        })
+        .collect();
+    let response = NockchainResponse::BatchResult {
+        results: vec![RequestExecutionOutcome::Result { envelope }.into_batch_result_item(65536)],
+    };
+    let wire_bytes = cbor4ii_transport::serde::to_vec(Vec::new(), &response)
+        .unwrap()
+        .len();
+    let mut elapsed = Duration::ZERO;
+    let mut delivered = Vec::with_capacity(expected.len());
+    for round in 0..=samples {
+        state.lock().await.record_outbound_request(
+            request_id,
+            OutboundRequestContext::new(peer, request.clone()),
+        );
+        let route = handle_request_response(
+            peer,
+            ConnectionId::new_unchecked(1),
+            request_response::Message::Response {
+                request_id,
+                response: measured_test_response(response.clone()),
+            },
+            tx.clone(),
+            &mut builder,
+            local,
+            traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            PeerExclusions::default(),
+        );
+        let mut route = std::pin::pin!(route);
+        let start = Instant::now();
+        loop {
+            let action = tokio::select! {
+                result = &mut route => {
+                    result.unwrap();
+                    break;
+                }
+                action = next_controlled_kernel_action(&mut kernel) => action,
+            };
+            let IOAction::Poke {
+                poke, ack_channel, ..
+            } = action
+            else {
+                panic!("expected bundled fact");
+            };
+            assert!(delivered.len() < expected.len(), "extra kernel poke");
+            delivered.push(poke);
+            ack_channel.send(PokeResult::Ack).unwrap();
+        }
+        if round != 0 {
+            elapsed += start.elapsed();
+        }
+        assert_eq!(delivered.len(), expected.len());
+        for (poke, jam) in delivered.drain(..).zip(&expected) {
+            assert_eq!(poke.jam(), *jam);
+        }
+        let state = state.lock().await;
+        assert!(state.outbound_request_context(request_id).is_none());
+        let demand = NockchainDataRequest::BlockWithTxsByHeight(height);
+        assert_eq!(
+            state.estimated_response_message_bytes(&demand, 0).0,
+            wire_bytes
+        );
+        assert!(rx.is_empty(), "unexpected retry or fallback");
+    }
+    elapsed
+}
+
+#[tokio::test]
+async fn immediate_bundle_handoff_preserves_order_payloads_and_hint_on_replay() {
+    let (envelope, ..) = build_bundle_envelope(55, &[500, 501], &[502]);
+    run_bundle_handoff(55, envelope, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "release probe: one warmup, 32 measured Gen2 bundle deliveries per payload shape"]
+async fn measure_validated_bundle_handoff() {
+    const HEIGHT: u64 = 55_000;
+    const SAMPLES: usize = 32;
+    // Equal synthetic payload bytes, different noun traversal costs. This
+    // measures dispatch through Ack, not consensus proof verification.
+    for chunks in [1usize, 2048] {
+        let (mut envelope, ..) = build_bundle_envelope(HEIGHT, &[500], &[]);
+        let mut slab: NounSlab = NounSlab::new();
+        let tag = make_tas(&mut slab, "heard-block").as_noun();
+        let id = tip5_tuple(&mut slab, 10_000 + HEIGHT);
+        let parent = tip5_tuple(&mut slab, 20_000 + HEIGHT);
+        let ids = tip5_zset(&mut slab, &[500]);
+        let mut body = D(0);
+        for index in 0..chunks {
+            let mut data = vec![0xcd; 256 * 1024 / chunks];
+            data[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let atom = Atom::from_value(&mut slab, data).unwrap().as_noun();
+            body = T(&mut slab, &[atom, body]);
+        }
+        let message = T(
+            &mut slab,
+            &[tag, D(1), id, D(0), parent, ids, D(0), D(0), D(0), D(0), D(0), D(HEIGHT), body],
+        );
+        slab.set_root(message);
+        envelope.message = ByteBuf::from(Vec::from(slab.jam()));
+        let block_bytes = envelope.message.len();
+        let total = run_bundle_handoff(HEIGHT, envelope, SAMPLES).await;
+        eprintln!(
+            "bundle_handoff chunks={chunks} block_bytes={block_bytes} samples={SAMPLES} total_us={}",
+            total.as_micros()
+        );
+    }
+}
+
+#[test]
+fn bundle_response_rejects_wrong_height_and_mismatched_block_id() {
+    let (mut envelope, _, _, _) = build_bundle_envelope(55, &[500], &[]);
+    let request = NockchainDataRequest::BlockWithTxsByHeight(55);
+    let wrong_height = NockchainDataRequest::BlockWithTxsByHeight(56);
+    assert!(validate_response_envelope_for_request(&wrong_height, &envelope).is_err());
+
+    envelope.block_id = Some(base58_for_tip5_seed(10_056));
+    envelope.validate().expect("well-formed but wrong id");
+    assert!(validate_response_envelope_for_request(&request, &envelope).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() {
     use tokio::sync::mpsc;
@@ -14240,8 +14786,14 @@ async fn route_bundle_envelope_unpacks_block_txs_and_records_unincluded_hints() 
     let (swarm_tx, mut swarm_rx) = mpsc::channel(16);
     let peer = PeerId::random();
 
+    let (block_fact, _) = validate_response_envelope_for_request(
+        &NockchainDataRequest::BlockWithTxsByHeight(height),
+        &envelope,
+    )
+    .expect("bundle should match the request")
+    .expect("singleton should yield its block");
     route_bundle_envelope(
-        peer, &envelope, &scripted_traffic.traffic, &metrics, &driver_state, &swarm_tx,
+        peer, &envelope, block_fact, &scripted_traffic.traffic, &metrics, &driver_state, &swarm_tx,
     )
     .await
     .expect("bundle unpack should succeed");
@@ -19736,6 +20288,314 @@ async fn req_res_driver_terminal_elders_batch_item_releases_elders_slot() {
 }
 
 #[tokio::test]
+async fn exhausted_internal_height_error_prefers_an_alternative_without_losing_the_only_peer() {
+    let metrics = isolated_test_metrics();
+    let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+    let peers = [PeerId::random(), PeerId::random()];
+    let [source, other] = peers;
+    seed_connected_peer(&mut state, source, 400);
+    seed_connected_peer(&mut state, other, 401);
+    state.track_block_id_str_and_peer("earlier".to_owned(), source);
+    state.validate_and_untrack_block_sources("earlier".to_owned());
+    state.record_accepted_chain_progress("earlier", 10);
+    state.track_tx_ids_and_peer(["unique-tx".to_owned()], source);
+    let state = Arc::new(Mutex::new(state));
+    let exclusions = PeerExclusions::default();
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut builder = equix::EquiXBuilder::new();
+    let local = PeerId::random();
+    for (message, error, expected_height_peer) in [
+        (
+            ByteBuf::from(jam_raw_tx_request(44)),
+            BatchErrorClass::Internal,
+            source,
+        ),
+        (
+            ByteBuf::from(jam_block_by_height_request(11)),
+            BatchErrorClass::Backpressure,
+            source,
+        ),
+        (
+            crate::messages::block_with_txs_by_height_request_message(12).unwrap(),
+            BatchErrorClass::Internal,
+            other,
+        ),
+    ] {
+        let request_id = fresh_outbound_request_id();
+        let request = NockchainRequest::BatchRequest {
+            pow: [0; 16],
+            nonce: 1,
+            items: vec![BatchRequestItem {
+                item_id: 1,
+                message,
+            }],
+        };
+        state.lock().await.record_outbound_request(
+            request_id,
+            OutboundRequestContext::with_attempt(source, request, GEN2_RETRY_MAX_ATTEMPTS),
+        );
+        let response = NockchainResponse::BatchResult {
+            results: vec![BatchResultItem {
+                item_id: 1,
+                status: BatchResultStatus::Error,
+                error: Some(error),
+                envelope: None,
+            }],
+        };
+        handle_request_response(
+            source,
+            ConnectionId::new_unchecked(400),
+            request_response::Message::Response {
+                request_id,
+                response: measured_test_response(response),
+            },
+            tx.clone(),
+            &mut builder,
+            local,
+            traffic.traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!exclusions.is_peer_request_cooled_down(&source));
+        let guard = state.lock().await;
+        assert_eq!(guard.request_score(&source), 0);
+        for _ in 0..2 {
+            assert_eq!(
+                guard.select_block_height_request_peer(13, peers.to_vec(), &exclusions),
+                Some(expected_height_peer)
+            );
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "exhaustion must not create more work"
+        );
+    }
+    let mut state = state.lock().await;
+    assert_eq!(
+        state.select_request_peers_with_preferences(
+            peers.to_vec(),
+            1,
+            &exclusions,
+            false,
+            &state.get_peers_for_tx_id("unique-tx"),
+        ),
+        vec![source]
+    );
+    assert_eq!(
+        state.select_block_height_request_peer(13, vec![source], &exclusions),
+        Some(source)
+    );
+
+    state.track_block_id_str_and_peer("later".to_owned(), source);
+    state.validate_and_untrack_block_sources("later".to_owned());
+    state.record_accepted_chain_progress("later", 13);
+    assert_eq!(
+        state.select_block_height_request_peer(14, peers.to_vec(), &exclusions),
+        Some(source)
+    );
+}
+
+fn mixed_final_height_response(
+    state: &mut P2PState,
+    peer: PeerId,
+    connection: ConnectionId,
+) -> request_response::Message<NockchainRequest, crate::behaviour::TransportResponse> {
+    let mut items = tx_request_items(&[44]);
+    items.push(BatchRequestItem {
+        item_id: 2,
+        message: block_by_height_message(12),
+    });
+    let request_id = fresh_outbound_request_id();
+    state.record_outbound_request(
+        request_id,
+        OutboundRequestContext::with_attempt(
+            peer,
+            NockchainRequest::BatchRequest {
+                pow: [0; 16],
+                nonce: 1,
+                items,
+            },
+            GEN2_RETRY_MAX_ATTEMPTS,
+        ),
+    );
+    let mut results = tx_result_items_from_seeds(&[44], 16);
+    results.push(batch_error_result(2, BatchErrorClass::Internal));
+    let response = measured_test_response(NockchainResponse::BatchResult { results });
+    state
+        .charge_received_response(
+            request_id,
+            peer,
+            connection,
+            None,
+            response.received_bytes.unwrap(),
+        )
+        .unwrap();
+    request_response::Message::Response {
+        request_id,
+        response,
+    }
+}
+
+#[tokio::test]
+async fn exhausted_internal_height_error_does_not_follow_a_reconnected_peer() {
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    for reconnect_before_consumption in [true, false] {
+        let metrics = isolated_test_metrics();
+        let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+        let peers = [PeerId::random(), PeerId::random()];
+        let [source, other] = peers;
+        seed_connected_peer(&mut state, source, 400);
+        seed_connected_peer(&mut state, other, 401);
+        let connection = ConnectionId::new_unchecked(400);
+        let message = mixed_final_height_response(&mut state, source, connection);
+        let reconnect = |state: &mut P2PState| {
+            state.lost_connection(connection);
+            seed_connected_peer(state, source, 402);
+        };
+        if reconnect_before_consumption {
+            reconnect(&mut state);
+        }
+        let state = Arc::new(Mutex::new(state));
+        let exclusions = PeerExclusions::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut builder = equix::EquiXBuilder::new();
+        let consume = handle_request_response(
+            source,
+            connection,
+            message,
+            tx,
+            &mut builder,
+            PeerId::random(),
+            traffic.traffic.clone(),
+            metrics,
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        );
+        tokio::pin!(consume);
+        // The current-thread executor cannot complete the transaction poke
+        // until we yield. Reconnect with a consumer holding the old context.
+        assert!(futures::poll!(&mut consume).is_pending());
+        if !reconnect_before_consumption {
+            reconnect(&mut *state.lock().await);
+        }
+        consume.await.unwrap();
+        let state = state.lock().await;
+        assert_eq!(state.request_score(&source), 0);
+        assert_eq!(state.total_outbound_request_count(), 0);
+        let select = || state.select_block_height_request_peer(13, peers.to_vec(), &exclusions);
+        assert_ne!(
+            select().expect("first peer"),
+            select().expect("second peer"),
+            "both peers should rotate after reconnect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exhausted_internal_height_error_precedes_mixed_batch_dispatch() {
+    use futures::FutureExt;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Schedule {
+        ProgressBeforeConsumption,
+        ProgressDuringPoke,
+        FullQueue,
+    }
+
+    let traffic = build_scripted_traffic_cop(DriverTranscript::default(), vec![], vec![]).await;
+    for schedule in [
+        Schedule::ProgressBeforeConsumption,
+        Schedule::ProgressDuringPoke,
+        Schedule::FullQueue,
+    ] {
+        let metrics = isolated_test_metrics();
+        let mut state = P2PState::new(metrics.clone(), LIBP2P_CONFIG.seen_tx_clear_interval);
+        let peers = [PeerId::random(), PeerId::random()];
+        let [source, other] = peers;
+        seed_connected_peer(&mut state, source, 400);
+        seed_connected_peer(&mut state, other, 401);
+        seed_connected_peer(&mut state, source, 402);
+        let connection = ConnectionId::new_unchecked(400);
+        let message = mixed_final_height_response(&mut state, source, connection);
+        state.lost_connection(connection);
+        let progress = |state: &mut P2PState| {
+            state.track_block_id_str_and_peer("later".to_owned(), source);
+            state.validate_and_untrack_block_sources("later".to_owned());
+            state.record_accepted_chain_progress("later", 13);
+        };
+        if schedule == Schedule::ProgressBeforeConsumption {
+            progress(&mut state);
+        }
+        let exclusions = PeerExclusions::default();
+        let state = Arc::new(Mutex::new(state));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut builder = equix::EquiXBuilder::new();
+        let full_queue = schedule == Schedule::FullQueue;
+        if full_queue {
+            // Fill the real response lane without yielding to its receiver.
+            for _ in 0..1024 {
+                let queued = traffic.traffic.poke_high_priority(
+                    traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(source)),
+                    NounSlab::new(),
+                    Box::pin(async { false }),
+                    None,
+                );
+                if let Some(result) = queued.now_or_never() {
+                    assert!(matches!(result, Err(NockAppError::MPSCFullError(_))));
+                    break;
+                }
+            }
+        }
+        let consume = handle_request_response(
+            source,
+            connection,
+            message,
+            tx,
+            &mut builder,
+            PeerId::random(),
+            traffic.traffic.clone(),
+            metrics.clone(),
+            state.clone(),
+            runtime_limits_from_config(&LIBP2P_CONFIG),
+            exclusions.clone(),
+        );
+        tokio::pin!(consume);
+        if schedule == Schedule::ProgressDuringPoke {
+            assert!(futures::poll!(&mut consume).is_pending());
+            let mut guard = state.lock().await;
+            for _ in 0..2 {
+                assert_eq!(
+                    guard.select_block_height_request_peer(13, peers.to_vec(), &exclusions),
+                    Some(other)
+                );
+            }
+            progress(&mut guard);
+        }
+        consume.await.unwrap();
+        let guard = state.lock().await;
+        assert_eq!(
+            metrics.responses_dropped.fetch_add(0),
+            if full_queue { 1 } else { 0 }
+        );
+        assert_eq!(metrics.gen2_batch_item_error_internal.fetch_add(0), 1);
+        assert!(rx.try_recv().is_err());
+        let next_height = if full_queue { 13 } else { 14 };
+        for _ in 0..2 {
+            assert_eq!(
+                guard.select_block_height_request_peer(next_height, peers.to_vec(), &exclusions),
+                Some(if full_queue { other } else { source })
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn exhausted_eof_height_retry_dispatches_alternate_or_stops_without_one() {
     for has_alternate in [true, false] {
         let metrics = isolated_test_metrics();
@@ -20624,50 +21484,30 @@ fn test_heard_block_response_dedupe_allows_kernel_requested_replay() {
     assert_eq!(metrics.block_seen_cache_misses.fetch_add(0), 1);
 }
 
-// ---- deferred flush worker lifecycle ----
+// Only use this when no worker is listening: a permit is consumed by the check.
+async fn take_deferred_wake(state: &Mutex<P2PState>) -> bool {
+    use futures::FutureExt;
 
-async fn dispatch_deferred_flush(
-    swarm: &mut Swarm<NockchainBehaviour>,
-    swarm_tx: &tokio::sync::mpsc::Sender<SwarmAction>,
-    deferred_flush_running: &Arc<std::sync::atomic::AtomicBool>,
-    join_set: &mut TrackedJoinSet<Result<(), NockAppError>>,
-    state: &Arc<Mutex<P2PState>>,
-    metrics: &Arc<NockchainP2PMetrics>,
-    traffic: &traffic_cop::TrafficCop,
-) {
-    let mut equix_builder = equix::EquiXBuilder::new();
-    let mut pending_gen2_batches = BTreeMap::new();
-    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
-    process_swarm_action(
-        SwarmAction::FlushDeferredHeardBlocks,
-        swarm,
-        swarm_tx,
-        deferred_flush_running,
-        join_set,
-        state,
-        metrics,
-        &PeerExclusions::default(),
-        &mut equix_builder,
-        &mut proofs,
-        &mut pending_gen2_batches,
-        runtime_limits_from_config(&LIBP2P_CONFIG),
-        traffic,
-    )
-    .await
-    .expect("flush dispatch should succeed");
+    let ready = state.lock().await.deferred_ready();
+    ready.notified().now_or_never().is_some()
 }
 
-fn deferred_flush_test_swarm() -> Swarm<NockchainBehaviour> {
-    start_swarm(
-        LibP2PConfig::default(),
-        Keypair::generate_ed25519(),
-        Vec::new(),
-        None,
-        connection_limits::ConnectionLimits::default(),
-        None,
-        PeerExclusions::default(),
-    )
-    .expect("production swarm should build")
+async fn wait_for_deferred_wake(state: &Mutex<P2PState>) {
+    let ready = state.lock().await.deferred_ready();
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("reconciliation should wake the deferred worker");
+}
+
+// A leased block still counts until its kernel operation has retired.
+async fn wait_for_deferred_total(state: &Mutex<P2PState>, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.lock().await.deferred_heard_block_total() != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred worker should retire its leases");
 }
 
 fn malformed_heard_block_fact(block_id: &str) -> NockchainFact {
@@ -20677,193 +21517,105 @@ fn malformed_heard_block_fact(block_id: &str) -> NockchainFact {
     NockchainFact::HeardBlock(String::from(block_id), slab)
 }
 
-/// Let a freshly spawned worker run until it parks on the state lock the
-/// test is holding. Under the current-thread test runtime a few yields are
-/// enough to poll it to that point.
-async fn let_worker_park() {
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// a second flush action arriving while the worker flag is set is
-/// coalesced; it does not spawn a second worker.
 #[tokio::test]
-async fn deferred_flush_action_is_coalesced_while_worker_runs() {
+async fn deferred_worker_retains_coalesced_wakes_and_resumes_after_idle() {
+    let (traffic, mut kernel, _tasks) = controlled_frontier_traffic().await;
     let metrics = isolated_test_metrics();
-    let state = Arc::new(Mutex::new(P2PState::new(
-        metrics.clone(),
-        LIBP2P_CONFIG.seen_tx_clear_interval,
-    )));
-    let harness =
-        build_scripted_traffic_cop(DriverTranscript::default(), Vec::new(), Vec::new()).await;
-    let mut swarm = deferred_flush_test_swarm();
-    let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(8);
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut join_set = TrackedJoinSet::<Result<(), NockAppError>>::new();
-
-    // Hold the state lock so the first worker is parked while the second
-    // action arrives.
-    let guard = state.lock().await;
-    dispatch_deferred_flush(
-        &mut swarm, &swarm_tx, &running, &mut join_set, &state, &metrics, &harness.traffic,
-    )
-    .await;
-    assert!(
-        running.load(Ordering::Acquire),
-        "the first action must claim the worker flag"
-    );
-    dispatch_deferred_flush(
-        &mut swarm, &swarm_tx, &running, &mut join_set, &state, &metrics, &harness.traffic,
-    )
-    .await;
-    drop(guard);
-
-    let first = tokio::time::timeout(Duration::from_secs(5), join_set.join_next())
-        .await
-        .expect("worker should finish")
-        .expect("one worker should have been spawned")
-        .expect("worker task should not panic");
-    assert!(first.is_ok(), "worker should exit cleanly: {first:?}");
-    assert!(
-        join_set.join_next().await.is_none(),
-        "the coalesced action must not spawn a second worker"
-    );
-    assert!(
-        !running.load(Ordering::Acquire),
-        "the worker releases its flag on exit"
-    );
-    assert!(
-        swarm_rx.try_recv().is_err(),
-        "nothing was ready, so the worker must not re-arm itself"
-    );
-}
-
-/// a wakeup that is coalesced after the worker's empty check but before
-/// it releases the flag is recovered by the post-release re-check.
-#[tokio::test]
-async fn deferred_flush_wakeup_arriving_as_worker_exits_is_recovered() {
-    let metrics = isolated_test_metrics();
-    let state = Arc::new(Mutex::new(P2PState::new(
-        metrics.clone(),
-        LIBP2P_CONFIG.seen_tx_clear_interval,
-    )));
-    let harness =
-        build_scripted_traffic_cop(DriverTranscript::default(), Vec::new(), Vec::new()).await;
-    let mut swarm = deferred_flush_test_swarm();
-    let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(8);
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut join_set = TrackedJoinSet::<Result<(), NockAppError>>::new();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
     let peer = PeerId::random();
-
     let mut guard = state.lock().await;
     guard.first_negative = 10;
-    dispatch_deferred_flush(
-        &mut swarm, &swarm_tx, &running, &mut join_set, &state, &metrics, &harness.traffic,
-    )
-    .await;
-    let_worker_park().await;
-    drop(guard);
-    // tokio's mutex is FIFO: this guard is handed over right after the
-    // worker's empty take and before its post-release re-check, which is the
-    // window a coalesced wakeup falls into.
-    let mut guard = state.lock().await;
-    assert!(!guard.has_ready_deferred_heard_blocks());
-    guard.defer_heard_block(
-        peer,
-        9,
-        String::from("ready-9"),
-        malformed_heard_block_fact("ready-9"),
-    );
-    assert!(guard.has_ready_deferred_heard_blocks());
+    let (fact, _) = heard_block_fact_with_tx_ids(9, &[]);
+    let NockchainFact::HeardBlock(id, _) = &fact else {
+        unreachable!()
+    };
+    assert!(guard.defer_heard_block(peer, 9, id.clone(), fact));
+    for _ in 0..32 {
+        assert!(guard.wake_deferred_if_ready());
+    }
     drop(guard);
 
-    let result = tokio::time::timeout(Duration::from_secs(5), join_set.join_next())
-        .await
-        .expect("worker should finish")
-        .expect("one worker should have been spawned")
-        .expect("worker task should not panic");
-    assert!(
-        result.is_ok(),
-        "an empty flush must exit cleanly: {result:?}"
-    );
-    match tokio::time::timeout(Duration::from_secs(1), swarm_rx.recv()).await {
-        Ok(Some(SwarmAction::FlushDeferredHeardBlocks)) => {}
-        other => panic!("expected the exiting worker to re-arm the flush, got {other:?}"),
+    // Start after the burst. No further signal is sent until the first
+    // block has retired and the worker has no more eligible work.
+    let worker = tokio::spawn(gen2::run_deferred_worker(
+        traffic,
+        metrics.clone(),
+        state.clone(),
+    ));
+    for height in [9, 10] {
+        if height == 10 {
+            let (fact, _) = heard_block_fact_with_tx_ids(height, &[]);
+            let NockchainFact::HeardBlock(id, _) = &fact else {
+                unreachable!()
+            };
+            assert!(state
+                .lock()
+                .await
+                .defer_heard_block(peer, height, id.clone(), fact));
+        }
+        let IOAction::Poke {
+            poke, ack_channel, ..
+        } = next_controlled_kernel_action(&mut kernel).await
+        else {
+            panic!("expected a deferred block");
+        };
+        assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), height);
+        // The worker is awaiting this ack, so no one else can consume
+        // permits. The burst must have left exactly one, not a backlog.
+        assert!(!take_deferred_wake(&state).await);
+        ack_channel.send(PokeResult::Ack).unwrap();
+        wait_for_deferred_total(&state, 0).await;
+        assert!(!worker.is_finished());
     }
-    assert!(!running.load(Ordering::Acquire));
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 2);
+    assert!(kernel.try_recv().is_err());
+    worker.abort();
+    let _ = worker.await;
 }
 
-/// a worker that fails mid-flush still releases its flag and re-arms for
-/// the ready blocks it did not reach, instead of parking them until the next
-/// seen-effect.
 #[tokio::test]
-async fn failed_deferred_flush_worker_releases_flag_and_rearms_for_remaining_blocks() {
+async fn deferred_worker_releases_malformed_block_and_delivers_remaining_demand() {
+    let (traffic, mut kernel, _tasks) = controlled_frontier_traffic().await;
     let metrics = isolated_test_metrics();
-    let state = Arc::new(Mutex::new(P2PState::new(
-        metrics.clone(),
-        LIBP2P_CONFIG.seen_tx_clear_interval,
-    )));
-    let harness =
-        build_scripted_traffic_cop(DriverTranscript::default(), Vec::new(), Vec::new()).await;
-    let mut swarm = deferred_flush_test_swarm();
-    let (swarm_tx, mut swarm_rx) = tokio::sync::mpsc::channel(8);
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut join_set = TrackedJoinSet::<Result<(), NockAppError>>::new();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
     let peer = PeerId::random();
-
     let mut guard = state.lock().await;
     guard.first_negative = 10;
-    // Ready now; its malformed page makes routing fail before any kernel poke.
     assert!(guard.defer_heard_block(
         peer,
         5,
         String::from("broken-5"),
         malformed_heard_block_fact("broken-5"),
     ));
-    // Parked until the kernel asks for its height.
-    assert!(guard.defer_heard_block_with_source(
-        peer,
-        7,
-        String::from("parked-7"),
-        malformed_heard_block_fact("parked-7"),
-        BlockSource::Prefetch,
-    ));
-    dispatch_deferred_flush(
-        &mut swarm, &swarm_tx, &running, &mut join_set, &state, &metrics, &harness.traffic,
-    )
-    .await;
-    let_worker_park().await;
-    drop(guard);
-    // Handed over after the worker took block 5 and before its re-check.
-    let mut guard = state.lock().await;
-    assert!(
-        !guard.has_deferred_block_at_height(5),
-        "the worker should have taken the ready block"
-    );
-    assert!(!guard.has_ready_deferred_heard_blocks());
+    let (fact, _) = heard_block_fact_with_tx_ids(7, &[]);
+    let NockchainFact::HeardBlock(id, _) = &fact else {
+        unreachable!()
+    };
+    assert!(guard.defer_heard_block_with_source(peer, 7, id.clone(), fact, BlockSource::Prefetch));
+    assert!(!guard.has_ready_deferred_block_at_height(7));
     guard.note_kernel_block_height_requested(7);
-    assert!(guard.has_ready_deferred_heard_blocks());
+    assert!(guard.has_ready_deferred_block_at_height(7));
     drop(guard);
 
-    let result = tokio::time::timeout(Duration::from_secs(5), join_set.join_next())
-        .await
-        .expect("worker should finish")
-        .expect("one worker should have been spawned")
-        .expect("worker task should not panic");
-    assert!(
-        result.is_err(),
-        "a malformed deferred block must surface as a worker error"
-    );
-    match tokio::time::timeout(Duration::from_secs(1), swarm_rx.recv()).await {
-        Ok(Some(SwarmAction::FlushDeferredHeardBlocks)) => {}
-        other => panic!("expected the failed worker to re-arm for block 7, got {other:?}"),
-    }
-    assert!(
-        !running.load(Ordering::Acquire),
-        "a failed worker must release its flag"
-    );
-    assert_eq!(harness.poke_count.load(Ordering::SeqCst), 0);
+    let worker = tokio::spawn(gen2::run_deferred_worker(
+        traffic,
+        metrics.clone(),
+        state.clone(),
+    ));
+    let IOAction::Poke {
+        poke, ack_channel, ..
+    } = next_controlled_kernel_action(&mut kernel).await
+    else {
+        panic!("expected the requested block after the malformed page");
+    };
+    assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), 7);
+    assert_eq!(state.lock().await.deferred_heard_block_total(), 1);
+    ack_channel.send(PokeResult::Ack).unwrap();
+    wait_for_deferred_total(&state, 0).await;
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 1);
+    assert!(!worker.is_finished());
+    worker.abort();
+    let _ = worker.await;
 }
 
 #[tokio::test]
@@ -21555,23 +22307,16 @@ async fn reconcile_frontier_once(
     metrics: &NockchainP2PMetrics,
     stall_warn_after: Duration,
 ) -> (frontier_reconcile::FrontierReconcileOutcome, bool) {
-    let mut buffered = VecDeque::new();
     let outcome = frontier_reconcile::reconcile_seen_frontier_with_kernel(
         frontier_reconcile::FrontierReconcileReason::Periodic,
         traffic,
         state,
         metrics,
-        &mut SwarmActionDispatcher::Buffered(&mut buffered),
         stall_warn_after,
     )
     .await
     .expect("reconciliation should succeed");
-    let flush = matches!(
-        buffered.pop_front(),
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    );
-    assert!(buffered.is_empty());
-    (outcome, flush)
+    (outcome, take_deferred_wake(state).await)
 }
 
 #[tokio::test]
@@ -21648,38 +22393,27 @@ async fn effect_lag_dropping_heighted_seen_resyncs_frontier_and_releases_deferre
     assert_eq!(state.lock().await.first_negative, 10);
     assert_eq!(state.lock().await.deferred_heard_block_heights(), vec![11]);
     assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 0);
+    let worker = tokio::spawn(gen2::run_deferred_worker(
+        traffic.traffic.clone(),
+        metrics.clone(),
+        state.clone(),
+    ));
     let task = tokio::spawn(run_frontier_reconcile_task(
         traffic.traffic.clone(),
         state.clone(),
         metrics.clone(),
-        tx.clone(),
         lag,
         None,
     ));
-    let action = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    wait_for_deferred_total(&state, 0).await;
     task.abort();
     let _ = task.await;
-    assert!(matches!(action, SwarmAction::FlushDeferredHeardBlocks));
+    assert!(!worker.is_finished());
+    worker.abort();
+    let _ = worker.await;
     assert_eq!(state.lock().await.first_negative, 11);
-    let mut swarm = deferred_flush_test_swarm();
-    let running = Arc::new(AtomicBool::new(false));
-    let mut workers = TrackedJoinSet::new();
-    dispatch_deferred_flush(
-        &mut swarm, &tx, &running, &mut workers, &state, &metrics, &traffic.traffic,
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(5), workers.join_next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .unwrap();
     assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 1);
     assert!(state.lock().await.deferred_heard_block_heights().is_empty());
-    assert!(!running.load(Ordering::Acquire));
     assert!(rx.try_recv().is_err());
 }
 
@@ -21767,14 +22501,19 @@ async fn frontier_reconcile_flags_frontier_stalled_below_deferred_blocks() {
     let metrics = isolated_test_metrics();
     let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
     state.lock().await.first_negative = 11;
-    let (fact, _) = heard_block_fact_with_tx_ids(12, &[]);
-    let NockchainFact::HeardBlock(id, _) = &fact else {
-        unreachable!()
-    };
-    state
-        .lock()
-        .await
-        .defer_heard_block(PeerId::random(), 12, id.clone(), fact);
+    for height in [11, 12] {
+        let (fact, _) = heard_block_fact_with_tx_ids(height, &[]);
+        let NockchainFact::HeardBlock(id, _) = &fact else {
+            unreachable!()
+        };
+        assert!(state
+            .lock()
+            .await
+            .defer_heard_block(PeerId::random(), height, id.clone(), fact));
+    }
+    // Consume the insertion wake. Even an unchanged kernel tip must
+    // re-signal the eligible entry while height 12 stays parked.
+    assert!(take_deferred_wake(&state).await);
     let traffic = build_scripted_traffic_cop(
         DriverTranscript::default(),
         vec![
@@ -21785,7 +22524,13 @@ async fn frontier_reconcile_flags_frontier_stalled_below_deferred_blocks() {
         vec![],
     )
     .await;
-    reconcile_frontier_once(&traffic.traffic, &state, &metrics, Duration::from_secs(300)).await;
+    let (outcome, woke) =
+        reconcile_frontier_once(&traffic.traffic, &state, &metrics, Duration::from_secs(300)).await;
+    assert!(matches!(
+        outcome,
+        frontier_reconcile::FrontierReconcileOutcome::InSync { frontier: 11, .. }
+    ));
+    assert!(woke);
     assert_eq!(metrics.deferred_heights_above_stalled_frontier.load(), 0.0);
     reconcile_frontier_once(&traffic.traffic, &state, &metrics, Duration::ZERO).await;
     assert_eq!(metrics.deferred_heights_above_stalled_frontier.load(), 1.0);
@@ -21814,7 +22559,6 @@ async fn frontier_reconcile_periodic_only_and_lag_retry_without_periodic() {
             .lock()
             .await
             .defer_heard_block(PeerId::random(), 11, id.clone(), fact);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let lag = Arc::new(tokio::sync::Notify::new());
         if !periodic {
             lag.notify_one();
@@ -21823,16 +22567,10 @@ async fn frontier_reconcile_periodic_only_and_lag_retry_without_periodic() {
             traffic.traffic.clone(),
             state.clone(),
             metrics,
-            tx,
             lag,
             periodic.then_some(Duration::from_millis(20)),
         ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap(),
-            Some(SwarmAction::FlushDeferredHeardBlocks)
-        ));
+        wait_for_deferred_wake(&state).await;
         task.abort();
         let _ = task.await;
         assert_eq!(state.lock().await.first_negative, 11);
@@ -21915,13 +22653,11 @@ async fn frontier_reconcile_retries_failed_peek_and_retains_inflight_notificatio
         .lock()
         .await
         .defer_heard_block(PeerId::random(), 12, id.clone(), fact);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let lag = Arc::new(tokio::sync::Notify::new());
     let task = tokio::spawn(frontier_reconcile::run_frontier_reconcile_task(
         traffic,
         state.clone(),
         metrics,
-        tx,
         lag.clone(),
         None,
     ));
@@ -21952,12 +22688,7 @@ async fn frontier_reconcile_retries_failed_peek_and_retains_inflight_notificatio
     result_channel
         .send(Some(heaviest_chain_scry_result(11, 30_011)))
         .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap(),
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    ));
+    wait_for_deferred_wake(&state).await;
     assert_eq!(state.lock().await.first_negative, 12);
     task.abort();
     let _ = task.await;
@@ -21965,55 +22696,73 @@ async fn frontier_reconcile_retries_failed_peek_and_retains_inflight_notificatio
 
 #[tokio::test]
 async fn frontier_reconcile_full_queue_releases_lock_and_cannot_regress_seen_gauge() {
-    let (traffic, mut kernel, _tasks) = controlled_frontier_traffic().await;
+    let (traffic, mut kernel, mut tasks) = controlled_frontier_traffic().await;
     let metrics = isolated_test_metrics();
     let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
     state.lock().await.first_negative = 10;
-    let (fact, _) = heard_block_fact_with_tx_ids(11, &[]);
-    let NockchainFact::HeardBlock(id, _) = &fact else {
-        unreachable!()
-    };
-    state
-        .lock()
-        .await
-        .defer_heard_block(PeerId::random(), 11, id.clone(), fact);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    tx.send(SwarmAction::FlushDeferredHeardBlocks)
-        .await
-        .unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let peer = PeerId::random();
+    for height in [11, 21] {
+        let (fact, _) = heard_block_fact_with_tx_ids(height, &[]);
+        route_response_fact(peer, fact, &traffic, &metrics, &state, &tx)
+            .await
+            .unwrap();
+    }
+    let unrelated = PeerId::random();
+    tx.try_send(SwarmAction::QueueKernelRequest {
+        peer_id: unrelated,
+        request_message: block_by_height_message(500),
+    })
+    .unwrap();
+    tasks.spawn(
+        "deferred".to_string(),
+        gen2::run_deferred_worker(traffic.clone(), metrics.clone(), state.clone()),
+    );
     let lag = Arc::new(tokio::sync::Notify::new());
-    let task = tokio::spawn(frontier_reconcile::run_frontier_reconcile_task(
-        traffic,
-        state.clone(),
-        metrics.clone(),
-        tx,
-        lag.clone(),
-        None,
-    ));
+    tasks.spawn(
+        "reconcile".to_string(),
+        frontier_reconcile::run_frontier_reconcile_task(
+            traffic,
+            state.clone(),
+            metrics.clone(),
+            lag.clone(),
+            None,
+        ),
+    );
     lag.notify_one();
     let IOAction::Peek { result_channel, .. } = next_controlled_kernel_action(&mut kernel).await
     else {
         panic!("expected tip peek");
     };
-    // Queue our mutex waiter behind reconciliation's acquisition, then prove
-    // the state stays usable while its flush dispatch awaits a full queue.
-    let guard = state.lock().await;
+    assert_eq!(tx.capacity(), 0);
     result_channel
         .send(Some(heaviest_chain_scry_result(10, 30_010)))
         .unwrap();
-    let_worker_park().await;
-    drop(guard);
-    let guard = tokio::time::timeout(Duration::from_secs(5), state.lock())
-        .await
-        .expect("full action queue must not retain state lock");
-    assert_eq!(guard.first_negative, 11);
-    drop(guard);
-    let mut buffered = VecDeque::new();
+    let IOAction::Poke {
+        poke, ack_channel, ..
+    } = next_controlled_kernel_action(&mut kernel).await
+    else {
+        panic!("expected a deferred block without draining the swarm queue");
+    };
+    assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), 11);
+    assert_eq!(tx.capacity(), 0);
+    assert_eq!(state.lock().await.first_negative, 11);
+    ack_channel.send(PokeResult::Ack).unwrap();
+    wait_for_deferred_total(&state, 1).await;
+
+    // Stall the next snapshot. The traffic cop serializes kernel IO, but
+    // neither the peek nor the full action queue should block a seen effect
+    // from making the next block eligible and the worker from leasing it.
+    lag.notify_one();
+    let IOAction::Peek { result_channel, .. } = next_controlled_kernel_action(&mut kernel).await
+    else {
+        panic!("expected a second tip peek");
+    };
     tokio::time::timeout(
         Duration::from_secs(5),
         handle_effect_with_dispatcher(
             seen_block_effect_slab(30_020, 20),
-            &mut SwarmActionDispatcher::Buffered(&mut buffered),
+            &mut SwarmActionDispatcher::Channel(&tx),
             vec![],
             false,
             PrefetchConfig::disabled(),
@@ -22027,37 +22776,154 @@ async fn frontier_reconcile_full_queue_releases_lock_and_cannot_regress_seen_gau
     .unwrap()
     .unwrap();
     assert_eq!(metrics.highest_block_height_seen.load(), 20.0);
-    assert!(matches!(
-        rx.recv().await,
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    ));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap(),
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    ));
-    assert_eq!(state.lock().await.first_negative, 21);
-    assert_eq!(metrics.highest_block_height_seen.load(), 20.0);
-    // A stale snapshot arriving after a newer ordinary %seen also stays put.
-    lag.notify_one();
-    let IOAction::Peek { result_channel, .. } = next_controlled_kernel_action(&mut kernel).await
-    else {
-        panic!("expected stale tip peek");
-    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let id = base58_for_tip5_seed(10_021);
+        while !state.lock().await.has_deferred_heard_block_lease(21, &id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the worker must take the next block while the peek is outstanding");
     result_channel
         .send(Some(heaviest_chain_scry_result(5, 30_005)))
         .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap(),
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    ));
+    let IOAction::Poke {
+        poke, ack_channel, ..
+    } = next_controlled_kernel_action(&mut kernel).await
+    else {
+        panic!("expected the leased successor after the stale peek");
+    };
+    assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), 21);
+    ack_channel.send(PokeResult::Ack).unwrap();
+    wait_for_deferred_total(&state, 0).await;
+    // A subsequent pass is a barrier for processing the stale reply.
+    lag.notify_one();
+    let IOAction::Peek { result_channel, .. } = next_controlled_kernel_action(&mut kernel).await
+    else {
+        panic!("expected reconciliation to remain live");
+    };
+    result_channel
+        .send(Some(heaviest_chain_scry_result(20, 30_020)))
+        .unwrap();
     assert_eq!(state.lock().await.first_negative, 21);
     assert_eq!(metrics.highest_block_height_seen.load(), 20.0);
-    task.abort();
-    let _ = task.await;
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 2);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(SwarmAction::QueueKernelRequest { peer_id, request_message })
+            if peer_id == unrelated && request_message == block_by_height_message(500)
+    ));
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "release probe: first 10 empty, then 10 full with a 25 ms consumer delay; prints us"]
+async fn deferred_handoff_latency() {
+    let (traffic, mut kernel, mut tasks) = controlled_frontier_traffic().await;
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+    state.lock().await.first_negative = 10;
+    let (tx, mut rx) = mpsc::channel(1);
+    let peer = PeerId::random();
+    // Leave one successor above the frontier even on the last trial, so
+    // deferred_above_frontier gives the actual advance-to-poke interval.
+    for height in 11..=31 {
+        let (fact, _) = heard_block_fact_with_tx_ids(height, &[]);
+        route_response_fact(peer, fact, &traffic, &metrics, &state, &tx)
+            .await
+            .unwrap();
+    }
+    let lag = Arc::new(tokio::sync::Notify::new());
+    tasks.spawn(
+        "reconcile".to_string(),
+        frontier_reconcile::run_frontier_reconcile_task(
+            traffic.clone(),
+            state.clone(),
+            metrics.clone(),
+            lag.clone(),
+            None,
+        ),
+    );
+    tasks.spawn(
+        "deferred".to_string(),
+        gen2::run_deferred_worker(traffic, metrics.clone(), state.clone()),
+    );
+    let mut swarm = observed_address_test_swarm();
+    let mut builder = equix::EquiXBuilder::new();
+    let mut proofs = GossipProofs::new(
+        *swarm.local_peer_id(),
+        builder.clone(),
+        1,
+        LIBP2P_CONFIG.gen2_batch_max_bytes(),
+    );
+    for height in 11..=30 {
+        let full = height > 20;
+        if full {
+            tx.try_send(SwarmAction::QueueKernelRequest {
+                peer_id: PeerId::random(),
+                request_message: block_by_height_message(500),
+            })
+            .unwrap();
+        }
+        lag.notify_one();
+        let IOAction::Peek { result_channel, .. } =
+            next_controlled_kernel_action(&mut kernel).await
+        else {
+            panic!("expected tip peek");
+        };
+        result_channel
+            .send(Some(heaviest_chain_scry_result(
+                height - 1,
+                30_000 + height - 1,
+            )))
+            .unwrap();
+        let observe = async {
+            let IOAction::Poke {
+                poke, ack_channel, ..
+            } = next_controlled_kernel_action(&mut kernel).await
+            else {
+                panic!("expected deferred block");
+            };
+            let received = Instant::now();
+            let (_, _, elapsed) = state
+                .lock()
+                .await
+                .deferred_above_frontier(received)
+                .unwrap();
+            assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), height);
+            ack_channel.send(PokeResult::Ack).unwrap();
+            elapsed
+        };
+        let consume = async {
+            if full {
+                while state.lock().await.first_negative < height {
+                    tokio::task::yield_now().await;
+                }
+                let now = Instant::now();
+                let (_, _, age) = state.lock().await.deferred_above_frontier(now).unwrap();
+                let deadline = now - age + Duration::from_millis(25);
+                tokio::time::sleep_until(deadline.into()).await;
+                process_swarm_action(
+                    recv_swarm_action(&mut rx).await,
+                    &mut swarm,
+                    &tx,
+                    &mut tasks,
+                    &state,
+                    &metrics,
+                    &PeerExclusions::default(),
+                    &mut builder,
+                    &mut proofs,
+                    &mut BTreeMap::new(),
+                    runtime_limits_from_config(&LIBP2P_CONFIG),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (elapsed, ()) = tokio::join!(observe, consume);
+        wait_for_deferred_total(&state, (31 - height) as usize).await;
+        println!("{}", elapsed.as_micros());
+    }
 }
 
 #[tokio::test]
@@ -22108,10 +22974,11 @@ async fn frontier_reconcile_does_not_create_prefetch_demand_or_peer_credit() {
         assert_eq!(guard.first_negative, 21);
         assert!(!guard.has_kernel_block_height_request(11));
         assert!(!guard.has_ready_deferred_heard_blocks());
+        let exclusions = PeerExclusions::default();
         let selected = (0..2)
             .map(|_| {
                 guard
-                    .select_block_height_request_peer(vec![peer, other], &PeerExclusions::default())
+                    .select_block_height_request_peer(21, vec![peer, other], &exclusions)
                     .unwrap()
             })
             .collect::<BTreeSet<_>>();
@@ -22146,18 +23013,11 @@ async fn deferred_flush_runs_off_driver_loop_and_keeps_height_order() {
             assert!(guard.defer_heard_block(PeerId::random(), height, id.clone(), fact));
         }
     }
-    let mut swarm = deferred_flush_test_swarm();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let running = Arc::new(AtomicBool::new(false));
-    let mut workers = TrackedJoinSet::new();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        dispatch_deferred_flush(
-            &mut swarm, &tx, &running, &mut workers, &state, &metrics, &traffic,
-        ),
-    )
-    .await
-    .expect("action consumer must not wait for the kernel");
+    let worker = tokio::spawn(gen2::run_deferred_worker(
+        traffic,
+        metrics.clone(),
+        state.clone(),
+    ));
     let IOAction::Poke {
         poke, ack_channel, ..
     } = next_controlled_kernel_action(&mut kernel).await
@@ -22185,19 +23045,15 @@ async fn deferred_flush_runs_off_driver_loop_and_keeps_height_order() {
     .expect("effect handling must not wait for the held poke")
     .unwrap();
     assert_eq!(state.lock().await.first_negative, 12);
-    assert!(matches!(
-        buffered.pop_front(),
-        Some(SwarmAction::FlushDeferredHeardBlocks)
-    ));
+    assert!(state.lock().await.has_ready_deferred_block_at_height(12));
     assert!(buffered.is_empty());
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        dispatch_deferred_flush(
-            &mut swarm, &tx, &running, &mut workers, &state, &metrics, &traffic,
-        ),
-    )
-    .await
-    .expect("coalesced action must remain nonblocking");
+    // Repeated wakeups while the first lease is in flight cannot give
+    // another worker ownership of height 12, even behind the serial IO queue.
+    for _ in 0..32 {
+        assert!(state.lock().await.wake_deferred_if_ready());
+        tokio::task::yield_now().await;
+    }
+    assert!(state.lock().await.has_ready_deferred_block_at_height(12));
     assert!(
         kernel.try_recv().is_err(),
         "height 12 cannot overtake held height 11"
@@ -22211,23 +23067,16 @@ async fn deferred_flush_runs_off_driver_loop_and_keeps_height_order() {
     };
     assert_eq!(heard_block_height_from_fact_poke(&poke).unwrap(), 12);
     ack_channel.send(PokeResult::Ack).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), workers.join_next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(
-        workers.join_next().await.is_none(),
-        "only the release worker owns delivery"
-    );
+    wait_for_deferred_total(&state, 0).await;
+    assert_eq!(metrics.responses_acked_heard_block.fetch_add(0), 2);
+    assert!(!worker.is_finished());
+    worker.abort();
+    let _ = worker.await;
     assert!(
         kernel.try_recv().is_err(),
         "each height must be delivered once"
     );
     assert!(state.lock().await.deferred_heard_block_heights().is_empty());
-    assert!(!running.load(Ordering::Acquire));
-    assert!(rx.try_recv().is_err());
 }
 
 /// Genesis supplies a genuine accepted kernel tip without mining. Its replay
@@ -22276,12 +23125,12 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
         );
     }
     assert!(rx.try_recv().is_err());
+    assert!(take_deferred_wake(&state).await, "ready insertion");
     let outcome = frontier_reconcile::reconcile_seen_frontier_with_kernel(
         FrontierReconcileReason::EffectLag,
         &live.traffic,
         &state,
         &metrics,
-        &mut SwarmActionDispatcher::Channel(&tx),
         Duration::from_secs(300),
     )
     .await
@@ -22295,45 +23144,27 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
         }
     );
     assert_eq!(metrics.seen_frontier_resync_total.fetch_add(0), 1);
-    let action = rx.recv().await.expect("reconcile should queue a flush");
-    assert!(matches!(action, SwarmAction::FlushDeferredHeardBlocks));
-    let mut swarm = deferred_flush_test_swarm();
-    let running = Arc::new(AtomicBool::new(false));
-    let mut workers = TrackedJoinSet::new();
-    let mut equix_builder = equix::EquiXBuilder::new();
-    let mut pending = BTreeMap::new();
-    let mut proofs = GossipProofs::new(*swarm.local_peer_id(), equix_builder.clone(), 1);
-    process_swarm_action(
-        action,
-        &mut swarm,
-        &tx,
-        &running,
-        &mut workers,
-        &state,
-        &metrics,
-        &PeerExclusions::default(),
-        &mut equix_builder,
-        &mut proofs,
-        &mut pending,
-        runtime_limits_from_config(&LIBP2P_CONFIG),
-        &live.traffic,
-    )
+    let worker = tokio::spawn(gen2::run_deferred_worker(
+        live.traffic.clone(),
+        metrics.clone(),
+        state.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state.lock().await.deferred_heard_block_total() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("production action consumer should start release flush worker");
-    tokio::time::timeout(Duration::from_secs(30), workers.join_next())
-        .await
-        .expect("live-kernel flush should finish")
-        .expect("one release worker")
-        .expect("worker must not panic")
-        .expect("valid genesis replay must flush without error");
-    assert!(workers.join_next().await.is_none());
+    .expect("live-kernel replay should retire");
+    assert!(!worker.is_finished());
+    worker.abort();
+    let _ = worker.await;
     assert_eq!(
         metrics.responses_acked_heard_block.fetch_add(0),
         2,
         "the release worker must actually poke the real kernel once, not only drain state"
     );
     assert!(state.lock().await.deferred_heard_block_heights().is_empty());
-    assert!(!running.load(Ordering::Acquire));
     assert!(rx.try_recv().is_err());
     let tip = live
         .traffic

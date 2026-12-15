@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::sync::LazyLock;
+
 use ibig::UBig;
 use nockvm::interpreter::Context;
 use nockvm::jets::util::{slot, BAIL_FAIL};
@@ -52,29 +55,13 @@ pub fn verify_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     Ok(res.to_noun(&mut context.stack))
 }
 
-pub(crate) struct ValidateArgs {
-    pub pubkey: CheetahPoint,
-    pub m: [Belt; 5],
-    pub chal: UBig,
-    pub sig: UBig,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ValidateArgs<Scalar> {
+    pubkey: CheetahPoint,
+    m: [Belt; 5],
+    chal: Scalar,
+    sig: Scalar,
 }
-
-//  TODO: Implement NounDecode for UBig, requires NounAllocator in NounDecode from_noun
-//impl NounDecode for ValidateArgs {
-//    fn from_noun<A: NounAllocator>(stack: &mut A, noun: &Noun) -> Result<Self, NounDecodeError> {
-//        let pubkey = CheetahPoint::from_noun(&noun.slot(2)?)?;
-//        let m = Vec::<Belt>::from_noun(&noun.slot(6)?)?;
-//        let chal = noun.slot(14)?.as_atom()?.as_ubig(stack);
-//        let sig = noun.slot(15)?.as_atom()?.as_ubig(stack);
-//
-//        Ok(ValidateArgs {
-//            pubkey,
-//            m,
-//            chal,
-//            sig,
-//        })
-//    }
-//}
 
 pub fn batch_verify_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
@@ -109,9 +96,11 @@ pub fn batch_verify_affine_jet(context: &mut Context, subject: Noun) -> Result<N
                 sig,
             })
         })
-        .collect::<Result<Vec<ValidateArgs>, JetErr>>()?;
+        .collect::<Result<Vec<ValidateArgs<UBig>>, JetErr>>()?;
 
-    levy_verify_affine(&args, &mut context.stack)
+    levy_verify_affine(&args, &mut context.stack, |arg| {
+        verify_affine(&arg.pubkey, &arg.m, &arg.chal, &arg.sig)
+    })
 }
 
 /// Resolve a batch of decoded signature args exactly as Hoon `(levy batch verify)`:
@@ -120,13 +109,53 @@ pub fn batch_verify_affine_jet(context: &mut Context, subject: Noun) -> Result<N
 /// `f6-div` by zero, where the Hoon `verify` crashes) propagates as a
 /// deterministic `JetErr` via `?` — reached only when every earlier element
 /// verified, exactly as `levy` reaches that element before any `%.n`.
-fn levy_verify_affine(args: &[ValidateArgs], stack: &mut NockStack) -> Result<Noun, JetErr> {
+fn levy_verify_affine<S>(
+    args: &[ValidateArgs<S>],
+    stack: &mut NockStack,
+    verify: impl Fn(&ValidateArgs<S>) -> Result<bool, JetErr>,
+) -> Result<Noun, JetErr> {
     for arg in args {
-        if !verify_affine(&arg.pubkey, &arg.m, &arg.chal, &arg.sig)? {
+        if !verify(arg)? {
             return Ok(false.to_noun(stack));
         }
     }
     Ok(true.to_noun(stack))
+}
+
+// Five-bit digits cover a 255-bit response in 51 additions at most. Only
+// public responses index this table; signing still uses ch_scal_big.
+const RESPONSE_BITS: usize = 5;
+
+fn response_point(sig: &UBig) -> Result<CheetahPoint, JetErr> {
+    static WINDOWS: LazyLock<Vec<[CheetahPoint; 1 << RESPONSE_BITS]>> = LazyLock::new(|| {
+        let count = G_ORDER.bit_len().div_ceil(RESPONSE_BITS);
+        let mut windows = vec![[A_ID; 1 << RESPONSE_BITS]; count];
+        let mut multiple = A_GEN;
+        for row in &mut windows {
+            // row[d] = d * 32^i * G. The next multiple after row[31] is
+            // the base for row i+1. All additions are in G's prime-order group.
+            let base = multiple;
+            for entry in &mut row[1..] {
+                *entry = multiple;
+                multiple = ch_add(&multiple, &base).expect("generator addition is defined");
+            }
+        }
+        windows
+    });
+
+    debug_assert!(sig < &*G_ORDER);
+    let mut point = A_ID;
+    let count = sig.bit_len().div_ceil(RESPONSE_BITS);
+    for (i, row) in WINDOWS[..count].iter().enumerate() {
+        let mut digit = 0;
+        for bit in 0..RESPONSE_BITS {
+            digit |= usize::from(sig.bit(i * RESPONSE_BITS + bit)) << bit;
+        }
+        if digit != 0 {
+            point = ch_add(&point, &row[digit])?;
+        }
+    }
+    Ok(point)
 }
 
 #[inline(always)]
@@ -144,7 +173,7 @@ pub fn verify_affine(
     if chal == &zero || sig == &zero || chal >= &*G_ORDER || sig >= &*G_ORDER {
         return Ok(false);
     }
-    let left = ch_scal_big(sig, &A_GEN)?;
+    let left = response_point(sig)?;
     let right = ch_neg(&ch_scal_big(chal, pubkey)?);
     let sum = ch_add(&left, &right)?;
     //  NB: the Hoon `+verify:affine:schnorr` has `?< =(scalar f6-zero)`, which
@@ -166,6 +195,52 @@ pub fn verify_affine(
     Ok(truncated_hash == *chal)
 }
 
+// Keep the exact public operands, including the infinity flag and *all* t8
+// limbs. Distinct encodings can reconstruct the same scalar under `rap 5`.
+type BeltSignature = ValidateArgs<[Belt; 8]>;
+
+fn verify_belt_signature(arg: &BeltSignature) -> Result<bool, JetErr> {
+    let chal = belt_schnorr_t8_to_ubig(&arg.chal);
+    let sig = belt_schnorr_t8_to_ubig(&arg.sig);
+    verify_affine(&arg.pubkey, &arg.m, &chal, &sig)
+}
+
+#[derive(Clone, Default)]
+struct VerifiedBeltSet {
+    entries: [Option<BeltSignature>; 4],
+    next: usize,
+}
+
+impl VerifiedBeltSet {
+    fn contains(&self, arg: &BeltSignature) -> bool {
+        self.entries.iter().flatten().any(|entry| entry == arg)
+    }
+
+    fn verify(&mut self, arg: &BeltSignature) -> Result<bool, JetErr> {
+        if self.contains(arg) {
+            return Ok(true);
+        }
+        if !verify_belt_signature(arg)? {
+            return Ok(false);
+        }
+        self.entries[self.next] = Some(*arg);
+        self.next = (self.next + 1) % self.entries.len();
+        Ok(true)
+    }
+}
+
+// Bound both storage (1,024 successes per verifying thread) and lookup work.
+// The challenge byte only selects a set; collisions never authorize a hit.
+thread_local! {
+    static VERIFIED_BELT: RefCell<Vec<VerifiedBeltSet>> =
+        RefCell::new(vec![VerifiedBeltSet::default(); 256]);
+}
+
+fn verify_belt_cached(arg: &BeltSignature) -> Result<bool, JetErr> {
+    let index = usize::from(arg.chal[0].0.to_le_bytes()[0]);
+    VERIFIED_BELT.with_borrow_mut(|sets| sets[index].verify(arg))
+}
+
 /// Jet for `batch-verify:affine:belt-schnorr:cheetah`. The Hoon is
 /// `(levy batch verify)` where `verify` converts each `t8` challenge/response to
 /// an atom via `t8-to-atom` (`rap 5`) and calls `verify:affine:schnorr`. This is
@@ -185,20 +260,22 @@ pub fn belt_schnorr_batch_verify_jet(context: &mut Context, subject: Noun) -> Re
                 CheetahPoint::from_noun(&arg.slot(2)?.noun(), &space).map_err(|_| JetErr::Punt)?;
             let m =
                 <[Belt; 5]>::from_noun(&arg.slot(6)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let chal_t8 =
+            let chal =
                 <[Belt; 8]>::from_noun(&arg.slot(14)?.noun(), &space).map_err(|_| JetErr::Punt)?;
-            let sig_t8 =
+            let sig =
                 <[Belt; 8]>::from_noun(&arg.slot(15)?.noun(), &space).map_err(|_| JetErr::Punt)?;
             Ok(ValidateArgs {
                 pubkey,
                 m,
-                chal: belt_schnorr_t8_to_ubig(&chal_t8),
-                sig: belt_schnorr_t8_to_ubig(&sig_t8),
+                chal,
+                sig,
             })
         })
-        .collect::<Result<Vec<ValidateArgs>, JetErr>>()?;
+        .collect::<Result<Vec<BeltSignature>, JetErr>>()?;
 
-    levy_verify_affine(&args, &mut context.stack)
+    // Decode the entire batch before consulting successes, including elements
+    // after a possible %.n: a malformed tail must still Punt to Hoon.
+    levy_verify_affine(&args, &mut context.stack, verify_belt_cached)
 }
 
 /// Jet for `+sign:affine:schnorr:cheetah` (open/hoon/common/ztd/three.hoon).
@@ -326,7 +403,7 @@ pub fn sign_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, Jet
 #[cfg(test)]
 mod tests {
     use ibig::UBig;
-    use nockvm::jets::util::test::{assert_jet, init_context, A};
+    use nockvm::jets::util::test::{assert_jet, assert_jet_err, init_context, A};
     use nockvm::noun::{Atom, D, NO, T, YES};
     use noun_serde::NounEncode;
 
@@ -538,6 +615,137 @@ mod tests {
 
         assert_jet(&mut context, ch_scal_jet, sample, exp_noun);
     }
+    #[test]
+    fn response_point_matches_scalar_multiplication() -> Result<(), JetErr> {
+        let one = UBig::from(1u32);
+        for bit in 0..G_ORDER.bit_len() {
+            let scalar = &one << bit;
+            assert_eq!(response_point(&scalar)?, ch_scal_big(&scalar, &A_GEN)?);
+        }
+        let upper = &*G_ORDER - &one;
+        for scalar in [upper, (&one << (G_ORDER.bit_len() - 1)) - &one] {
+            assert_eq!(response_point(&scalar)?, ch_scal_big(&scalar, &A_GEN)?);
+        }
+        Ok(())
+    }
+
+    // Pre-window implementation, also the control for the paired benchmark.
+    fn bitwise_response(sig: &UBig) -> Result<CheetahPoint, JetErr> {
+        static POWERS: LazyLock<Vec<CheetahPoint>> = LazyLock::new(|| {
+            let bits = G_ORDER.bit_len();
+            let mut powers = Vec::with_capacity(bits);
+            powers.push(A_GEN);
+            for i in 1..bits {
+                powers.push(ch_double(powers[i - 1]).expect("generator doubling is defined"));
+            }
+            powers
+        });
+
+        let mut point = A_ID;
+        for (i, power) in POWERS[..sig.bit_len()].iter().enumerate() {
+            if sig.bit(i) {
+                point = ch_add(&point, power)?;
+            }
+        }
+        Ok(point)
+    }
+
+    #[test]
+    fn response_windows_match_bitwise_additions() -> Result<(), JetErr> {
+        assert_eq!(response_point(&UBig::from(0u32))?, A_ID);
+        for offset in (0..G_ORDER.bit_len()).step_by(RESPONSE_BITS) {
+            for digit in 1u32..(1 << RESPONSE_BITS) {
+                let scalar = UBig::from(digit) << offset;
+                if scalar < *G_ORDER {
+                    assert_eq!(
+                        response_point(&scalar)?,
+                        bitwise_response(&scalar)?,
+                        "{scalar}"
+                    );
+                }
+            }
+        }
+        for (_, _, _, sig) in sign_kats() {
+            assert_eq!(response_point(&sig)?, ch_scal_big(&sig, &A_GEN)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_key_with_response_x_still_fails_after_range_checks() -> Result<(), JetErr> {
+        let sig = UBig::from(0xfedc_ba98_7654_3210u64);
+        let mut key = ch_scal_big(&sig, &A_GEN)?;
+        key.y = F6_ZERO;
+        let m = [Belt(0); 5];
+        let one = UBig::from(1u32);
+        // With chal=1 the two operands have equal x but are neither equal
+        // nor opposites, so the final affine addition must still fail.
+        assert!(matches!(
+            verify_affine(&key, &m, &one, &sig),
+            Err(JetErr::Fail(_))
+        ));
+        assert!(!verify_affine(&key, &m, &one, &(&sig + &*G_ORDER))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark of both scalar products and their affine sum"]
+    fn bench_levy_verify_points() -> Result<(), JetErr> {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let mut args = Vec::new();
+        for (sk, m, chal, sig) in sign_kats() {
+            args.push(ValidateArgs {
+                pubkey: ch_scal_big(&sk, &A_GEN)?,
+                m,
+                chal,
+                sig,
+            });
+        }
+        let methods: [fn(&UBig) -> Result<CheetahPoint, JetErr>; 2] =
+            [bitwise_response, response_point];
+        let names = ["bitwise", "window"];
+        for (i, response) in methods.iter().enumerate() {
+            let start = Instant::now();
+            let first = response(black_box(&args[0].sig))?;
+            eprintln!(
+                "{} first response incl. table: {:?}",
+                names[i],
+                start.elapsed()
+            );
+            assert_eq!(first, ch_scal_big(&args[0].sig, &A_GEN)?);
+        }
+        for arg in &args {
+            assert_eq!(bitwise_response(&arg.sig)?, response_point(&arg.sig)?);
+            assert!(verify_affine(&arg.pubkey, &arg.m, &arg.chal, &arg.sig)?);
+        }
+
+        let mut samples = [[Duration::ZERO; 11]; 2];
+        for round in 0..11 {
+            for i in [round % 2, 1 - round % 2] {
+                let response = methods[i];
+                let start = Instant::now();
+                for _ in 0..4 {
+                    for arg in black_box(&args) {
+                        let left = response(&arg.sig)?;
+                        let right = ch_neg(&ch_scal_big(&arg.chal, &arg.pubkey)?);
+                        black_box(ch_add(&left, &right)?);
+                    }
+                }
+                samples[i][round] = start.elapsed() / (4 * args.len() as u32);
+            }
+        }
+        for (name, mut times) in names.into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!(
+                "{name} per verification point (n=11): median {:?}, range {:?}..{:?}",
+                times[5], times[0], times[10]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_verify_affine_sparse_seckey() -> Result<(), Box<dyn std::error::Error>> {
         // chal and sig are values taken from an example signature
@@ -755,6 +963,156 @@ mod tests {
             x /= &radix;
         }
         limbs
+    }
+
+    fn signed_belt(i: u64) -> Result<BeltSignature, JetErr> {
+        let m = [Belt(i); 5];
+        let (chal, sig) = sign_affine(&[1], &m)?.expect("non-degenerate fixture");
+        let arg = BeltSignature {
+            pubkey: A_GEN,
+            m,
+            chal: ubig_to_t8(&chal),
+            sig: ubig_to_t8(&sig),
+        };
+        assert_eq!(belt_schnorr_t8_to_ubig(&arg.chal), chal);
+        assert_eq!(belt_schnorr_t8_to_ubig(&arg.sig), sig);
+        Ok(arg)
+    }
+
+    #[test]
+    fn belt_schnorr_hit_requires_every_operand() -> Result<(), JetErr> {
+        let valid = signed_belt(0)?;
+        assert!(verify_belt_signature(&valid)?);
+        assert!(verify_belt_cached(&valid)?);
+        assert!(verify_belt_cached(&valid)?);
+
+        // Each mutation preserves the set index. The last two also preserve
+        // the low 256 bits of the reconstructed scalar but exceed g-order.
+        let mutations: [fn(&mut BeltSignature); 8] = [
+            |a| a.pubkey.x.0[5].0 ^= 1,
+            |a| a.pubkey.y.0[5].0 ^= 1,
+            |a| a.pubkey.inf = true,
+            |a| a.m[4].0 ^= 1,
+            |a| a.chal[7].0 ^= 1,
+            |a| a.sig[7].0 ^= 1,
+            |a| a.chal[7].0 |= 1 << 32,
+            |a| a.sig[7].0 |= 1 << 32,
+        ];
+        for mutate in mutations {
+            let mut changed = valid;
+            mutate(&mut changed);
+            assert!(!verify_belt_signature(&changed)?);
+            assert!(!verify_belt_cached(&changed)?);
+            assert!(!verify_belt_cached(&changed)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn belt_schnorr_collisions_evict_only_on_success() -> Result<(), JetErr> {
+        // Force all the signatures into one set, independent of challenge bytes.
+        let mut set = VerifiedBeltSet::default();
+        let first = signed_belt(0)?;
+        assert!(set.verify(&first)?);
+        for i in 1..set.entries.len() {
+            assert!(set.verify(&signed_belt(i as u64)?)?);
+        }
+        let mut bad = first;
+        bad.m[0] = Belt(99);
+        assert!(!set.verify(&bad)?);
+        assert!(!set.contains(&bad));
+        assert!(set.contains(&first));
+        assert!(set.verify(&signed_belt(100)?)?);
+        assert!(!set.contains(&first));
+        assert!(set.verify(&first)?);
+        Ok(())
+    }
+
+    fn belt_element(stack: &mut NockStack, arg: &BeltSignature) -> Noun {
+        let pk = arg.pubkey.to_noun(stack);
+        let m = arg.m.to_noun(stack);
+        let chal = arg.chal.to_noun(stack);
+        let sig = arg.sig.to_noun(stack);
+        T(stack, &[pk, m, chal, sig])
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn belt_schnorr_warm_batch_preserves_punt_and_levy_order() -> Result<(), JetErr> {
+        let mut ctx = init_context();
+        let jet = belt_schnorr_batch_verify_jet;
+        let arg = signed_belt(0)?;
+        let valid = belt_element(&mut ctx.stack, &arg);
+        let sample = T(&mut ctx.stack, &[valid, D(0)]);
+        assert_jet(&mut ctx, jet, sample, YES);
+
+        let mut invalid = arg;
+        invalid.sig = [Belt(0); 8];
+        let invalid = belt_element(&mut ctx.stack, &invalid);
+        let mut malformed = arg;
+        malformed.sig[7] = Belt(PRIME);
+        let malformed = belt_element(&mut ctx.stack, &malformed);
+        // With both scalars 1, the last addition has equal x and
+        // non-opposite, unequal y, so f6-div must fail if reached.
+        let mut error = arg;
+        error.pubkey.y = F6_ZERO;
+        error.chal = ubig_to_t8(&UBig::from(1u32));
+        error.sig = error.chal;
+        let error = belt_element(&mut ctx.stack, &error);
+
+        let sample = T(&mut ctx.stack, &[valid, invalid, malformed, D(0)]);
+        assert_jet_err(&mut ctx, jet, sample, JetErr::Punt);
+        let sample = T(&mut ctx.stack, &[valid, invalid, error, D(0)]);
+        assert_jet(&mut ctx, jet, sample, NO);
+        let sample = T(&mut ctx.stack, &[valid, error, invalid, D(0)]);
+        assert_jet_err(&mut ctx, jet, sample, BAIL_FAIL);
+        assert_jet_err(&mut ctx, jet, sample, BAIL_FAIL);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "paired release timings after noun decode, including t8 reconstruction on misses"]
+    fn belt_schnorr_verification_probe() -> Result<(), JetErr> {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let valid = (0..16).map(signed_belt).collect::<Result<Vec<_>, _>>()?;
+        let mut modified = valid.clone();
+        for arg in &mut modified {
+            arg.m[4].0 ^= 1;
+        }
+        for arg in &valid {
+            assert!(verify_belt_signature(arg)?);
+            assert!(verify_belt_cached(arg)?);
+        }
+        let methods = [verify_belt_signature, verify_belt_cached];
+        for (name, batch, expected, cold) in [
+            ("repeated", &valid, true, false),
+            ("modified", &modified, false, false),
+            ("distinct", &valid, true, true),
+        ] {
+            let mut times = [[Duration::ZERO; 7]; 2];
+            for round in 0..7 {
+                if cold {
+                    VERIFIED_BELT.with_borrow_mut(|sets| sets.fill(VerifiedBeltSet::default()));
+                }
+                for i in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for arg in black_box(batch) {
+                        assert_eq!(black_box(methods[i](arg)?), expected);
+                    }
+                    times[i][round] = start.elapsed() / batch.len() as u32;
+                }
+            }
+            for (method, mut samples) in ["uncached", "cached"].into_iter().zip(times) {
+                samples.sort_unstable();
+                eprintln!(
+                    "{name} {method} per signature (n=7): median {:?}, range {:?}..{:?}",
+                    samples[3], samples[0], samples[6]
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

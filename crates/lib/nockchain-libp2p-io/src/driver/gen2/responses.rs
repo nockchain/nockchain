@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
 use nockapp::NockAppError;
@@ -24,29 +25,10 @@ use crate::traffic_cop;
 /// or tx-id that doesn't match the envelope metadata is surfaced as an error
 /// so the caller can mark the item for retry rather than silently accepting
 /// a crafted mismatch.
-pub(crate) async fn route_bundle_envelope_with_dispatcher(
+async fn route_bundle_envelope_with_source_with_dispatcher(
     peer: PeerId,
     envelope: &ResponseEnvelope,
-    traffic: &traffic_cop::TrafficCop,
-    metrics: &Arc<NockchainP2PMetrics>,
-    driver_state: &Arc<Mutex<P2PState>>,
-    swarm_actions: &mut SwarmActionDispatcher<'_>,
-) -> Result<(), NockAppError> {
-    route_bundle_envelope_with_source_with_dispatcher(
-        peer,
-        envelope,
-        traffic,
-        metrics,
-        driver_state,
-        swarm_actions,
-        BlockSource::Gossip,
-    )
-    .await
-}
-
-pub(crate) async fn route_bundle_envelope_with_source_with_dispatcher(
-    peer: PeerId,
-    envelope: &ResponseEnvelope,
+    block_fact: NockchainFact,
     traffic: &traffic_cop::TrafficCop,
     metrics: &Arc<NockchainP2PMetrics>,
     driver_state: &Arc<Mutex<P2PState>>,
@@ -60,9 +42,9 @@ pub(crate) async fn route_bundle_envelope_with_source_with_dispatcher(
         )));
     }
 
-    // Decode the block fact up front for id/kind cross-checks, but *route the
-    // txs first* below. If we poke the block first, the kernel processes it
-    // before the bundled txs reach mempool (dumbnet/inner.hoon:706-717),
+    // Check the decoded block up front, but route the txs first below.
+    // If we poke the block first, the kernel processes it before the
+    // bundled txs reach mempool (dumbnet/inner.hoon:706-717),
     // notices the referenced txs are missing, and emits
     // `%request %raw-tx %by-id` effects, which the driver turns into fresh
     // Gen2 tx requests that immediately duplicate every bundled tx on the
@@ -71,7 +53,6 @@ pub(crate) async fn route_bundle_envelope_with_source_with_dispatcher(
     // get generated and the bundle's whole point (one round-trip per block)
     // holds. Verified via `missing_txs` recovery-event count dropping from
     // ~47 to ~2 per sync with the reorder.
-    let block_fact = response_fact_from_result_message(&envelope.message)?;
     match &block_fact {
         NockchainFact::HeardBlock(decoded_id, _) => {
             if envelope.block_id.as_deref() != Some(decoded_id.as_str()) {
@@ -136,23 +117,32 @@ pub(crate) async fn route_bundle_envelope_with_source_with_dispatcher(
 
     Ok(())
 }
+
 pub(crate) async fn route_bundle_envelope(
     peer: PeerId,
     envelope: &ResponseEnvelope,
+    block_fact: NockchainFact,
     traffic: &traffic_cop::TrafficCop,
     metrics: &Arc<NockchainP2PMetrics>,
     driver_state: &Arc<Mutex<P2PState>>,
     swarm_tx: &mpsc::Sender<SwarmAction>,
 ) -> Result<(), NockAppError> {
     let mut swarm_actions = SwarmActionDispatcher::Channel(swarm_tx);
-    route_bundle_envelope_with_dispatcher(
-        peer, envelope, traffic, metrics, driver_state, &mut swarm_actions,
+    route_bundle_envelope_with_source_with_dispatcher(
+        peer,
+        envelope,
+        block_fact,
+        traffic,
+        metrics,
+        driver_state,
+        &mut swarm_actions,
+        BlockSource::Gossip,
     )
     .await
 }
 
 /// Decompose a `HeardBlockRangeWithTxs` envelope into its constituent
-/// per-block bundles and route each through `route_bundle_envelope`. Each
+/// per-block bundles and route each as a prefetch. Each
 /// bundle becomes a synthetic `HeardBlockWithTxs` envelope so the existing
 /// txs-before-block ordering and unincluded-tx queueing apply unchanged.
 /// Phase 3 of catch-up prefetch.
@@ -176,6 +166,7 @@ pub(crate) async fn route_block_range_envelope_with_dispatcher(
         ))
     })?;
     for block in blocks {
+        let block_fact = response_fact_from_result_message(&block.block_message)?;
         let inner = ResponseEnvelope::heard_block_with_txs(
             block.block_id.clone(),
             block.block_message.as_ref(),
@@ -185,6 +176,7 @@ pub(crate) async fn route_block_range_envelope_with_dispatcher(
         route_bundle_envelope_with_source_with_dispatcher(
             peer,
             &inner,
+            block_fact,
             traffic,
             metrics,
             driver_state,
@@ -293,10 +285,12 @@ fn response_kind_mismatch(request: &NockchainDataRequest) -> NockAppError {
     ))
 }
 
+/// Return the timed, validated fact for a singleton. A range is validated in
+/// full, but its decoded slabs are dropped one at a time before dispatch.
 pub(crate) fn validate_response_envelope_for_request(
     request: &NockchainDataRequest,
     envelope: &ResponseEnvelope,
-) -> Result<(), NockAppError> {
+) -> Result<Option<(NockchainFact, Duration)>, NockAppError> {
     envelope.validate()?;
     let expected_kind = expected_envelope_kind(request);
     if envelope.kind != expected_kind {
@@ -307,28 +301,28 @@ pub(crate) fn validate_response_envelope_for_request(
     }
 
     match request {
-        NockchainDataRequest::BlockByHeight(height) => {
-            validate_block_envelope_height(envelope, *height)
-        }
-        NockchainDataRequest::BlockWithTxsByHeight(height) => {
-            validate_block_envelope_height(envelope, *height)
+        NockchainDataRequest::BlockByHeight(height)
+        | NockchainDataRequest::BlockWithTxsByHeight(height) => {
+            validate_block_envelope_height(envelope, *height).map(Some)
         }
         NockchainDataRequest::BlockRangeWithTxs { start_height, len } => {
-            validate_range_envelope_for_request(envelope, *start_height, *len)
+            validate_range_envelope_for_request(envelope, *start_height, *len)?;
+            Ok(None)
         }
-        NockchainDataRequest::RawTransactionById(expected_tx_id, _) => {
-            if envelope.tx_id.as_deref() != Some(expected_tx_id.as_str()) {
-                return Err(NockAppError::OtherError(format!(
-                    "heard-tx response id {:?} did not match requested tx {}",
-                    envelope.tx_id, expected_tx_id
-                )));
-            }
-            let fact = response_fact_from_envelope(envelope)?;
-            validate_response_fact_for_request(request, &fact)
+        NockchainDataRequest::RawTransactionById(expected_tx_id, _)
+            if envelope.tx_id.as_deref() != Some(expected_tx_id.as_str()) =>
+        {
+            Err(NockAppError::OtherError(format!(
+                "heard-tx response id {:?} did not match requested tx {}",
+                envelope.tx_id, expected_tx_id
+            )))
         }
-        NockchainDataRequest::EldersById(_, _, _) => {
+        NockchainDataRequest::RawTransactionById(..) | NockchainDataRequest::EldersById(..) => {
+            let started = Instant::now();
             let fact = response_fact_from_envelope(envelope)?;
-            validate_response_fact_for_request(request, &fact)
+            let elapsed = started.elapsed();
+            validate_response_fact_for_request(request, &fact)?;
+            Ok(Some((fact, elapsed)))
         }
     }
 }
@@ -346,8 +340,10 @@ fn expected_envelope_kind(request: &NockchainDataRequest) -> EnvelopeKind {
 fn validate_block_envelope_height(
     envelope: &ResponseEnvelope,
     expected_height: u64,
-) -> Result<(), NockAppError> {
+) -> Result<(NockchainFact, Duration), NockAppError> {
+    let started = Instant::now();
     let fact = response_fact_from_result_message(&envelope.message)?;
+    let elapsed = started.elapsed();
     let NockchainFact::HeardBlock(decoded_block_id, fact_poke) = &fact else {
         return Err(NockAppError::OtherError(String::from(
             "block response envelope did not decode as heard-block",
@@ -365,7 +361,7 @@ fn validate_block_envelope_height(
             "block response height {actual_height} did not match requested height {expected_height}",
         )));
     }
-    Ok(())
+    Ok((fact, elapsed))
 }
 
 fn validate_range_envelope_for_request(

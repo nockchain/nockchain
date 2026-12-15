@@ -38,7 +38,8 @@ use crate::noun::slab::{Jammer, NockJammer, NounSlab};
 use crate::noun::slam;
 use crate::save::SaveableCheckpoint;
 use crate::snapshot::{
-    maybe_create_epoch_snapshot, maybe_create_rotating_snapshot, SnapshotManifest,
+    maybe_create_epoch_snapshot, maybe_create_rotating_snapshot, RotationRetention,
+    SnapshotManifest,
 };
 use crate::utils::{
     create_context, current_da, durability, NOCK_STACK_SIZE, NOCK_STACK_SIZE_HUGE,
@@ -684,6 +685,7 @@ pub struct SerfThread<C> {
     action_sender: mpsc::Sender<SerfAction<C>>,
     pub cancel_token: NockCancelToken,
     inhibit: Arc<AtomicBool>,
+    snapshot_stop: Arc<AtomicBool>,
     pub event_number: Arc<AtomicU64>,
     pub(crate) pma_timing: Option<Arc<PmaTiming>>,
 }
@@ -723,6 +725,8 @@ impl<C: SerfCheckpoint + Send + 'static> SerfThread<C> {
         let (init_sender, init_receiver) = oneshot::channel();
         let inhibit = Arc::new(AtomicBool::new(false));
         let inhibit_clone = inhibit.clone();
+        let retention = RotationRetention::default();
+        let snapshot_stop = retention.stop_signal();
         let pma_timing_thread = pma_timing.clone();
         let handle = std::thread::Builder::new()
             .name("serf".to_string())
@@ -891,7 +895,9 @@ impl<C: SerfCheckpoint + Send + 'static> SerfThread<C> {
                     if init_sender.send(Ok((event_number, cancel_token))).is_err() {
                         return;
                     }
-                    serf_loop(serf, action_receiver, inhibit_clone, pma_timing_thread);
+                    serf_loop(
+                        serf, action_receiver, inhibit_clone, pma_timing_thread, retention,
+                    );
                 }));
 
                 if let Err(payload) = res {
@@ -918,6 +924,7 @@ impl<C: SerfCheckpoint + Send + 'static> SerfThread<C> {
             .map_err(|err| CrownError::Unknown(err.to_string()))??;
         Ok(SerfThread {
             inhibit,
+            snapshot_stop,
             handle: Some(handle),
             action_sender,
             event_number,
@@ -943,6 +950,9 @@ impl<C> SerfThread<C> {
     }
 
     pub(crate) fn stop(&mut self) -> impl Future<Output = Result<()>> {
+        // Stop maintenance immediately, even if Stop queues behind a poke.
+        // Already queued kernel actions keep their existing drain semantics.
+        self.snapshot_stop.store(true, Ordering::Release);
         let action_sender = self.action_sender.clone();
         let join_handle = self.handle.take().expect("Serf join handle already taken.");
         let tokio_join_handle = tokio::task::spawn_blocking(move || join_handle.join());
@@ -1144,6 +1154,7 @@ fn serf_loop<C: SerfCheckpoint>(
     mut action_receiver: mpsc::Receiver<SerfAction<C>>,
     inhibit: Arc<AtomicBool>,
     pma_timing: Option<Arc<PmaTiming>>,
+    mut retention: RotationRetention,
 ) {
     loop {
         let start = std::time::Instant::now();
@@ -1422,9 +1433,9 @@ fn serf_loop<C: SerfCheckpoint>(
                         debug!("Failed to receive result ack in serf thread");
                     });
                     let mut snapshot_stage_elapsed = None;
-                    if did_update {
+                    if did_update && !retention.stopping() {
                         let snapshot_start = Instant::now();
-                        serf.maybe_create_rotating_snapshot();
+                        serf.maybe_create_rotating_snapshot(&mut retention);
                         snapshot_stage_elapsed = Some(snapshot_start.elapsed());
                         debug!(
                             event_num = event_num_before,
@@ -2776,7 +2787,7 @@ impl Serf {
         }
     }
 
-    fn maybe_create_rotating_snapshot(&mut self) {
+    fn maybe_create_rotating_snapshot(&mut self, retention: &mut RotationRetention) {
         if !self.snapshot_creation_enabled {
             debug!("rotating snapshot skipped: creation disabled");
             return;
@@ -2784,6 +2795,24 @@ impl Serf {
         let Some(interval) = self.rotating_snapshot_interval_event_time else {
             return;
         };
+        // Do not wait for the next interval to collect a completed check.
+        // An idle Serf leaves its prefix intact until another accepted poke.
+        if retention.pending() {
+            let Some(log) = self.event_log.as_mut() else {
+                return;
+            };
+            let tip = self.event_num.load(Ordering::SeqCst);
+            if let Err(err) = retention.poll(log, tip) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.snapshot_build_failures.increment();
+                }
+                warn!(tip, error = %err, "rotating snapshot retention failed");
+            }
+            if retention.pending() {
+                // Keep accumulating time; do not retire an in-use image.
+                return;
+            }
+        }
         if self.cumulative_event_processing_time_since_snapshot < interval {
             return;
         }
@@ -2815,8 +2844,8 @@ impl Serf {
             "rotating snapshot build start"
         );
         match maybe_create_rotating_snapshot(
-            event_log, pma, self.ker_hash, event_num, kernel_root_raw, SNAPSHOT_UNUSED_COLD_OFFSET,
-            self.cumulative_event_processing_time_since_snapshot,
+            retention, event_log, pma, self.ker_hash, event_num, kernel_root_raw,
+            SNAPSHOT_UNUSED_COLD_OFFSET, self.cumulative_event_processing_time_since_snapshot,
             self.rotating_snapshot_interval_event_time,
         ) {
             Ok(status) => {
@@ -3722,6 +3751,67 @@ mod tests {
             jam_bytes: cold_jam.len(),
         };
         report.print();
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn stop_during_poke_ack_keeps_the_event_but_skips_due_rotation() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let tmp = TempDir::new().unwrap();
+        let config = EventLogConfig {
+            path: tmp.path().join("events.db"),
+            rotating_retention: true,
+        };
+        let mut serf = SerfThread::<SaveableCheckpoint>::new_with_event_log(
+            load_jam_bytes("test-ker.jam"),
+            None,
+            vec![],
+            NOCK_STACK_SIZE_TINY,
+            Some(PmaConfig {
+                path_0: tmp.path().join("0.pma"),
+                path_1: tmp.path().join("1.pma"),
+                words: 1 << 22,
+                reserved_words: None,
+                open_existing: false,
+                create_snapshots: true,
+                rotating_snapshot_interval_event_time: Some(Duration::ZERO),
+                restore_manifest: None,
+                gc_interval: None,
+            }),
+            Some(config.clone()),
+            vec![],
+            TraceOpts::default(),
+        )
+        .await
+        .unwrap();
+        let increment = || {
+            let mut cause = NounSlab::new();
+            cause.set_root(D(tas!(b"inc")));
+            cause
+        };
+        serf.poke(SystemWire.to_wire(), increment()).await.unwrap();
+        let (result, accepted) = oneshot::channel();
+        let (ack, result_ack) = oneshot::channel();
+        assert!(serf
+            .action_sender
+            .send(SerfAction::Poke {
+                wire: SystemWire.to_wire(),
+                cause: increment(),
+                result,
+                result_ack,
+            })
+            .await
+            .is_ok());
+        accepted.await.unwrap().unwrap();
+        let stop = serf.stop();
+        ack.send(()).unwrap();
+        stop.await.unwrap();
+        let mut log = EventLog::open(config).unwrap();
+        assert_eq!(log.max_event_num().unwrap(), Some(2));
+        let ready = log.ready_rotating_snapshots().unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].event_num, 1);
     }
 
     #[tokio::test]

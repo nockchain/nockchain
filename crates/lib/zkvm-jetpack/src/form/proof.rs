@@ -345,32 +345,52 @@ impl MPMega {
 
 // A permutation contains no nouns or coefficients. Repeated compositions often
 // visit the same keys in the same order, even when their coefficients change.
-// Both shipped constraint sets have three 90,127-term maps. Four slots
-// retain at most 2 MiB of indices per active decoder thread.
-#[derive(Default)]
-struct TermOrders {
-    orders: [Vec<u32>; 4],
+// The shipped maps include three 90,127-term and twelve 1k–8k polynomials.
+// Separate rings keep the smaller maps from evicting the large permutations.
+struct TermOrders<const N: usize> {
+    orders: [Vec<u32>; N],
     next: usize,
 }
 
-impl TermOrders {
-    fn ordered<'a>(&mut self, terms: &[(&'a [Belt], Belt)]) -> MPMegaSlice<'a> {
+impl<const N: usize> TermOrders<N> {
+    const fn new() -> Self {
+        Self {
+            orders: [const { Vec::new() }; N],
+            next: 0,
+        }
+    }
+
+    fn ordered<'a>(
+        &mut self,
+        terms: &[(&'a [Belt], Belt)],
+        sibling: Option<&MPMegaSlice<'_>>,
+    ) -> MPMegaSlice<'a> {
+        let witness = sibling.map_or(&[][..], |map| map.0.as_slice());
         let mut result = Vec::with_capacity(terms.len());
-        for order in &self.orders {
-            if order.len() != terms.len() {
-                continue;
-            }
+        // Bound speculative scans even if every map has the same size.
+        for order in self
+            .orders
+            .iter()
+            .filter(|o| o.len() == terms.len())
+            .take(4)
+        {
             result.clear();
             let mut previous = None;
             for &index in order {
                 let term = terms[index as usize];
+                // Adjacent polynomials often share the same key atoms. Two
+                // consecutive matches inherit strict order from the already
+                // sorted sibling. Check both edges of every changed key.
+                let shared = witness
+                    .get(result.len())
+                    .is_some_and(|&(key, _)| std::ptr::eq(key, term.0));
                 // Strict order proves both sorting and uniqueness. A duplicate
                 // must go through the stable last-write-wins path instead.
-                if previous.is_some_and(|key| key >= term.0) {
+                if previous.is_some_and(|(key, matched)| !(matched && shared) && key >= term.0) {
                     break;
                 }
                 result.push(term);
-                previous = Some(term.0);
+                previous = Some((term.0, shared));
             }
             if result.len() == terms.len() {
                 return MPMegaSlice(result);
@@ -390,15 +410,29 @@ impl TermOrders {
 }
 
 thread_local! {
-    static TERM_ORDERS: std::cell::RefCell<TermOrders> = std::cell::RefCell::default();
+    // (16 × 8,192 + 3 × 131,072) u32 indices: at most 2 MiB per decoder.
+    static MEDIUM_ORDERS: std::cell::RefCell<TermOrders<16>> =
+        const { std::cell::RefCell::new(TermOrders::new()) };
+    static LARGE_ORDERS: std::cell::RefCell<TermOrders<3>> =
+        const { std::cell::RefCell::new(TermOrders::new()) };
 }
 
 impl<'a> MPMegaSlice<'a> {
-    fn from_terms(mut terms: Vec<(&'a [Belt], Belt)>) -> Self {
+    fn from_terms(terms: Vec<(&'a [Belt], Belt)>) -> Self {
+        Self::order_terms(terms, None)
+    }
+
+    fn order_terms(mut terms: Vec<(&'a [Belt], Belt)>, sibling: Option<&Self>) -> Self {
         // The evaluator only scans terms. Preserve sorted map order and the
         // last coefficient for each key in the original traversal order.
-        if (16_384..=131_072).contains(&terms.len()) {
-            return TERM_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms));
+        match terms.len() {
+            1_024..=8_192 => {
+                return MEDIUM_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms, sibling))
+            }
+            8_193..=131_072 => {
+                return LARGE_ORDERS.with_borrow_mut(|orders| orders.ordered(&terms, sibling))
+            }
+            _ => {}
         }
         terms.sort_by_key(|&(key, _)| key);
         Self::from_sorted(terms)
@@ -442,6 +476,14 @@ impl MPComp {
 
 impl<'a> MPUltraSlice<'a> {
     pub fn try_from(mp_ultra: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
+        Self::decode(mp_ultra, space, None)
+    }
+
+    fn decode(
+        mp_ultra: Noun,
+        space: &'a NounSpace,
+        sibling: Option<&MPMegaSlice<'a>>,
+    ) -> Result<Self, JetErr> {
         let mp_ultra_cell = mp_ultra.in_space(space).as_cell().unwrap_or_else(|err| {
             panic!(
                 "Panicked with {err:?} at {}:{} (git sha: {:?})",
@@ -470,10 +512,10 @@ impl<'a> MPUltraSlice<'a> {
                     option_env!("GIT_SHA")
                 )
             }) {
-            tas!(b"mega") => Ok(MPUltraSlice::Mega(MPMegaSlice::try_from(
-                mp_ultra_cell.tail().noun(),
-                space,
-            )?)),
+            tas!(b"mega") => Ok(MPUltraSlice::Mega(MPMegaSlice::order_terms(
+                MPMegaSlice::read_terms(mp_ultra_cell.tail().noun(), space)?,
+                sibling,
+            ))),
             tas!(b"comp") => Ok(MPUltraSlice::Comp(MPCompSlice::try_from(
                 mp_ultra_cell.tail().noun(),
                 space,
@@ -735,8 +777,16 @@ impl IndexFeltMap {
 
 impl<'a> ConstraintDataSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
+        Self::decode(noun, space, None)
+    }
+
+    fn decode(
+        noun: Noun,
+        space: &'a NounSpace,
+        sibling: Option<&MPMegaSlice<'a>>,
+    ) -> Result<Self, JetErr> {
         let cell = noun.in_space(space).as_cell()?;
-        let cs = MPUltraSlice::try_from(cell.head().noun(), space)?;
+        let cs = MPUltraSlice::decode(cell.head().noun(), space, sibling)?;
         let degs: Vec<u64> = HoonList::try_from(cell.tail().noun(), space)?
             .map(|n| n.in_space(space).as_atom()?.as_u64())
             .collect::<Result<Vec<u64>, _>>()?;
@@ -765,28 +815,27 @@ impl<'a> MPDenseConstraintsSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let [boundary, row, transition, terminal, extra] = noun.uncell(space)?;
 
-        let boundary: Vec<ConstraintDataSlice<'a>> = HoonList::try_from(boundary, space)?
-            .map(|n| ConstraintDataSlice::try_from(n, space))
-            .collect::<Result<Vec<ConstraintDataSlice<'a>>, _>>()?;
-        let row: Vec<ConstraintDataSlice<'a>> = HoonList::try_from(row, space)?
-            .map(|n| ConstraintDataSlice::try_from(n, space))
-            .collect::<Result<Vec<ConstraintDataSlice<'a>>, _>>()?;
-        let transition: Vec<ConstraintDataSlice<'a>> = HoonList::try_from(transition, space)?
-            .map(|n| ConstraintDataSlice::try_from(n, space))
-            .collect::<Result<Vec<ConstraintDataSlice<'a>>, _>>()?;
-        let terminal: Vec<ConstraintDataSlice<'a>> = HoonList::try_from(terminal, space)?
-            .map(|n| ConstraintDataSlice::try_from(n, space))
-            .collect::<Result<Vec<ConstraintDataSlice<'a>>, _>>()?;
-        let extra: Vec<ConstraintDataSlice<'a>> = HoonList::try_from(extra, space)?
-            .map(|n| ConstraintDataSlice::try_from(n, space))
-            .collect::<Result<Vec<ConstraintDataSlice<'a>>, _>>()?;
+        let group = |list| -> Result<Vec<ConstraintDataSlice<'a>>, JetErr> {
+            let mut decoded = Vec::new();
+            for entry in HoonList::try_from(list, space)? {
+                let sibling = match decoded.last() {
+                    Some(ConstraintDataSlice {
+                        constraint: MPUltraSlice::Mega(map),
+                        ..
+                    }) => Some(map),
+                    _ => None,
+                };
+                decoded.push(ConstraintDataSlice::decode(entry, space, sibling)?);
+            }
+            Ok(decoded)
+        };
 
         Ok(MPDenseConstraintsSlice {
-            boundary,
-            row,
-            transition,
-            terminal,
-            extra,
+            boundary: group(boundary)?,
+            row: group(row)?,
+            transition: group(transition)?,
+            terminal: group(terminal)?,
+            extra: group(extra)?,
         })
     }
 }
@@ -823,6 +872,10 @@ impl MPDenseConstraints {
 
 impl<'a> MPMegaSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
+        Self::read_terms(noun, space).map(Self::from_terms)
+    }
+
+    fn read_terms(noun: Noun, space: &'a NounSpace) -> Result<Vec<(&'a [Belt], Belt)>, JetErr> {
         let noun_handle = noun.in_space(space);
         let hoon_map = HoonMapIter::new(&noun_handle);
         let mut terms = Vec::new();
@@ -836,8 +889,9 @@ impl<'a> MPMegaSlice<'a> {
                         option_env!("GIT_SHA")
                     )
                 });
+                let (key, coefficient) = term_cell.head_tail();
                 (
-                    BPolySlice::try_from(term_cell.head().noun(), space)
+                    BPolySlice::try_from(key.noun(), space)
                         .unwrap_or_else(|err| {
                             panic!(
                                 "Panicked with {err:?} at {}:{} (git sha: {:?})",
@@ -847,13 +901,13 @@ impl<'a> MPMegaSlice<'a> {
                             )
                         })
                         .0,
-                    Belt(term_cell.tail().as_atom()?.as_u64()?),
+                    Belt(coefficient.as_atom()?.as_u64()?),
                 )
             };
             terms.push((k, v));
         }
 
-        Ok(Self::from_terms(terms))
+        Ok(terms)
     }
 }
 
@@ -871,21 +925,31 @@ mod term_tests {
         let malformed = T(&mut stack, &[D(42), D(0)]);
         let mut node = |key: Vec<u64>, value, left, right| {
             let poly = BPolyVec::from(key).to_noun(&mut stack);
-            let entry = T(&mut stack, &[poly, D(value)]);
+            let coefficient = Atom::new(&mut stack, value).as_noun();
+            let entry = T(&mut stack, &[poly, coefficient]);
             T(&mut stack, &[entry, left, right])
         };
-        let leaf = node(vec![3], 1, D(0), D(0));
-        let left = node(vec![3, 1], 2, D(0), leaf);
+        // Exercise both sides of the direct/indirect atom boundary.
+        let leaf = node(vec![3], (1 << 63) - 1, D(0), D(0));
+        let left = node(vec![3, 1], 1 << 63, D(0), leaf);
         let last = node(vec![3], 0, D(0), D(0));
         let right = node(vec![1], 4, last, D(0));
         let fork = node(vec![3], 5, left, right);
-        let root = node(vec![2], 6, malformed, fork);
+        let root = node(vec![2], u64::MAX, malformed, fork);
+        // At the longest observed length, distinguish keys that differ
+        // only in the last word and retain the final zero coefficient.
+        let final_key = node(vec![1, 2, 3, 4, 5, 6, 7], 0, D(0), D(0));
+        let near_key = node(vec![1, 2, 3, 4, 5, 6, 8], 9, malformed, final_key);
+        let repeated = node(vec![1, 2, 3, 4, 5, 6, 7], 2, near_key, D(0));
         let space = stack.noun_space();
-        for map in [D(0), leaf, left, right, fork, malformed, root] {
+        for map in [D(0), leaf, left, right, fork, malformed, root, repeated] {
             let owned = MPMega::try_from(map, &space).expect("owned map");
             let borrowed = MPMegaSlice::try_from(map, &space).expect("borrowed map");
             assert!(borrowed.iter().eq(owned.to_slice().iter()));
         }
+        let map = MPMegaSlice::try_from(repeated, &space).expect("long keys");
+        let actual: Vec<_> = map.iter().map(|(key, v)| (key[6], v)).collect();
+        assert_eq!(actual, [(Belt(7), Belt(0)), (Belt(8), Belt(9))]);
     }
 
     #[test]
@@ -926,7 +990,51 @@ mod term_tests {
 
     #[test]
     fn large_maps_recheck_order_and_use_current_coefficients() {
-        let keys: Vec<_> = (0..16_384).map(|n| [Belt(n)]).collect();
+        check_order_reuse(16_384);
+    }
+
+    #[test]
+    fn order_reuse_preserves_duplicates_across_size_classes() {
+        for len in [1_023, 1_024, 8_192, 8_193] {
+            check_order_reuse(len);
+        }
+    }
+
+    #[test]
+    fn ordered_terms_match_across_the_permutation_limit() {
+        let keys: Vec<_> = (0..=131_072).map(|i| [Belt(i)]).collect();
+        for len in [131_072, 131_073, 131_072] {
+            let expected = keys[..len].iter().map(|k| (&k[..], k[0]));
+            let terms = MPMegaSlice::from_terms(expected.clone().rev().collect());
+            assert!(terms.iter().eq(expected));
+        }
+    }
+
+    #[test]
+    fn sibling_order_requires_both_neighbors_and_the_complete_slice() {
+        let keys: Vec<_> = (0..512).map(|n| [Belt(n), Belt(1)]).collect();
+        let mut terms: Vec<_> = keys
+            .iter()
+            .flat_map(|key| [(&key[..1], Belt(1)), (&key[..], Belt(2))])
+            .collect();
+        let sibling = MPMegaSlice::from_terms(terms.clone());
+        let check = |terms: &[(&[Belt], Belt)]| {
+            let expected: ProofMap<_, _> = terms.iter().copied().collect();
+            let actual = MPMegaSlice::order_terms(terms.to_vec(), Some(&sibling));
+            assert!(actual.iter().eq(expected));
+        };
+        terms[511].1 = Belt(11);
+        check(&terms);
+        // Same backing pointer, different slice length: now a duplicate.
+        terms[511] = (&keys[255][..1], Belt(0));
+        check(&terms);
+        // The key still follows its predecessor but exceeds its successor.
+        terms[511] = (&keys[511][..], Belt(7));
+        check(&terms);
+    }
+
+    fn check_order_reuse(len: u64) {
+        let keys: Vec<_> = (0..len).map(|n| [Belt(n)]).collect();
         let mut terms: Vec<_> = keys.iter().rev().map(|k| (&k[..], Belt(1))).collect();
         let check = |terms: &[(&[Belt], Belt)]| {
             let expected: ProofMap<_, _> = terms.iter().copied().collect();
@@ -967,18 +1075,11 @@ impl<'a> MPCompSlice<'a> {
         let dep_list = HoonList::try_from(slot(noun, 2, space)?, space)?;
         let com_list = HoonList::try_from(slot(noun, 3, space)?, space)?;
 
-        let mut dep = Vec::with_capacity(dep_list.count());
-        let mut com = Vec::with_capacity(com_list.count());
-
-        for dep_noun in dep_list {
-            dep.push(MPMegaSlice::try_from(dep_noun, space)?);
-        }
-
-        for com_noun in com_list {
-            com.push(MPMegaSlice::try_from(com_noun, space)?);
-        }
-
-        Ok(MPCompSlice { dep, com })
+        let decode = |map| MPMegaSlice::try_from(map, space);
+        Ok(MPCompSlice {
+            dep: dep_list.map(decode).collect::<Result<_, _>>()?,
+            com: com_list.map(decode).collect::<Result<_, _>>()?,
+        })
     }
 }
 

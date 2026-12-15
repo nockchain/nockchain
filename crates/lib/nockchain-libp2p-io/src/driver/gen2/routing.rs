@@ -1,32 +1,65 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
-use nockapp::driver::PokeResult;
+use nockapp::driver::{NativePokeObserver, PokeResult};
+use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
+use nockvm::noun::NounHandle;
+use noun_serde::NounSerdeDecodeExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, trace, warn};
 
 use crate::driver::gen2::*;
 use crate::driver::{Libp2pWire, SwarmAction, SwarmActionDispatcher};
-use crate::messages::NockchainFact;
+use crate::messages::{block_id_from_page, NockchainFact, FACT_POKE_VERSION};
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{BlockSource, P2PState};
 use crate::traffic_cop;
 
-struct RouteDispatchState {
-    active: AtomicBool,
-    processing_started: AtomicBool,
+enum RouteClaim {
+    Block { id: String, generation: u64 },
+    Tx(String),
 }
 
-struct RouteDispatchLifetime(Arc<RouteDispatchState>);
+struct RouteDispatchState {
+    active: AtomicBool,
+    claim: OnceLock<RouteClaim>,
+}
 
-impl Drop for RouteDispatchLifetime {
+struct RouteDispatchLifetime<'a>(&'a RouteDispatchState);
+
+impl Drop for RouteDispatchLifetime<'_> {
     fn drop(&mut self) {
         self.0.active.store(false, Ordering::Release);
+    }
+}
+
+/// The traffic cop can still acquire a claim while cancellation races with
+/// dispatch. Keep its decision until the queued or dispatched poke retires.
+pub(super) struct RouteRetirement {
+    dispatch: Arc<RouteDispatchState>,
+    timing: Option<oneshot::Receiver<Duration>>,
+}
+
+impl RouteRetirement {
+    pub(super) async fn wait(&mut self) -> Option<Result<Duration, oneshot::error::RecvError>> {
+        let elapsed = self.timing.as_mut()?.await;
+        self.timing = None;
+        Some(elapsed)
+    }
+
+    pub(super) fn release_claim(&self, state: &mut P2PState) {
+        match self.dispatch.claim.get() {
+            Some(RouteClaim::Block { id, generation }) => {
+                state.cancel_processing_block_claim(id, *generation);
+            }
+            Some(RouteClaim::Tx(id)) => state.cancel_processing_tx(id),
+            None => {}
+        }
     }
 }
 
@@ -157,6 +190,28 @@ pub(crate) async fn route_response_fact_with_dispatcher(
     .await
 }
 
+/// Decoded only for this admission. A deferred slab retains no hint list;
+/// its eventual route reconstructs hints from the leased fact.
+pub(super) struct PreparedBlock {
+    height: u64,
+    tx_ids: Vec<String>,
+}
+
+impl PreparedBlock {
+    pub(super) fn decode(peer: PeerId, poke: &NounSlab) -> Result<Self, NockAppError> {
+        let height = heard_block_height_from_fact_poke(poke)?;
+        let tx_ids = heard_block_tx_ids_from_fact_poke(poke).unwrap_or_else(|err| {
+            warn!(
+                peer = %peer,
+                error = ?err,
+                "failed to extract tx source hints from heard-block response"
+            );
+            Vec::new()
+        });
+        Ok(Self { height, tx_ids })
+    }
+}
+
 pub(crate) async fn route_response_fact_with_source_with_dispatcher(
     peer: PeerId,
     mut response: NockchainFact,
@@ -168,42 +223,19 @@ pub(crate) async fn route_response_fact_with_source_with_dispatcher(
 ) -> Result<(), NockAppError> {
     // A future block can be deferred before its kernel poke. Retain its
     // source now so a later gossip effect can avoid sending it back.
-    let received_block_id = match &response {
-        NockchainFact::HeardBlock(block_id, _) => Some(block_id.clone()),
-        _ => None,
-    };
-    if let Some(block_id) = received_block_id.as_deref() {
+    let prepared = if let NockchainFact::HeardBlock(block_id, fact_poke) = &mut response {
         driver_state
             .lock()
             .await
             .record_block_echo_source(peer, block_id);
-    }
-    if let Some((block_id, height)) = future_heard_block_details(&response)? {
-        let heard_block_tx_ids = match &response {
-            NockchainFact::HeardBlock(_, fact_poke) => {
-                match heard_block_tx_ids_from_fact_poke(fact_poke) {
-                    Ok(tx_ids) => Some(tx_ids),
-                    Err(err) => {
-                        warn!(
-                            peer = %peer,
-                            error = ?err,
-                            "failed to extract tx source hints from deferred heard-block response"
-                        );
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
+        let block = PreparedBlock::decode(peer, fact_poke)?;
         let mut state_guard = driver_state.lock().await;
         let frontier = state_guard.first_negative;
+        let height = block.height;
         if height > frontier {
-            let tx_hint_count = if let Some(tx_ids) = heard_block_tx_ids.as_ref() {
-                state_guard.track_tx_ids_and_peer(tx_ids.iter().cloned(), peer);
-                tx_ids.len()
-            } else {
-                0
-            };
+            let tx_hint_count = block.tx_ids.len();
+            state_guard.track_tx_ids_and_peer(block.tx_ids, peer);
+            let block_id = block_id.clone();
             let inserted = state_guard.defer_heard_block_with_source(
                 peer,
                 height,
@@ -223,24 +255,99 @@ pub(crate) async fn route_response_fact_with_source_with_dispatcher(
             );
             return Ok(());
         }
-    }
+        Some(block)
+    } else {
+        None
+    };
     let mut retirement = None;
     route_ready_response_fact_with_dispatcher(
-        peer, &mut response, traffic, metrics, driver_state, None, &mut retirement,
+        peer, &mut response, traffic, metrics, driver_state, prepared, None, &mut retirement,
     )
     .await
 }
 
-/// Route a fact already admitted at the current frontier. An exclusive loan
-/// keeps the original Send-only noun slab available if routing is cancelled.
-pub(crate) async fn route_ready_response_fact_with_dispatcher(
+fn page_digest(page: NounHandle<'_>) -> Option<[u64; 5]> {
+    block_id_from_page(page)
+        .ok()?
+        .noun()
+        .decode(page.space())
+        .ok()
+}
+
+// Borrow the selected page from this poke's effects, before historical
+// gossip suppression. A pending head, a side branch or an Ack is not enough.
+fn selected_head_page(effect: NounHandle<'_>) -> Option<NounHandle<'_>> {
+    let effect = effect.as_cell().ok()?;
+    if !effect.head().eq_bytes(b"gossip") {
+        return None;
+    }
+    let envelope = effect.tail().as_cell().ok()?;
+    let context = envelope.head().as_cell().ok()?;
+    let phase = context.tail().as_cell().ok()?;
+    if !context.head().eq_bytes(b"chain")
+        || !phase.head().eq_bytes(b"new-head")
+        || phase.tail().as_atom().ok()?.as_u64().ok()? != 0
+    {
+        return None;
+    }
+    let fact = envelope.tail().as_cell().ok()?;
+    let payload = fact.tail().as_cell().ok()?;
+    (fact.head().as_atom().ok()?.as_u64().ok()? == FACT_POKE_VERSION
+        && payload.head().eq_bytes(b"heard-block"))
+    .then(|| payload.tail())
+}
+
+fn block_selection_observer(
+    poke: &NounSlab,
+    height: u64,
+) -> Option<((u64, Arc<OnceLock<Instant>>), NativePokeObserver)> {
+    let space = poke.noun_space();
+    let fact = unsafe { *poke.root() }.in_space(&space).as_cell().ok()?;
+    let payload = fact.tail().as_cell().ok()?.tail().as_cell().ok()?;
+    let digest = page_digest(payload.tail())?;
+    let selection = Arc::new(OnceLock::new());
+    let confirmed = Arc::clone(&selection);
+    let observer =
+        NativePokeObserver::new(traffic_cop::observation_time_us, move |_, _, result| {
+            let Ok(effects) = result else { return };
+            let space = effects.noun_space();
+            let mut list = unsafe { *effects.root() }.in_space(&space);
+            while let Ok(cell) = list.as_cell() {
+                list = cell.tail();
+                if let Some(page) = selected_head_page(cell.head()) {
+                    if page_digest(page) == Some(digest)
+                        && super::frontier::block_height_from_page_noun(page).ok() == Some(height)
+                    {
+                        let _ = confirmed.set(Instant::now());
+                        break;
+                    }
+                }
+            }
+        });
+    Some(((height, selection), observer))
+}
+
+/// An immediate route only needs the fact's metadata after enqueue. Move
+/// the decoded arena to the traffic cop instead of copying the noun graph.
+pub(super) fn take_immediate_poke(fact: &mut NockchainFact) -> NounSlab {
+    match fact {
+        NockchainFact::HeardBlock(_, slab)
+        | NockchainFact::HeardTx(_, slab)
+        | NockchainFact::HeardElders(_, _, slab) => std::mem::take(slab),
+    }
+}
+
+/// Route a fact already admitted at the current frontier. Only a deferred
+/// lease needs its original Send-only noun slab back on cancellation.
+pub(super) async fn route_ready_response_fact_with_dispatcher(
     peer: PeerId,
     response: &mut NockchainFact,
     traffic: &traffic_cop::TrafficCop,
     metrics: &Arc<NockchainP2PMetrics>,
     driver_state: &Arc<Mutex<P2PState>>,
+    prepared: Option<PreparedBlock>,
     deferred_lease_height: Option<u64>,
-    retirement: &mut Option<oneshot::Receiver<Duration>>,
+    retirement: &mut Option<RouteRetirement>,
 ) -> Result<(), NockAppError> {
     let received_block_id = match response {
         NockchainFact::HeardBlock(block_id, _) => Some(block_id.clone()),
@@ -252,52 +359,20 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
     if matches!(response, NockchainFact::HeardElders(..)) {
         driver_state.lock().await.clear_elders_inflight(&peer);
     }
-    let received_block_height = match response {
-        NockchainFact::HeardBlock(_, fact_poke) => {
-            heard_block_height_from_fact_poke(fact_poke).ok()
-        }
-        _ => None,
-    };
+    let received_block_height = prepared.as_ref().map(|block| block.height);
     let response_summary = response_fact_trace_summary(response);
-    let heard_block_tx_ids = match response {
-        NockchainFact::HeardBlock(_, fact_poke) => {
-            match heard_block_tx_ids_from_fact_poke(fact_poke) {
-                Ok(tx_ids) => Some(tx_ids),
-                Err(err) => {
-                    warn!(
-                        peer = %peer,
-                        error = ?err,
-                        "failed to extract tx source hints from heard-block response"
-                    );
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
     let state_arc = driver_state.clone();
     let metrics_arc = metrics.clone();
     let response_gate = ResponseProcessingGate::from(&*response);
     let response_gate_name = response_processing_gate_name(&response_gate);
-    let response_gate_for_enable = response_gate.clone();
-    // A seen block may be replayed to the kernel when the kernel has asked
-    // for its height, or when it sits exactly at the driver's frontier
-    // (`first_negative` is the next height the kernel has not validated).
-    // The frontier block is the one the kernel needs to make progress; if
-    // it was marked seen by a null-height `%seen %block` (pending on
-    // missing txs) and the kernel went idle, gating it permanently freezes
-    // the frontier and defers every later block.
-    let allow_seen_block_replay = if let Some(height) = received_block_height {
-        let state_guard = driver_state.lock().await;
-        state_guard.has_kernel_block_height_request(height) || height == state_guard.first_negative
-    } else {
-        false
-    };
-    let dispatch_lifetime = RouteDispatchLifetime(Arc::new(RouteDispatchState {
+    let (selection, observer) = received_block_height
+        .and_then(|height| block_selection_observer(response.fact_poke(), height))
+        .unzip();
+    let dispatch = Arc::new(RouteDispatchState {
         active: AtomicBool::new(true),
-        processing_started: AtomicBool::new(false),
-    }));
-    let dispatch_for_enable = Arc::clone(&dispatch_lifetime.0);
+        claim: OnceLock::new(),
+    });
+    let dispatch_for_enable = Arc::clone(&dispatch);
     trace!(
         peer = %peer,
         response = %response_summary,
@@ -312,45 +387,76 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
             return false;
         }
         if let Some(height) = deferred_lease_height {
-            let ResponseProcessingGate::HeardBlock(block_id) = &response_gate_for_enable else {
+            let ResponseProcessingGate::HeardBlock(block_id) = &response_gate else {
                 return false;
             };
             if !state_guard.has_deferred_heard_block_lease(height, block_id) {
                 return false;
             }
         }
+        // A queued singleton may have lost to a deferred copy, or the kernel
+        // may have renewed demand while we waited. Decide under the claim
+        // lock, not at enqueue. A null-height %seen (missing txs) still
+        // permits replay at the frontier even without an explicit request.
+        let allow_seen_block_replay = received_block_height.is_some_and(|height| {
+            height == state_guard.first_negative
+                || state_guard.has_kernel_block_height_request(height)
+        });
         let should_process = should_process_response(
-            &response_gate_for_enable, &mut state_guard, &metrics_arc, allow_seen_block_replay,
+            &response_gate, &mut state_guard, &metrics_arc, allow_seen_block_replay,
         );
         if should_process {
-            dispatch_for_enable
-                .processing_started
-                .store(true, Ordering::Relaxed);
+            let claim = match response_gate {
+                ResponseProcessingGate::HeardBlock(id) => {
+                    if let Some((height, selection)) = selection {
+                        state_guard.watch_direct_block_selection(peer, &id, height, selection);
+                    }
+                    let generation = state_guard
+                        .processing_block_claim(&id)
+                        .expect("admitted block has a processing claim");
+                    RouteClaim::Block { id, generation }
+                }
+                ResponseProcessingGate::HeardTx(id) => RouteClaim::Tx(id),
+                ResponseProcessingGate::HeardElders => return true,
+            };
+            let _ = dispatch_for_enable.claim.set(claim);
         }
         should_process
     });
 
-    let wire = if deferred_lease_height.is_some() {
-        traffic_cop::HighPriorityWire::DeferredBlock(peer)
+    let (wire, poke_slab) = if deferred_lease_height.is_some() {
+        // The lease must retain its own complete fact for cancellation or
+        // backpressure recovery, even after the queue accepts the poke.
+        (
+            traffic_cop::HighPriorityWire::DeferredBlock(peer),
+            response.fact_poke().clone(),
+        )
     } else {
-        traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(peer))
+        (
+            traffic_cop::HighPriorityWire::Peer(Libp2pWire::Response(peer)),
+            take_immediate_poke(response),
+        )
     };
-    let poke_slab = response.fact_poke().clone();
 
     let (timing, timing_rx) = tokio::sync::oneshot::channel();
-    *retirement = Some(timing_rx);
+    let route = retirement.insert(RouteRetirement {
+        dispatch,
+        timing: Some(timing_rx),
+    });
+    let dispatch_lifetime = RouteDispatchLifetime(&route.dispatch);
     let route_started = Instant::now();
     let poke_result = traffic
-        .poke_high_priority(wire, poke_slab, enable, Some(timing))
+        .poke_high_priority_observed(wire, poke_slab, enable, Some(timing), observer)
         .await;
+    drop(dispatch_lifetime);
     // Timing channel drop is not a task-level error: the traffic cop may
     // have gated the poke before dispatch, in which case `poke_result` is
     // `Ok(Nack)` and the downstream gate-hit / nack accounting still needs
     // to run. Treat a missing timing value as "unknown" and keep going.
-    let elapsed = match retirement
-        .take()
-        .expect("queued route retirement receiver")
+    let elapsed = match route
+        .wait()
         .await
+        .expect("queued route retirement receiver")
     {
         Ok(elapsed) => elapsed,
         Err(err) => {
@@ -416,23 +522,23 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
         }
     }
 
+    // A Nack, error or Ack without a %seen effect must release the claim
+    // acquired by this dispatch, never a later replay of the same block.
+    if route.dispatch.claim.get().is_some() {
+        let mut state = driver_state.lock().await;
+        route.release_claim(&mut state);
+        if let (Ok(PokeResult::Ack), Some(block_id), Some(block)) =
+            (&poke_result, received_block_id.as_deref(), prepared)
+        {
+            state.record_block_received(peer, block_id);
+            state.track_tx_ids_and_peer(block.tx_ids, peer);
+            state.clear_block_height_failure(block.height);
+        }
+    }
+    *retirement = None;
+
     match poke_result {
         Ok(PokeResult::Ack) => {
-            // Release the processing claim for heard-tx as well as
-            // heard-block. The kernel acks a heard-tx without emitting
-            // `%seen %tx` whenever it discards the tx (inputs not in
-            // heaviest balance, inputs spent, context-invalid). Holding the
-            // claim past the ack turns any such discard into a permanent
-            // gate: the tx can never be redelivered, and a pending block
-            // waiting on it can never complete.
-            // Seen dedupe stays driven by `%seen` effects only.
-            if dispatch_lifetime
-                .0
-                .processing_started
-                .load(Ordering::Relaxed)
-            {
-                cancel_response_processing_gate(driver_state, &response_gate).await;
-            }
             trace!(
                 peer = %peer,
                 response = %response_summary,
@@ -453,28 +559,8 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
                     metrics.responses_acked_heard_elders.increment();
                 }
             }
-            if let Some(block_id) = received_block_id.as_deref() {
-                let mut state_guard = driver_state.lock().await;
-                state_guard.record_block_received(peer, block_id);
-                if let Some(tx_ids) = heard_block_tx_ids.as_ref() {
-                    state_guard.track_tx_ids_and_peer(tx_ids.iter().cloned(), peer);
-                }
-                // Phase 5: a successful kernel-acked block at this height
-                // resets the per-height retry budget; future failures
-                // start fresh.
-                if let Some(height) = received_block_height {
-                    state_guard.clear_block_height_failure(height);
-                }
-            }
         }
         Ok(PokeResult::Nack) => {
-            if dispatch_lifetime
-                .0
-                .processing_started
-                .load(Ordering::Relaxed)
-            {
-                cancel_response_processing_gate(driver_state, &response_gate).await;
-            }
             trace!(
                 peer = %peer,
                 response = %response_summary,
@@ -504,13 +590,6 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
             return Ok(());
         }
         Err(NockAppError::MPSCFullError(act)) => {
-            if dispatch_lifetime
-                .0
-                .processing_started
-                .load(Ordering::Relaxed)
-            {
-                cancel_response_processing_gate(driver_state, &response_gate).await;
-            }
             #[cfg(test)]
             if let Some(block_id) = trace_block_id.as_deref() {
                 checkpoint_route_trace(
@@ -530,13 +609,6 @@ pub(crate) async fn route_ready_response_fact_with_dispatcher(
             return Err(NockAppError::MPSCFullError(act));
         }
         Err(err) => {
-            if dispatch_lifetime
-                .0
-                .processing_started
-                .load(Ordering::Relaxed)
-            {
-                cancel_response_processing_gate(driver_state, &response_gate).await;
-            }
             #[cfg(test)]
             if let Some(block_id) = trace_block_id.as_deref() {
                 checkpoint_route_trace("poke-result", block_id, String::from("result=error"));

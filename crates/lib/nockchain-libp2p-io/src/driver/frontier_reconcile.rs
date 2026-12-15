@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{Duration, Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
 use super::kernel_io::{heaviest_chain_height_from_scry, heaviest_chain_scry_slab};
-use super::{SwarmAction, SwarmActionDispatcher};
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::P2PState;
 use crate::traffic_cop;
@@ -84,7 +83,6 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
     traffic: &traffic_cop::TrafficCop,
     driver_state: &Arc<Mutex<P2PState>>,
     metrics: &NockchainP2PMetrics,
-    swarm_actions: &mut SwarmActionDispatcher<'_>,
     stall_warn_after: Duration,
 ) -> Result<FrontierReconcileOutcome, NockAppError> {
     let kernel_heaviest = match traffic.peek(None, heaviest_chain_scry_slab()).await {
@@ -112,9 +110,7 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
         }
     };
 
-    // Release the state guard before dispatching the flush; see the %seen
-    // arm in `handle_effect_with_dispatcher`.
-    let (outcome, should_flush, deferred_above) = {
+    let (outcome, deferred_above) = {
         let mut state_guard = driver_state.lock().await;
         let previous_frontier = state_guard.first_negative;
         let outcome = if state_guard.advance_seen_frontier(kernel_heaviest) {
@@ -129,9 +125,9 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
                 kernel_heaviest,
             }
         };
+        state_guard.wake_deferred_if_ready();
         (
             outcome,
-            state_guard.has_ready_deferred_heard_blocks(),
             state_guard.deferred_above_frontier(std::time::Instant::now()),
         )
     };
@@ -150,15 +146,6 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
             kernel_heaviest,
             "Seen frontier lagged the kernel's heaviest block; resynced"
         );
-    }
-
-    if should_flush {
-        swarm_actions
-            .dispatch(SwarmAction::FlushDeferredHeardBlocks)
-            .await
-            .map_err(|_| {
-                NockAppError::OtherError(String::from("Failed to queue deferred heard-block flush"))
-            })?;
     }
 
     match deferred_above {
@@ -190,7 +177,6 @@ pub(crate) async fn run_frontier_reconcile_task(
     traffic: traffic_cop::TrafficCop,
     driver_state: Arc<Mutex<P2PState>>,
     metrics: Arc<NockchainP2PMetrics>,
-    swarm_tx: mpsc::Sender<SwarmAction>,
     lag_signal: Arc<Notify>,
     interval: Option<Duration>,
 ) -> Result<(), NockAppError> {
@@ -222,10 +208,8 @@ pub(crate) async fn run_frontier_reconcile_task(
                 }
             } => FrontierReconcileReason::Periodic,
         };
-        let mut swarm_actions = SwarmActionDispatcher::Channel(&swarm_tx);
         let outcome = reconcile_seen_frontier_with_kernel(
-            reason, &traffic, &driver_state, &metrics, &mut swarm_actions,
-            FRONTIER_STALL_WARN_AFTER,
+            reason, &traffic, &driver_state, &metrics, FRONTIER_STALL_WARN_AFTER,
         )
         .await?;
         if outcome != FrontierReconcileOutcome::Unavailable {

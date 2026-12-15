@@ -2693,55 +2693,54 @@ unsafe fn noun_preserve(stack: &mut NockStack, noun: &mut Noun) {
         return;
     }
 
-    // TODO: Try making this buffer part of NockStack
-    let mut work: Vec<(Noun, *mut Noun)> = Vec::with_capacity(32);
-    work.push((*noun, noun as *mut Noun));
+    let mut work: Vec<(_, *mut Noun)> = Vec::with_capacity(32);
+    work.push((root_allocated, noun));
 
-    while let Some((value, dest_ptr)) = work.pop() {
-        match value.as_either_direct_allocated() {
-            Either::Left(_direct) => unsafe {
-                *dest_ptr = value;
-            },
-            Either::Right(allocated) => unsafe {
-                if let Some(new_allocated) = allocated.forwarding_pointer(&space) {
-                    *dest_ptr = new_allocated.as_noun();
-                    continue;
+    while let Some((allocated, dest_ptr)) = work.pop() {
+        // SAFETY: destinations are the root or fields of a previous-frame
+        // allocation. Only allocated children need forwarding or copying.
+        unsafe {
+            if let Some(new_allocated) = allocated.forwarding_pointer(&space) {
+                *dest_ptr = new_allocated.as_noun();
+                continue;
+            }
+
+            let source = allocated.to_raw_pointer(&space);
+            if !stack.is_in_frame(source) {
+                *dest_ptr = allocated.as_noun();
+                continue;
+            }
+
+            match allocated.as_either() {
+                Either::Left(mut indirect) => {
+                    let indirect_handle = indirect.as_atom().in_space(&space);
+                    let alloc = stack.indirect_alloc_in_previous_frame(indirect_handle.size());
+                    copy_nonoverlapping(
+                        indirect_handle.raw_pointer(),
+                        alloc,
+                        indirect_raw_size(indirect, &space),
+                    );
+                    indirect.set_forwarding_pointer(alloc, &space);
+                    *dest_ptr = IndirectAtom::from_raw_pointer(alloc).as_noun();
                 }
+                Either::Right(mut cell) => {
+                    let alloc = stack.struct_alloc_in_previous_frame::<CellMemory>(1);
+                    // The cell tag determines the layout. Copy both words
+                    // before forwarding overwrites the source head.
+                    let original = *source.cast::<CellMemory>();
+                    alloc.write(original);
+                    cell.set_forwarding_pointer(alloc, &space);
 
-                if !stack.is_in_frame(allocated.to_raw_pointer(&space)) {
-                    *dest_ptr = value;
-                    continue;
-                }
-
-                match allocated.as_either() {
-                    Either::Left(mut indirect) => {
-                        let indirect_handle = indirect.as_atom().in_space(&space);
-                        let alloc = stack.indirect_alloc_in_previous_frame(indirect_handle.size());
-                        copy_nonoverlapping(
-                            indirect_handle.raw_pointer(),
-                            alloc,
-                            indirect_raw_size(indirect, &space),
-                        );
-                        indirect.set_forwarding_pointer(alloc, &space);
-                        *dest_ptr = IndirectAtom::from_raw_pointer(alloc).as_noun();
+                    if let Either::Right(tail) = original.tail.as_either_direct_allocated() {
+                        work.push((tail, &raw mut (*alloc).tail));
                     }
-                    Either::Right(mut cell) => {
-                        let alloc = stack.struct_alloc_in_previous_frame::<CellMemory>(1);
-                        (*alloc).metadata = (*cell.to_raw_pointer(&space)).metadata;
-
-                        let cell_handle = cell.in_space(&space);
-                        let tail = cell_handle.tail().noun();
-                        let head = cell_handle.head().noun();
-
-                        cell.set_forwarding_pointer(alloc, &space);
-
-                        work.push((tail, &mut (*alloc).tail));
-                        work.push((head, &mut (*alloc).head));
-
-                        *dest_ptr = Cell::from_raw_pointer(alloc).as_noun();
+                    if let Either::Right(head) = original.head.as_either_direct_allocated() {
+                        work.push((head, &raw mut (*alloc).head));
                     }
+
+                    *dest_ptr = Cell::from_raw_pointer(alloc).as_noun();
                 }
-            },
+            }
         }
     }
 
@@ -2812,6 +2811,32 @@ mod test {
     use crate::jets::cold::{NounList, Nounable};
     use crate::mem::NockStack;
     use crate::noun::{CellMemory, Noun, D};
+
+    #[test]
+    fn preserve_shared_cell_across_frames() {
+        use crate::noun::T;
+
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        let older = T(&mut stack, &[D(17), D(19)]);
+        // SAFETY: the frames share one stack and return only preserved nouns.
+        let root = unsafe {
+            stack.with_frame(0, |stack| {
+                stack.with_frame(0, |stack| {
+                    let leaf = T(stack, &[D(23), older]);
+                    T(stack, &[leaf, leaf])
+                })
+            })
+        };
+        let space = stack.noun_space();
+        let (left, right) = root.as_cell().unwrap().head_tail(&space);
+        let (atom, parent) = left.as_cell().unwrap().head_tail(&space);
+        assert_eq!(atom.direct().unwrap().data(), 23);
+        // SAFETY: both comparisons are identity checks in the same live space.
+        unsafe {
+            assert!(left.raw_equals(&right));
+            assert!(parent.raw_equals(&older));
+        }
+    }
 
     /// Foreign pointers — resolved PMA pointers and other out-of-arena
     /// memory — are never in any stack frame: `is_in_frame` must reject

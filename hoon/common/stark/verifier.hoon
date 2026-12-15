@@ -391,11 +391,16 @@
     =.  rng  ~(verifier-fiat-shamir proof-stream proof)
     :: verify the composition polynomial equals the composition pieces by evaluating each side
     :: at the DEEP challenge point
+    ::  Base degree processing ignores extra constraints. Leave them out
+    ::  of this sample so the jet never decodes or sorts their terms.
+    =/  base-map=(map @ constraints)
+      %-  ~(run by constraint-map.pre)
+      |=(cs=constraints cs(extra ~))
     =/  composition-eval=felt
       %-  eval-composition-poly
       :*  trace-evaluations
           heights
-          constraint-map.pre
+          base-map
           count-map.pre
           dyn-list
           composition-weights

@@ -74,14 +74,7 @@ const MDS_MATRIX_FIRST_COLUMN_I64: [i64; STATE_SIZE] = [
 ];
 
 pub fn permute(sponge: &mut [u64; 16]) {
-    for i in 0..NUM_ROUNDS {
-        let a = sbox_layer(array_ref![sponge, 0, STATE_SIZE]);
-        let b = mds_cyclomul(&a);
-
-        for j in 0..STATE_SIZE {
-            sponge[j] = badd(ROUND_CONSTANTS_MONT_7[i * STATE_SIZE + j], b[j]);
-        }
-    }
+    permute_rounds(sponge, NUM_ROUNDS);
 }
 
 /// Round count for the **paper-spec 5-round Tip5 variant** (Tip5 paper IACR
@@ -98,14 +91,29 @@ pub const NUM_ROUNDS_5ROUND: usize = 5;
 ///
 /// **Do not use this for canonical Nockchain hashing** — use 7-round [`permute`].
 pub fn permute_5round(sponge: &mut [u64; 16]) {
-    for i in 0..NUM_ROUNDS_5ROUND {
-        let a = sbox_layer(array_ref![sponge, 0, STATE_SIZE]);
-        let b = mds_cyclomul(&a);
+    permute_rounds(sponge, NUM_ROUNDS_5ROUND);
+}
 
-        for j in 0..STATE_SIZE {
-            sponge[j] = badd(ROUND_CONSTANTS_MONT_7[i * STATE_SIZE + j], b[j]);
-        }
+fn permute_rounds(sponge: &mut [u64; STATE_SIZE], rounds: usize) {
+    let (constants, _) = ROUND_CONSTANTS_MONT_7.as_chunks::<STATE_SIZE>();
+    for rc in &constants[..rounds] {
+        *sponge = mds_cyclomul_add(&sbox_layer(sponge), rc);
     }
+}
+
+#[inline(always)]
+fn sbox_montiply(a: u64, b: u64) -> u64 {
+    crate::based!(a, b);
+    let product = u128::from(a) * u128::from(b);
+    let lo = product as u64;
+    let hi = (product >> 64) as u64;
+
+    // Write lo = x0 + B*x1, B = 2^32. The carry f is floor((x0+x1)/B).
+    // t - (t >> 32) - f = B*(x0+x1) - x1 - f*P, exactly the correction
+    // in belt::mont_reduction. Subtract it without normalizing the raw input.
+    let (t, carry) = lo.overflowing_add(lo << 32);
+    let correction = t - ((t >> 32) + u64::from(carry));
+    bsub(hi, correction)
 }
 
 fn sbox_layer(state: &[u64; STATE_SIZE]) -> [u64; STATE_SIZE] {
@@ -121,10 +129,10 @@ fn sbox_layer(state: &[u64; STATE_SIZE]) -> [u64; STATE_SIZE] {
 
     for j in NUM_SPLIT_AND_LOOKUP..STATE_SIZE {
         let x = state[j];
-        let x2 = montiply(x, x);
-        let x4 = montiply(x2, x2);
-        let x3 = montiply(x, x2);
-        res[j] = montiply(x3, x4);
+        let x2 = sbox_montiply(x, x);
+        let x4 = sbox_montiply(x2, x2);
+        let x3 = sbox_montiply(x, x2);
+        res[j] = sbox_montiply(x3, x4);
     }
     res
 }
@@ -374,7 +382,7 @@ fn poly_mul_mod_x16_minus_1(f: &[i64; 16], g: &[i64; 16]) -> [i64; 16] {
 const LO_MASK: u64 = 0x00000000ffffffff;
 
 #[inline(always)]
-fn mds_cyclomul(state: &[u64; 16]) -> [u64; 16] {
+fn mds_limbs(state: &[u64; STATE_SIZE]) -> ([i64; STATE_SIZE], [i64; STATE_SIZE]) {
     let hi: [i64; 16] = [
         (state[0] >> 32) as i64,
         (state[1] >> 32) as i64,
@@ -413,24 +421,38 @@ fn mds_cyclomul(state: &[u64; 16]) -> [u64; 16] {
     ];
     let hi_res: [i64; 16] = poly_mul_mod_x16_minus_1(&MDS_MATRIX_FIRST_COLUMN_I64, &hi);
     let lo_res: [i64; 16] = poly_mul_mod_x16_minus_1(&MDS_MATRIX_FIRST_COLUMN_I64, &lo);
-    [
-        reduce(((hi_res[0] as u128) << 32) + (lo_res[0] as u128)),
-        reduce(((hi_res[1] as u128) << 32) + (lo_res[1] as u128)),
-        reduce(((hi_res[2] as u128) << 32) + (lo_res[2] as u128)),
-        reduce(((hi_res[3] as u128) << 32) + (lo_res[3] as u128)),
-        reduce(((hi_res[4] as u128) << 32) + (lo_res[4] as u128)),
-        reduce(((hi_res[5] as u128) << 32) + (lo_res[5] as u128)),
-        reduce(((hi_res[6] as u128) << 32) + (lo_res[6] as u128)),
-        reduce(((hi_res[7] as u128) << 32) + (lo_res[7] as u128)),
-        reduce(((hi_res[8] as u128) << 32) + (lo_res[8] as u128)),
-        reduce(((hi_res[9] as u128) << 32) + (lo_res[9] as u128)),
-        reduce(((hi_res[10] as u128) << 32) + (lo_res[10] as u128)),
-        reduce(((hi_res[11] as u128) << 32) + (lo_res[11] as u128)),
-        reduce(((hi_res[12] as u128) << 32) + (lo_res[12] as u128)),
-        reduce(((hi_res[13] as u128) << 32) + (lo_res[13] as u128)),
-        reduce(((hi_res[14] as u128) << 32) + (lo_res[14] as u128)),
-        reduce(((hi_res[15] as u128) << 32) + (lo_res[15] as u128)),
-    ]
+    (hi_res, lo_res)
+}
+
+// Each limb is a dot product of nonnegative coefficients and u32s, even
+// when a lookup lane is >= P. Check that every round constant leaves room
+// for the low limb and the folded top bits of the high limb.
+const _: () = {
+    let mut sum = 0u64;
+    let mut i = 0;
+    while i < STATE_SIZE {
+        assert!(MDS_MATRIX_FIRST_COLUMN_I64[i] >= 0);
+        sum += MDS_MATRIX_FIRST_COLUMN_I64[i] as u64;
+        i += 1;
+    }
+    let limb_max = sum * u32::MAX as u64;
+    let folded_max = limb_max + (limb_max >> 32) * R_MOD_P;
+    i = 0;
+    while i < ROUND_CONSTANTS_MONT_7.len() {
+        assert!(ROUND_CONSTANTS_MONT_7[i] < P - folded_max);
+        i += 1;
+    }
+};
+
+#[inline(always)]
+fn mds_cyclomul_add(state: &[u64; STATE_SIZE], rc: &[u64; STATE_SIZE]) -> [u64; STATE_SIZE] {
+    let (hi, lo) = mds_limbs(state);
+    std::array::from_fn(|i| {
+        // 2^64 = R_MOD_P (mod P). The truncated shift is at most P-1,
+        // so a single field addition canonicalizes the entire round.
+        let h = hi[i] as u64;
+        badd(rc[i] + lo[i] as u64 + (h >> 32) * R_MOD_P, h << 32)
+    })
 }
 
 #[cfg(test)]
@@ -456,7 +478,144 @@ mod tests {
             *item = montify(((i as u64 + 1) * 0x1_0001) % P);
         }
 
-        assert_eq!(mds_cyclomul(&state), dense_mds_reference(&state));
+        assert_eq!(
+            mds_cyclomul_add(&state, &[0; STATE_SIZE]),
+            dense_mds_reference(&state)
+        );
+    }
+
+    // Pre-fusion arithmetic for differential checks and the paired timing probe.
+    fn baseline_sbox_layer(state: &[u64; STATE_SIZE]) -> [u64; STATE_SIZE] {
+        let mut result = [0; STATE_SIZE];
+        for i in 0..NUM_SPLIT_AND_LOOKUP {
+            let bytes = state[i].to_le_bytes().map(|b| LOOKUP_TABLE[b as usize]);
+            result[i] = u64::from_le_bytes(bytes);
+        }
+        for i in NUM_SPLIT_AND_LOOKUP..STATE_SIZE {
+            let x = state[i];
+            let x2 = montiply(x, x);
+            let x4 = montiply(x2, x2);
+            let x3 = montiply(x, x2);
+            result[i] = montiply(x3, x4);
+        }
+        result
+    }
+
+    fn baseline_permute<const ROUNDS: usize>(sponge: &mut [u64; STATE_SIZE]) {
+        for round in 0..ROUNDS {
+            let (hi, lo) = mds_limbs(&baseline_sbox_layer(sponge));
+            for i in 0..STATE_SIZE {
+                let mixed = reduce(((hi[i] as u128) << 32) + lo[i] as u128);
+                sponge[i] = badd(ROUND_CONSTANTS_MONT_7[round * STATE_SIZE + i], mixed);
+            }
+        }
+    }
+
+    fn check_permutations(input: [u64; STATE_SIZE]) {
+        assert_eq!(sbox_layer(&input), baseline_sbox_layer(&input));
+        let mut expected = input;
+        let mut actual = input;
+        baseline_permute::<NUM_ROUNDS>(&mut expected);
+        permute(&mut actual);
+        assert_eq!(actual, expected, "seven rounds on {input:?}");
+
+        expected = input;
+        actual = input;
+        baseline_permute::<NUM_ROUNDS_5ROUND>(&mut expected);
+        permute_5round(&mut actual);
+        assert_eq!(actual, expected, "five rounds on {input:?}");
+    }
+
+    #[test]
+    fn tip5_raw_lookup_known_answer() {
+        // Seven-round parameters from hoon/common/ztd/three.hoon, evaluated
+        // with dense integer MDS, ((byte + 1)^3 mod 257) - 1 and x^7 mod P
+        // (R^3 = 1 mod P). Reducing before the byte substitution changes it.
+        let mut state = std::array::from_fn(|i| i as u64);
+        state[..4].copy_from_slice(&[P, P + 1, u64::MAX, 0x0706_0504_0302_0100]);
+        permute(&mut state);
+        assert_eq!(
+            state,
+            [
+                6479757560410709830, 15014707732117253798, 7745920891477761900,
+                1235330665315926560, 5440260108371643054, 12040119332178839462,
+                1317268303966737285, 8909948365373473373, 17568440578957122315,
+                3384640917628247123, 10436803762416602662, 18423057934149180087,
+                4373656142590547858, 18167450412964858970, 2946234174426464578,
+                5611349939426490604,
+            ]
+        );
+    }
+
+    #[test]
+    fn tip5_sbox_and_rounds_match_belt_arithmetic() {
+        let words = [0, 1, 2, MONT_ONE, 1 << 32, 0x1_ffff_ffff, 1 << 63, R2, P - 2, P - 1];
+        for x in words {
+            for y in words {
+                assert_eq!(sbox_montiply(x, y), montiply(x, y), "{x} * {y}");
+            }
+            check_permutations([x; STATE_SIZE]);
+        }
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        for _ in 0..512 {
+            check_permutations(std::array::from_fn(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % P
+            }));
+        }
+    }
+
+    // The jet accepts raw u64s. As in belt::montiply, based! only enforces
+    // canonical power-lane inputs in builds with debug assertions.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn tip5_legacy_noncanonical_power_lanes_match_belt_arithmetic() {
+        for x in [P, P + 1, P + (1 << 31), u64::MAX - 1, u64::MAX] {
+            check_permutations([x; STATE_SIZE]);
+            let mut mixed = std::array::from_fn(|i| montify(i as u64));
+            mixed[0] = x;
+            for _ in 0..STATE_SIZE {
+                check_permutations(mixed);
+                mixed.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark of seven-round Tip5"]
+    fn bench_tip5_permute() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const COUNT: u32 = 4096;
+        let methods: [fn(&mut [u64; STATE_SIZE]); 2] = [baseline_permute::<NUM_ROUNDS>, permute];
+        let mut states = [std::array::from_fn(|i| montify(i as u64)); 2];
+        let mut samples = [[Duration::ZERO; 11]; 2];
+        // Warm both paths, then alternate order on identical dependent inputs.
+        for round in 0..=11 {
+            for i in [round % 2, 1 - round % 2] {
+                let method = methods[i];
+                let start = Instant::now();
+                for _ in 0..COUNT {
+                    method(black_box(&mut states[i]));
+                }
+                black_box(&states[i]);
+                let elapsed = start.elapsed();
+                if round != 0 {
+                    samples[i][round - 1] = elapsed / COUNT;
+                }
+            }
+            assert_eq!(states[0], states[1]);
+        }
+        for (name, mut times) in ["baseline", "fused"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!(
+                "{name} per Tip5 permutation (n=11): median {:?}, range {:?}..{:?}",
+                times[5], times[0], times[10]
+            );
+        }
     }
 
     fn parse_fixture_state(line: &str, prefix: &str, vector_index: usize) -> [u64; STATE_SIZE] {

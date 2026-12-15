@@ -19,10 +19,22 @@ fn poly_expected_words<T: Element>(len: u32) -> Option<usize> {
 
 #[inline(always)]
 fn poly_atom_has_legacy_shape<T: Element>(tail: AtomHandle<'_>, len: u32) -> bool {
-    let expected_words = poly_expected_words::<T>(len);
-    let actual_blocks = tail.bit_size().checked_add(63).map(|bits| bits / 64);
-    tail.is_indirect()
-        && matches!((expected_words, actual_blocks), (Some(expected), Some(actual)) if actual >= expected)
+    let Some(expected) = poly_expected_words::<T>(len) else {
+        return false;
+    };
+    if !tail.is_indirect() {
+        return false;
+    }
+    // The legacy bit count includes every word except possibly the last
+    // (when that word is zero). Canonical arrays have an extra marker word,
+    // so they need only the allocation length, not another lookup of its end.
+    let words = tail.size();
+    if words > expected && words <= (usize::MAX - 63) / 64 {
+        return true;
+    }
+    tail.bit_size()
+        .checked_add(63)
+        .is_some_and(|bits| bits / 64 >= expected)
 }
 
 #[inline(always)]
@@ -39,7 +51,8 @@ pub fn poly_noun_has_exact_shape<T: Element>(noun: &Noun, space: &NounSpace) -> 
     let Ok(cell) = noun.in_space(space).as_cell() else {
         return false;
     };
-    let (Ok(head), Ok(tail)) = (cell.head().as_atom(), cell.tail().as_atom()) else {
+    let (head, tail) = cell.head_tail();
+    let (Ok(head), Ok(tail)) = (head.as_atom(), tail.as_atom()) else {
         return false;
     };
     let Ok(len) = head.atom().as_u32() else {
@@ -192,8 +205,9 @@ impl NounMathExt for Noun {
                 Ok(inp)
             } else {
                 let c = inp.in_space(space).as_cell()?;
-                inp = c.tail().noun();
-                Ok(c.head().noun())
+                let (head, tail) = c.head_tail();
+                inp = tail.noun();
+                Ok(head.noun())
             }
         });
         if let Some(e) = ret.iter_mut().find(|v| v.is_err()) {
@@ -238,8 +252,9 @@ impl<'a> NounMathExtHandle for NounHandle<'a> {
                 Ok(inp)
             } else {
                 let c = inp.as_cell()?;
-                inp = c.tail();
-                Ok(c.head())
+                let (head, tail) = c.head_tail();
+                inp = tail;
+                Ok(head)
             }
         });
         if let Some(e) = ret.iter_mut().find(|v| v.is_err()) {
@@ -361,9 +376,8 @@ impl BPolySlice<'_> {
         c: CellHandle<'_>,
         _space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let head = c.head().as_atom();
-        let tail = c.tail().as_atom();
-        if let (Ok(head), Ok(tail)) = (head, tail) {
+        let (head, tail) = c.head_tail();
+        if let (Ok(head), Ok(tail)) = (head.as_atom(), tail.as_atom()) {
             let len32 = head.atom().as_u32()?;
             if !poly_atom_has_legacy_shape::<Belt>(tail, len32) {
                 return Err(BAIL_FAIL);
@@ -396,9 +410,8 @@ impl FPolySlice<'_> {
         c: CellHandle<'_>,
         _space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let head = c.head().as_atom();
-        let tail = c.tail().as_atom();
-        if let (Ok(head), Ok(tail)) = (head, tail) {
+        let (head, tail) = c.head_tail();
+        if let (Ok(head), Ok(tail)) = (head.as_atom(), tail.as_atom()) {
             let len32 = head.atom().as_u32()?;
             if !poly_atom_has_legacy_shape::<Felt>(tail, len32) {
                 return Err(BAIL_FAIL);
@@ -429,25 +442,9 @@ impl FPolyVec {
     #[inline(always)]
     pub fn try_from_cell(
         c: CellHandle<'_>,
-        _space: &NounSpace,
+        space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let head = c.head().as_atom();
-        let tail = c.tail().as_atom();
-        if let (Ok(head), Ok(tail)) = (head, tail) {
-            let len32 = head.atom().as_u32()?;
-            if !poly_atom_has_legacy_shape::<Felt>(tail, len32) {
-                return Err(BAIL_FAIL);
-            }
-            let dat_vec: FPolyVec = unsafe {
-                PolyVec(
-                    std::slice::from_raw_parts(tail.data_pointer() as *const Felt, len32 as usize)
-                        .to_vec(),
-                )
-            };
-            Ok(dat_vec)
-        } else {
-            Err(BAIL_FAIL)
-        }
+        Ok(PolyVec(FPolySlice::try_from_cell(c, space)?.0.to_vec()))
     }
 }
 
@@ -464,25 +461,9 @@ impl BPolyVec {
     #[inline(always)]
     pub fn try_from_cell(
         c: CellHandle<'_>,
-        _space: &NounSpace,
+        space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let head = c.head().as_atom();
-        let tail = c.tail().as_atom();
-        if let (Ok(head), Ok(tail)) = (head, tail) {
-            let len32 = head.atom().as_u32()?;
-            if !poly_atom_has_legacy_shape::<Belt>(tail, len32) {
-                return Err(BAIL_FAIL);
-            }
-            let dat_vec: BPolyVec = unsafe {
-                PolyVec(
-                    std::slice::from_raw_parts(tail.data_pointer() as *const Belt, len32 as usize)
-                        .to_vec(),
-                )
-            };
-            Ok(dat_vec)
-        } else {
-            Err(BAIL_FAIL)
-        }
+        Ok(PolyVec(BPolySlice::try_from_cell(c, space)?.0.to_vec()))
     }
 }
 
@@ -529,6 +510,31 @@ mod tests {
     use noun_serde::{NounDecode, NounEncode};
 
     use super::*;
+
+    #[test]
+    fn legacy_poly_lengths_match_bit_size_with_and_without_a_marker() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        for words in 1..=9 {
+            for marker in [false, true] {
+                let (indirect, dst) = new_handle_mut_slice::<Belt, _>(&mut stack, Some(words - 1));
+                dst.fill(Belt(u64::MAX));
+                let space = stack.noun_space();
+                let mut atom = indirect.as_atom().in_space(&space);
+                atom.as_bitslice_mut().set(64 * (words - 1), marker);
+                let blocks = atom.bit_size().div_ceil(64);
+                for len in 0..=10 {
+                    assert_eq!(
+                        poly_atom_has_legacy_shape::<Belt>(atom, len),
+                        len as usize <= blocks
+                    );
+                    assert_eq!(
+                        poly_atom_has_legacy_shape::<Felt>(atom, len),
+                        3 * len as usize <= blocks
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn rejects_bpoly_length_larger_than_backing_atom() {

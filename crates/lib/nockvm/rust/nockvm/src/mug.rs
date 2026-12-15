@@ -140,18 +140,17 @@ pub fn mug_u32_one(mut noun: Noun, space: &NounSpace) -> Option<u32> {
 }
 
 pub fn mug_u32(stack: &mut NockStack, noun: Noun) -> u32 {
-    {
-        let space = stack.fast_noun_space();
-        if let Some(mug) = get_mug(noun, &space) {
-            return mug;
-        }
+    // This traversal only changes scratch-frame offsets and cached mugs.
+    // Keep arena bounds for the call, not resolved cells across stack pushes.
+    let space = stack.fast_noun_space();
+    if let Some(mug) = get_mug(noun, &space) {
+        return mug;
     }
 
     #[cfg(any(feature = "check_acyclic", feature = "check_forwarding"))]
     {
-        let _space = stack.fast_noun_space();
-        crate::assert_acyclic!(_space, noun);
-        crate::assert_no_forwarding_pointers!(_space, noun);
+        crate::assert_acyclic!(&space, noun);
+        crate::assert_no_forwarding_pointers!(&space, noun);
     }
     crate::assert_no_junior_pointers!(stack, noun);
 
@@ -171,60 +170,46 @@ pub fn mug_u32(stack: &mut NockStack, noun: Noun) -> u32 {
                     }
                     continue;
                 } // no point in calculating a direct mug here as we wont cache it
-                Right(mut allocated) => {
-                    let cached = {
-                        let space = stack.fast_noun_space();
-                        allocated.get_cached_mug(&space)
-                    };
-                    match cached {
-                        Some(_mug) => {
-                            unsafe {
-                                stack.pop::<Noun>();
-                            }
-                            continue;
+                Right(mut allocated) => match allocated.get_cached_mug(&space) {
+                    Some(_mug) => {
+                        unsafe {
+                            stack.pop::<Noun>();
                         }
-                        None => match allocated.as_either() {
-                            Left(indirect) => unsafe {
-                                let space = stack.fast_noun_space();
-                                set_mug(
-                                    &mut allocated,
-                                    calc_atom_mug_u32(indirect.as_atom(), &space),
-                                    &space,
-                                );
-                                stack.pop::<Noun>();
-                                continue;
-                            },
-                            Right(cell) => {
-                                let (head, tail, cached) = {
-                                    let space = stack.fast_noun_space();
-                                    let cell = cell.in_space(&space);
-                                    let head = cell.head().noun();
-                                    let tail = cell.tail().noun();
-                                    (head, tail, (get_mug(head, &space), get_mug(tail, &space)))
-                                };
-                                match cached {
-                                    (Some(head_mug), Some(tail_mug)) => unsafe {
-                                        let space = stack.fast_noun_space();
-                                        set_mug(
-                                            &mut allocated,
-                                            calc_cell_mug_u32(head_mug, tail_mug, &space),
-                                            &space,
-                                        );
-                                        stack.pop::<Noun>();
-                                        continue;
-                                    },
-                                    _ => {
-                                        unsafe {
-                                            *(stack.push()) = tail;
-                                            *(stack.push()) = head;
-                                        }
-                                        continue;
+                        continue;
+                    }
+                    None => match allocated.as_either() {
+                        Left(indirect) => unsafe {
+                            set_mug(
+                                &mut allocated,
+                                calc_atom_mug_u32(indirect.as_atom(), &space),
+                                &space,
+                            );
+                            stack.pop::<Noun>();
+                            continue;
+                        },
+                        Right(cell) => {
+                            let (head, tail) = cell.head_tail(&space);
+                            match (get_mug(head, &space), get_mug(tail, &space)) {
+                                (Some(head_mug), Some(tail_mug)) => unsafe {
+                                    set_mug(
+                                        &mut allocated,
+                                        calc_cell_mug_u32(head_mug, tail_mug, &space),
+                                        &space,
+                                    );
+                                    stack.pop::<Noun>();
+                                    continue;
+                                },
+                                _ => {
+                                    unsafe {
+                                        *(stack.push()) = tail;
+                                        *(stack.push()) = head;
                                     }
+                                    continue;
                                 }
                             }
-                        },
-                    }
-                }
+                        }
+                    },
+                },
             }
         }
     }
@@ -234,16 +219,61 @@ pub fn mug_u32(stack: &mut NockStack, noun: Noun) -> u32 {
 
     #[cfg(any(feature = "check_acyclic", feature = "check_forwarding"))]
     {
-        let _space = stack.fast_noun_space();
-        crate::assert_acyclic!(_space, noun);
-        crate::assert_no_forwarding_pointers!(_space, noun);
+        crate::assert_acyclic!(&space, noun);
+        crate::assert_no_forwarding_pointers!(&space, noun);
     }
     crate::assert_no_junior_pointers!(stack, noun);
 
-    let space = stack.fast_noun_space();
     get_mug(noun, &space).expect("Noun should have a mug once it is mugged.")
 }
 
 pub fn mug(stack: &mut NockStack, noun: Noun) -> DirectAtom {
     unsafe { DirectAtom::new_unchecked(mug_u32(stack, noun) as u64) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::interpret;
+    use crate::jets::util::test::{assert_noun_eq, init_context};
+    use crate::noun::{Cell, D, T};
+    use crate::pma::Pma;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "file-backed PMA")]
+    fn mixed_pma_mug_and_equality_preserve_shared_children() {
+        let dir = tempfile::tempdir().expect("temporary PMA directory");
+        let mut pma =
+            Pma::new_with_reserved(4096, 4096, dir.path().join("mug.pma")).expect("create PMA");
+        let context = &mut init_context();
+        let stack = &mut context.stack;
+        let atom = Atom::new(stack, u64::MAX).as_noun();
+        let pair = T(stack, &[atom, D(7)]);
+        let reference = T(stack, &[pair, pair]);
+        let space = stack.noun_space();
+        mug_u32_one(atom, &space).expect("indirect atom mug");
+        let child_mug = mug_u32_one(pair, &space).expect("pair mug");
+        let expected = mug_u32_one(reference, &space).expect("reference mug");
+
+        let indirect = Atom::new(&mut pma, u64::MAX).as_noun();
+        let ptr = Cell::new(&mut pma, indirect, D(7))
+            .stack_memory_pointer()
+            .expect("new cell uses pointer form");
+        let offset = Cell::from_offset_words(pma.offset_from_ptr(ptr.cast())).as_noun();
+        stack.install_pma_arena(pma.arena().clone());
+        let mixed = T(stack, &[offset, offset]);
+        let frame = stack.get_frame_pointer();
+        assert_eq!(mug_u32(stack, mixed), expected);
+        assert_eq!(get_mug(offset, &stack.noun_space()), Some(child_mug));
+        assert_eq!(stack.get_frame_pointer(), frame);
+
+        let different = T(stack, &[offset, D(8)]);
+        let quoted = T(stack, &[D(1), mixed]);
+        let compare = T(stack, &[D(5), quoted, D(0), D(1)]);
+        for (subject, expected) in [(different, D(1)), (reference, D(0))] {
+            let result = interpret(context, subject, compare).expect("Nock 5");
+            assert_noun_eq(&mut context.stack, result, expected);
+            assert_eq!(context.stack.get_frame_pointer(), frame);
+        }
+    }
 }

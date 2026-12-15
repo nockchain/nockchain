@@ -101,6 +101,42 @@ fn borrowed_constraints_match_owned_before_and_after_order_reuse() {
     }
 }
 
+/// Run on control and candidate in alternating order. Exclude cue, the owned
+/// oracle, comparisons and warmup; include the borrowed representation's drop.
+#[test]
+#[ignore = "paired release measurement"]
+fn measure_constraint_decode() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for (version, bytes) in [(0, CONSTRAINTS_0_1), (2, CONSTRAINTS_2)] {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        let noun = Noun::cue_bytes_slice(&mut stack, bytes).expect("constraint fixture");
+        let space = stack.noun_space();
+        let [_, data] = noun.uncell(&space).expect("versioned data");
+        let [_, map, _] = data.uncell(&space).expect("preprocess data");
+        let owned = Constraints::try_from(map, &space).expect("owned constraints");
+        let expected = owned.to_slice();
+        let decode = || ConstraintsSlice::try_from(black_box(map), &space).expect("constraints");
+        assert!(decode() == expected);
+        let mut samples = [0; 3];
+        for elapsed in &mut samples {
+            let start = Instant::now();
+            let actual = decode();
+            let duration = start.elapsed();
+            assert!(actual == expected);
+            let start = Instant::now();
+            drop(actual);
+            *elapsed = (duration + start.elapsed()).as_nanos();
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "constraints={version} median_ns={} samples_ns={samples:?}",
+            samples[1]
+        );
+    }
+}
+
 static PRE_V0_V1: LazyLock<PreprocessData> = LazyLock::new(|| {
     load_preprocess(CONSTRAINTS_0_1, 0).expect("failed to load constraints-0-1.jam")
 });
