@@ -4851,13 +4851,14 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
     let (swarm_tx, _swarm_rx) = tokio::sync::mpsc::channel(8);
+    let height = 42u64;
+    let block_seed = 10_042;
     {
         let mut state_guard = state_arc.lock().await;
-        state_guard.first_negative = 42;
+        state_guard.first_negative = height;
     }
     let peer = PeerId::random();
-    let height = 42u64;
-    let (response, _) = heard_block_fact_with_tx_ids(height, &[]);
+    let (response, _) = heard_block_fact_with_block_seed(height, block_seed, &[]);
     let block_id = match &response {
         NockchainFact::HeardBlock(block_id, _) => block_id.clone(),
         other => panic!("expected heard-block fact, got {other:?}"),
@@ -4886,7 +4887,12 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
     }
 
     route_response_fact(
-        peer, response, &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
+        peer,
+        response.clone(),
+        &scripted_traffic.traffic,
+        &metrics,
+        &state_arc,
+        &swarm_tx,
     )
     .await
     .expect("replay after ack without %seen should route");
@@ -4916,7 +4922,41 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
             !state_guard.seen_blocks.contains(&block_id),
             "driver must not mark a block seen without the kernel %seen effect"
         );
+        assert_eq!(state_guard.first_negative, height);
     }
+
+    handle_effect(
+        seen_block_effect_slab(block_seed, height),
+        swarm_tx.clone(),
+        vec![],
+        false,
+        state_arc.clone(),
+        metrics.clone(),
+    )
+    .await
+    .expect("delayed height-bearing seen effect should succeed");
+    {
+        let state_guard = state_arc.lock().await;
+        assert!(state_guard.seen_blocks.contains(&block_id));
+        assert_eq!(state_guard.first_negative, height + 1);
+    }
+
+    route_response_fact(
+        peer, response, &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
+    )
+    .await
+    .expect("seen heard-block duplicate should gate cleanly");
+
+    assert_eq!(
+        scripted_traffic.poke_count.load(Ordering::SeqCst),
+        2,
+        "seen block below the frontier without kernel demand should not repoke"
+    );
+    assert_eq!(metrics.block_seen_cache_hits.fetch_add(0), 1);
+    assert_eq!(metrics.block_seen_cache_misses.fetch_add(0), 2);
+    let state_guard = state_arc.lock().await;
+    assert!(!state_guard.is_processing_block(&block_id));
+    assert!(state_guard.seen_blocks.contains(&block_id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11635,7 +11675,22 @@ async fn block_height_source_preference_revisits_a_fork_after_an_old_tip_duplica
         .await
         .unwrap();
     assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 2);
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.first_negative, 43);
+        assert!(guard.has_kernel_block_height_request(42));
+        assert!(guard
+            .get_block_height_attempted_peers(42)
+            .contains(&supplier));
+    }
     effect(seen_block_effect_slab(10_042, 42)).await;
+    // The delayed notification retires attempts, not the new fork request.
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.first_negative, 43);
+        assert!(guard.has_kernel_block_height_request(42));
+        assert!(guard.get_block_height_attempted_peers(42).is_empty());
+    }
     retry().await;
     expect_request(42, configured);
 

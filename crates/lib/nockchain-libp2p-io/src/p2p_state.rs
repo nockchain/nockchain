@@ -737,6 +737,14 @@ impl PeerStatsAccumulator {
     }
 }
 
+pub(crate) enum BlockProgress<'a> {
+    Seen {
+        block_id: &'a str,
+        height: Option<u64>,
+    },
+    Sampled(u64),
+}
+
 pub struct P2PState {
     metrics: Arc<NockchainP2PMetrics>,
     peer_stats_registry: Arc<PeerStatsRegistry>,
@@ -3395,6 +3403,25 @@ impl P2PState {
         self.seen_txs.clear();
         self.seen_tx_generation.clear();
         self.seen_tx_order.clear();
+    }
+
+    /// Apply kernel progress and recheck deferred readiness, even if the
+    /// frontier did not move. Returns whether the frontier advanced.
+    pub(crate) fn apply_block_progress(&mut self, progress: BlockProgress<'_>) -> bool {
+        let advanced = match progress {
+            BlockProgress::Seen { block_id, height } => {
+                self.finish_processing_block_seen(block_id);
+                height.is_some_and(|height| {
+                    self.clear_block_height_attempted_peers(height);
+                    // Credit acceptance against the frontier before it advances.
+                    self.record_accepted_chain_progress(block_id, height);
+                    self.advance_seen_frontier(height)
+                })
+            }
+            BlockProgress::Sampled(height) => self.advance_seen_frontier(height),
+        };
+        self.wake_deferred_if_ready();
+        advanced
     }
 
     /// Advance only from kernel-accepted heights. Height-only reconciliation
@@ -6905,6 +6932,107 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_ownership_releases_only_the_retired_range() {
+        for first in [0, 1] {
+            let mut state = P2PState::new(isolated_test_metrics(), 100);
+            let peers = [PeerId::random(), PeerId::random()];
+            let addresses: [Multiaddr; 2] = [
+                "/ip4/198.51.100.7/udp/6000/quic-v1".parse().unwrap(),
+                "/ip4/203.0.113.8/udp/6001/quic-v1".parse().unwrap(),
+            ];
+            let mut behaviour: request_response::cbor::Behaviour<
+                NockchainRequest,
+                NockchainResponse,
+            > = request_response::cbor::Behaviour::new(
+                [(
+                    libp2p::StreamProtocol::new(LibP2PConfig::req_res_protocol_version()),
+                    request_response::ProtocolSupport::Full,
+                )],
+                request_response::Config::default(),
+            );
+            let request_ids = [0, 1].map(|index| {
+                let peer = peers[index];
+                let address = &addresses[index];
+                let connection_id = ConnectionId::new_unchecked(2350 + index);
+                state.track_connection(
+                    connection_id,
+                    peer,
+                    address,
+                    dialer_endpoint(address.clone()),
+                );
+                let (start, len) = [(42, 4), (44, 5)][index];
+                let request = NockchainRequest::BatchRequest {
+                    pow: [0; 16],
+                    nonce: 0,
+                    items: vec![BatchRequestItem {
+                        item_id: 0,
+                        message: crate::messages::block_range_with_txs_request_message(start, len)
+                            .unwrap(),
+                    }],
+                };
+                let request_id = behaviour.send_request(&peer, request.clone());
+                let mut context = OutboundRequestContext::new(peer, request);
+                context.request_endpoints.push(RequestEndpoint {
+                    connection_id,
+                    endpoint: quic_socket_addr(address).unwrap(),
+                });
+                state.record_outbound_request(request_id, context);
+                request_id
+            });
+            assert_ne!(request_ids[0], request_ids[1]);
+
+            let assert_ownership =
+                |state: &P2PState, covered: std::ops::Range<u64>, counts: [u8; 2]| {
+                    assert_eq!(state.prefetched_heights, covered.collect::<BTreeSet<_>>());
+                    let total = counts.iter().copied().map(usize::from).sum::<usize>();
+                    assert_eq!(state.inflight_prefetch_total(), total);
+                    assert_eq!(state.total_outbound_request_count(), total);
+                    for (index, count) in counts.iter().copied().enumerate() {
+                        assert_eq!(state.inflight_prefetch_count_for_peer(&peers[index]), count);
+                        assert_eq!(
+                            state.outbound_request_count_for_peer(peers[index]),
+                            usize::from(count)
+                        );
+                        assert_eq!(
+                            state.outbound_request_context(request_ids[index]).is_some(),
+                            count != 0
+                        );
+                    }
+                };
+            assert_ownership(&state, 42..49, [1, 1]);
+
+            // Closing a session leaves its outstanding range owned until terminal cleanup.
+            assert!(state
+                .current_outbound_request(request_ids[0], peers[0])
+                .is_some());
+            assert_eq!(state.lost_connection(ConnectionId::new_unchecked(2350)), 1);
+            assert!(state
+                .current_outbound_request(request_ids[0], peers[0])
+                .is_none());
+            assert!(state
+                .current_outbound_request(request_ids[1], peers[1])
+                .is_some());
+            assert_ownership(&state, 42..49, [1, 1]);
+
+            let other = 1 - first;
+            let (remaining, counts) = if first == 0 {
+                (44..49, [0, 1])
+            } else {
+                (42..46, [1, 0])
+            };
+            let retired = state.remove_outbound_request(request_ids[first]).unwrap();
+            assert_eq!(retired.peer_id, peers[first]);
+            assert_ownership(&state, remaining.clone(), counts);
+            assert!(state.remove_outbound_request(request_ids[first]).is_none());
+            assert_ownership(&state, remaining, counts);
+
+            let retired = state.remove_outbound_request(request_ids[other]).unwrap();
+            assert_eq!(retired.peer_id, peers[other]);
+            assert_ownership(&state, 0..0, [0, 0]);
+        }
+    }
+
+    #[test]
     fn range_response_charges_selected_connection_and_gates_every_candidate_bucket() {
         let mut state = P2PState::new(isolated_test_metrics(), 100);
         state.set_prefetch_safety_config(4, Duration::from_secs(60), 100);
@@ -8744,6 +8872,56 @@ mod tests {
         assert!(state.advance_seen_frontier(u64::MAX));
         assert_eq!(state.first_negative, u64::MAX);
         assert!(!state.advance_seen_frontier(u64::MAX));
+    }
+
+    #[test]
+    fn progress_out_of_order() {
+        use futures::FutureExt;
+
+        let metrics = isolated_test_metrics();
+        let mut state = P2PState::new(metrics.clone(), 100);
+        let peer = PeerId::random();
+        let ready = state.deferred_ready();
+        assert!(state.defer_heard_block(peer, 21, "block-21".into(), dummy_heard_block_fact()));
+        assert!(ready.notified().now_or_never().is_none());
+        state.track_block_height_attempted_peers(20, [peer]);
+        state.track_block_height_attempted_peers(5, [peer]);
+        assert!(state.try_start_processing_block("block-20"));
+        assert!(state.try_start_processing_block("block-5"));
+
+        assert!(state.apply_block_progress(BlockProgress::Seen {
+            block_id: "block-20",
+            height: Some(20),
+        }));
+        assert!(!state.is_processing_block("block-20"));
+        assert!(state.get_block_height_attempted_peers(20).is_empty());
+        // Consume the first permit without draining the now-eligible gossip.
+        assert!(ready.notified().now_or_never().is_some());
+
+        assert!(!state.apply_block_progress(BlockProgress::Sampled(5)));
+        assert!(ready.notified().now_or_never().is_some());
+        assert_eq!(state.first_negative, 21);
+        assert_eq!(metrics.highest_block_height_seen.load(), 20.0);
+        assert_eq!(state.get_block_height_attempted_peers(5), vec![peer]);
+        assert!(state.is_processing_block("block-5"));
+        assert!(state.kernel_requested_block_heights.is_empty());
+
+        assert!(!state.apply_block_progress(BlockProgress::Seen {
+            block_id: "block-5",
+            height: None,
+        }));
+        assert!(!state.is_processing_block("block-5"));
+        assert_eq!(state.get_block_height_attempted_peers(5), vec![peer]);
+
+        assert!(state.try_start_processing_block_with_seen_replay("block-5", true));
+        assert!(!state.apply_block_progress(BlockProgress::Seen {
+            block_id: "block-5",
+            height: Some(5),
+        }));
+        assert!(!state.is_processing_block("block-5"));
+        assert!(state.get_block_height_attempted_peers(5).is_empty());
+        assert_eq!(state.first_negative, 21);
+        assert_eq!(metrics.highest_block_height_seen.load(), 20.0);
     }
 
     #[test]

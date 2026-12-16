@@ -44,7 +44,9 @@ use crate::messages::{
     tx_id_from_raw_tx, NockchainDataRequest, NockchainRequest, FACT_POKE_VERSION,
 };
 use crate::metrics::NockchainP2PMetrics;
-use crate::p2p_state::{OutboundRequestContext, P2PState, RangeCapability, RequestEndpoint};
+use crate::p2p_state::{
+    BlockProgress, OutboundRequestContext, P2PState, RangeCapability, RequestEndpoint,
+};
 use crate::p2p_util::{
     canonical_ip, log_fail2ban_ipv4, log_fail2ban_ipv6, multiaddr_without_p2p, quic_socket_addr,
     MultiaddrExt, PeerIdExt,
@@ -2743,25 +2745,16 @@ async fn handle_effect_with_dispatcher(
                         "Kernel observed block");
                     {
                         let mut state_guard = driver_state.lock().await;
-                        state_guard.finish_processing_block_seen(&block_id_str);
+                        state_guard.apply_block_progress(BlockProgress::Seen {
+                            block_id: &block_id_str,
+                            height: block_height,
+                        });
                         #[cfg(test)]
                         gen2::checkpoint_route_trace(
                             "seen-effect",
                             &block_id_str,
                             format!("seen_blocks={}", state_guard.seen_blocks.len()),
                         );
-
-                        if let Some(block_height) = block_height {
-                            // A height-bearing %seen %block is the kernel's acceptance
-                            // signal. An Ack from routing the response alone is not.
-                            state_guard.clear_block_height_attempted_peers(block_height);
-                            if state_guard.first_negative <= block_height {
-                                state_guard
-                                    .record_accepted_chain_progress(&block_id_str, block_height);
-                                state_guard.advance_seen_frontier(block_height);
-                            }
-                        }
-                        state_guard.wake_deferred_if_ready();
                     }
                 }
                 SeenEffect::Tx { tx_id_str } => {
