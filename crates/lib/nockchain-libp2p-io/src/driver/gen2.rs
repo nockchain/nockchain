@@ -473,6 +473,7 @@ pub(super) fn elders_batch_item(
         Some(NockchainDataRequest::EldersById(..))
     )
 }
+
 pub(super) async fn queue_block_height_retry_to_alternate_peer_with_dispatcher(
     swarm_actions: &mut SwarmActionDispatcher<'_>,
     driver_state: &Arc<Mutex<P2PState>>,
@@ -507,29 +508,31 @@ pub(super) async fn queue_block_height_retry_to_alternate_peer_with_dispatcher(
             .into_iter()
             .collect::<BTreeSet<_>>();
         let attempted_peer_count = attempted_peers.len();
-        let all_connected_peers = state_guard
+        let connected_peer_count = state_guard.peer_connections.len();
+        let candidate_peers = state_guard
             .peer_connections
             .keys()
+            .filter(|peer_id| !attempted_peers.contains(*peer_id))
             .copied()
             .collect::<Vec<_>>();
-        let connected_peer_count = all_connected_peers.len();
-        let mut candidate_peers = all_connected_peers.clone();
-        candidate_peers.retain(|peer_id| !attempted_peers.contains(peer_id));
-        let mut recycled_attempts = false;
-
-        if candidate_peers.is_empty() && !all_connected_peers.is_empty() {
+        let candidate_peer_count = candidate_peers.len();
+        // A candidate rejected by eligibility still counts as untried.
+        if candidate_peer_count == 0 && connected_peer_count > 0 {
             state_guard.clear_block_height_attempted_peers(height);
-            recycled_attempts = true;
             trace!(
-                height, attempted_peer_count, connected_peer_count, recycled_attempts,
+                height,
+                attempted_peer_count,
+                connected_peer_count,
+                recycled_attempts = true,
                 "Recycled block-by-height retry peer history after exhausting alternates"
             );
             return Ok(false);
         }
-
-        let candidate_peer_count = candidate_peers.len();
-        let retry_peer =
-            state_guard.select_block_height_request_peer(height, candidate_peers, peer_exclusions);
+        let retry_peer = if candidate_peer_count == 0 {
+            None
+        } else {
+            state_guard.select_block_height_request_peer(height, candidate_peers, peer_exclusions)
+        };
         if let Some(peer) = retry_peer {
             state_guard.track_block_height_attempted_peers(height, [peer]);
         }
@@ -538,7 +541,7 @@ pub(super) async fn queue_block_height_retry_to_alternate_peer_with_dispatcher(
             attempted_peer_count,
             connected_peer_count,
             candidate_peer_count,
-            recycled_attempts,
+            recycled_attempts = false,
             selected_peer = ?retry_peer,
             "Evaluated alternate peer retry for block-by-height request"
         );

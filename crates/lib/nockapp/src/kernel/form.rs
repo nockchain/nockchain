@@ -680,6 +680,29 @@ pub(crate) enum SerfAction<C> {
     },
 }
 
+struct PokeRequest<C> {
+    action: SerfAction<C>,
+    result_fut: oneshot::Receiver<Result<NounSlab>>,
+    result_ack_sender: oneshot::Sender<()>,
+}
+
+impl<C> PokeRequest<C> {
+    fn new(wire: WireRepr, cause: NounSlab) -> Self {
+        let (result, result_fut) = oneshot::channel();
+        let (result_ack_sender, result_ack) = oneshot::channel();
+        Self {
+            action: SerfAction::Poke {
+                wire,
+                cause,
+                result,
+                result_ack,
+            },
+            result_fut,
+            result_ack_sender,
+        }
+    }
+}
+
 pub struct SerfThread<C> {
     handle: Option<std::thread::JoinHandle<()>>,
     action_sender: mpsc::Sender<SerfAction<C>>,
@@ -1012,18 +1035,14 @@ impl<C> SerfThread<C> {
 
     // We are very carefully ensuring that the future does not contain the &self reference, to allow spawning a task without lifetime issues
     pub fn poke(&self, wire: WireRepr, cause: NounSlab) -> impl Future<Output = Result<NounSlab>> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
         let action_sender = self.action_sender.clone();
         async move {
-            action_sender
-                .send(SerfAction::Poke {
-                    wire,
-                    cause,
-                    result,
-                    result_ack,
-                })
-                .await?;
+            action_sender.send(action).await?;
             let res = result_fut.await?;
             let _ = result_ack_sender.send(());
             res
@@ -1036,23 +1055,18 @@ impl<C> SerfThread<C> {
         cause: NounSlab,
         timeout: Duration,
     ) -> impl Future<Output = Result<NounSlab>> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
         let action_sender = self.action_sender.clone();
         let cancel = self.cancel_token.clone();
         async move {
             let deadline = tokio::time::Instant::now() + timeout;
-            tokio::time::timeout_at(
-                deadline,
-                action_sender.send(SerfAction::Poke {
-                    wire,
-                    cause,
-                    result,
-                    result_ack,
-                }),
-            )
-            .await
-            .map_err(|_| CrownError::Timeout)??;
+            tokio::time::timeout_at(deadline, action_sender.send(action))
+                .await
+                .map_err(|_| CrownError::Timeout)??;
 
             let cancel_for_task = cancel.clone();
             let cancel_task = tokio::spawn(async move {
@@ -1064,33 +1078,26 @@ impl<C> SerfThread<C> {
             cancel_task.abort();
             let _ = cancel_task.await;
 
-            match result {
-                Ok(Ok(res)) => {
-                    let _ = result_ack_sender.send(());
-                    res
-                }
-                Ok(Err(err)) => {
-                    let _ = result_ack_sender.send(());
-                    Err(err.into())
-                }
+            let result = match result {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => Err(err.into()),
                 Err(_) => {
                     cancel.cancel();
-                    let _ = result_ack_sender.send(());
                     Err(CrownError::Timeout)
                 }
-            }
+            };
+            let _ = result_ack_sender.send(());
+            result
         }
     }
 
     pub(crate) fn poke_sync(&self, wire: WireRepr, cause: NounSlab) -> Result<NounSlab> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
-        self.action_sender.blocking_send(SerfAction::Poke {
-            wire,
-            cause,
-            result,
-            result_ack,
-        })?;
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
+        self.action_sender.blocking_send(action)?;
         let res = result_fut.blocking_recv()?;
         let _ = result_ack_sender.send(());
         res
@@ -3526,6 +3533,437 @@ mod tests {
     use super::*;
 
     const DUMB_KERNEL_JAM: &[u8] = include_bytes!(env!("DUMB_JAM_PATH"));
+    const POKE_REQUEST_WAIT: Duration = Duration::from_secs(10);
+
+    fn poke_request_increment() -> NounSlab {
+        let mut cause = NounSlab::new();
+        cause.set_root(D(tas!(b"inc")));
+        cause
+    }
+
+    fn timed_poke_channels() -> (
+        SerfThread<SaveableCheckpoint>,
+        mpsc::Receiver<SerfAction<SaveableCheckpoint>>,
+        Arc<std::sync::atomic::AtomicIsize>,
+    ) {
+        let (action_sender, action_receiver) = mpsc::channel(1);
+        let dummy = dummy_serf();
+        let running_status = dummy.context.running_status.clone();
+        let serf = SerfThread {
+            handle: None,
+            action_sender,
+            cancel_token: dummy.cancel_token.clone(),
+            inhibit: Arc::new(AtomicBool::new(false)),
+            snapshot_stop: Arc::new(AtomicBool::new(false)),
+            event_number: Arc::new(AtomicU64::new(0)),
+            pma_timing: None,
+        };
+        (serf, action_receiver, running_status)
+    }
+
+    async fn recv_timed_poke(
+        actions: &mut mpsc::Receiver<SerfAction<SaveableCheckpoint>>,
+    ) -> (oneshot::Sender<Result<NounSlab>>, oneshot::Receiver<()>) {
+        let action = tokio::time::timeout(POKE_REQUEST_WAIT, actions.recv())
+            .await
+            .expect("poke should enqueue")
+            .expect("action channel should be open");
+        let SerfAction::Poke {
+            result, result_ack, ..
+        } = action
+        else {
+            panic!("expected a poke action");
+        };
+        (result, result_ack)
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn timed_poke_success_sends_receipt() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
+        let poke = serf.poke_timeout(
+            SystemWire.to_wire(),
+            poke_request_increment(),
+            POKE_REQUEST_WAIT,
+        );
+        let worker = async {
+            let (result, mut receipt) = recv_timed_poke(&mut actions).await;
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(result.send(Ok(poke_request_increment())).is_ok());
+            receipt
+                .await
+                .expect("successful result should get a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "successful timed poke must not cancel the interpreter"
+            );
+        };
+        let (effects, ()) = tokio::join!(poke, worker);
+        let effects = effects.unwrap();
+        assert!(unsafe { effects.root().raw_equals(&D(tas!(b"inc"))) });
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn timed_poke_enqueue_timeout_leaves_queue_intact() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
+        let (result, mut earlier_reply) = oneshot::channel();
+        assert!(serf
+            .action_sender
+            .try_send(SerfAction::GetColdStateSlab { result })
+            .is_ok());
+
+        tokio::time::timeout(POKE_REQUEST_WAIT, async {
+            // Keep the only slot occupied until the timed send has returned.
+            let expired = serf
+                .poke_timeout(
+                    SystemWire.to_wire(),
+                    poke_request_increment(),
+                    Duration::ZERO,
+                )
+                .await;
+            assert!(matches!(expired, Err(CrownError::Timeout)));
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "enqueue timeout must not cancel an earlier running request"
+            );
+
+            let Ok(SerfAction::GetColdStateSlab { result }) = actions.try_recv() else {
+                panic!("the earlier request should still be queued");
+            };
+            assert!(result.send(poke_request_increment()).is_ok());
+            assert!(earlier_reply.try_recv().is_ok());
+            assert!(matches!(
+                actions.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+
+            let next = serf.poke_timeout(
+                SystemWire.to_wire(),
+                poke_request_increment(),
+                POKE_REQUEST_WAIT,
+            );
+            let worker = async {
+                let (result, receipt) = recv_timed_poke(&mut actions).await;
+                assert!(result.send(Ok(poke_request_increment())).is_ok());
+                receipt.await.expect("the next poke should send a receipt");
+            };
+            let (effects, ()) = tokio::join!(next, worker);
+            let effects = effects.expect("the next poke should succeed");
+            assert!(unsafe { effects.root().raw_equals(&D(tas!(b"inc"))) });
+            assert!(matches!(
+                actions.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        })
+        .await
+        .expect("enqueue timeout and next poke should complete");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn timed_poke_receive_timeout_sends_receipt_and_allows_next_action() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
+        let caller = async {
+            // The empty queue accepts the poke immediately; only the reply has to wait.
+            let result = serf
+                .poke_timeout(
+                    SystemWire.to_wire(),
+                    poke_request_increment(),
+                    Duration::ZERO,
+                )
+                .await;
+            assert!(matches!(result, Err(CrownError::Timeout)));
+            serf.get_cold_state_slab().await.unwrap();
+        };
+        let worker = async {
+            let (result, receipt) = recv_timed_poke(&mut actions).await;
+            // Hold the result channel open without replying until the caller times out.
+            receipt
+                .await
+                .expect("receive timeout should send a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                -1,
+                "receive timeout must cancel the interpreter before releasing the receipt"
+            );
+            assert!(result.send(Ok(poke_request_increment())).is_err());
+
+            let Some(SerfAction::GetColdStateSlab { result }) = actions.recv().await else {
+                panic!("expected a cold state request after the poke");
+            };
+            assert!(result.send(poke_request_increment()).is_ok());
+        };
+        tokio::time::timeout(POKE_REQUEST_WAIT, async { tokio::join!(caller, worker) })
+            .await
+            .expect("timeout receipt and next action should complete");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn timed_poke_closed_result_channel_sends_receipt() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
+        let poke = serf.poke_timeout(
+            SystemWire.to_wire(),
+            poke_request_increment(),
+            POKE_REQUEST_WAIT,
+        );
+        let worker = async {
+            let (result, receipt) = recv_timed_poke(&mut actions).await;
+            drop(result);
+            receipt
+                .await
+                .expect("closed result channel should get a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "closed result channel must not cancel the interpreter"
+            );
+        };
+        let (result, ()) = tokio::join!(poke, worker);
+        let (sender, receiver) = oneshot::channel::<()>();
+        drop(sender);
+        let expected = CrownError::from(receiver.await.unwrap_err());
+        let err = result.expect_err("result channel closure should be an error");
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected)
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn timed_poke_drop_after_dequeue_allows_next_action() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let (serf, mut actions, _running_status) = timed_poke_channels();
+        let (result, mut receipt) = {
+            let poke = serf.poke_timeout(
+                SystemWire.to_wire(),
+                poke_request_increment(),
+                POKE_REQUEST_WAIT,
+            );
+            tokio::pin!(poke);
+            let (result, mut receipt) = tokio::select! {
+                biased;
+                _ = &mut poke => panic!("poke completed before the worker sent a result"),
+                endpoints = recv_timed_poke(&mut actions) => endpoints,
+            };
+            assert!(!result.is_closed());
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            // The pinned caller drops here while both worker endpoints are still held.
+            (result, receipt)
+        };
+        assert!(result.is_closed());
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+
+        let worker = async {
+            let Some(SerfAction::GetColdStateSlab { result }) = actions.recv().await else {
+                panic!("expected a cold state request after the abandoned poke");
+            };
+            assert!(result.send(poke_request_increment()).is_ok());
+        };
+        let (state, ()) = tokio::time::timeout(POKE_REQUEST_WAIT, async {
+            tokio::join!(serf.get_cold_state_slab(), worker)
+        })
+        .await
+        .expect("the request after the abandoned poke should complete");
+        state.expect("the cold state request should succeed");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn poke_request_dropped_unpolled_does_not_commit() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let mut serf = SerfThread::<SaveableCheckpoint>::new(
+            load_jam_bytes("test-ker.jam"),
+            None,
+            vec![],
+            NOCK_STACK_SIZE_TINY,
+            None,
+            vec![],
+            TraceOpts::default(),
+        )
+        .await
+        .unwrap();
+
+        drop(serf.poke(SystemWire.to_wire(), poke_request_increment()));
+        let state = tokio::time::timeout(POKE_REQUEST_WAIT, serf.export())
+            .await
+            .expect("the export queued after the drop should complete")
+            .unwrap();
+        assert_eq!(state.event_num, 0);
+        serf.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn poke_request_timed_result_error_allows_next_poke() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let tmp = TempDir::new().unwrap();
+        let mut serf = SerfThread::<SaveableCheckpoint>::new_with_event_log(
+            load_jam_bytes("test-ker.jam"),
+            None,
+            vec![],
+            NOCK_STACK_SIZE_TINY,
+            None,
+            Some(EventLogConfig {
+                path: tmp.path().join("events.db"),
+                rotating_retention: false,
+            }),
+            vec![],
+            TraceOpts::default(),
+        )
+        .await
+        .unwrap();
+
+        // Event log metadata rejects versions that cannot fit in its signed column.
+        let mut wire = SystemWire.to_wire();
+        wire.version = !0;
+        let expected = CrownError::from(i64::try_from(wire.version).unwrap_err());
+        let err = serf
+            .poke_timeout(wire, poke_request_increment(), POKE_REQUEST_WAIT)
+            .await
+            .expect_err("the timed poke should return the Serf error");
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected)
+        );
+        assert_eq!(err.to_string(), expected.to_string());
+        assert_eq!(serf.event_number.load(Ordering::SeqCst), 0);
+
+        tokio::time::timeout(
+            POKE_REQUEST_WAIT,
+            serf.poke(SystemWire.to_wire(), poke_request_increment()),
+        )
+        .await
+        .expect("the next poke should complete after a result error")
+        .unwrap();
+        assert_eq!(serf.event_number.load(Ordering::SeqCst), 1);
+        serf.stop().await.unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn poke_request_stop_with_unread_result_and_abandoned_receipt() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let tmp = TempDir::new().unwrap();
+        let config = EventLogConfig {
+            path: tmp.path().join("events.db"),
+            rotating_retention: true,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopped = runtime.block_on(async {
+            let mut serf = SerfThread::<SaveableCheckpoint>::new_with_event_log(
+                load_jam_bytes("test-ker.jam"),
+                None,
+                vec![],
+                NOCK_STACK_SIZE_TINY,
+                Some(PmaConfig {
+                    path_0: tmp.path().join("0.pma"),
+                    path_1: tmp.path().join("1.pma"),
+                    words: 1 << 22,
+                    reserved_words: None,
+                    open_existing: false,
+                    create_snapshots: true,
+                    rotating_snapshot_interval_event_time: Some(Duration::ZERO),
+                    restore_manifest: None,
+                    gc_interval: None,
+                }),
+                Some(config.clone()),
+                vec![],
+                TraceOpts::default(),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(
+                POKE_REQUEST_WAIT,
+                serf.poke(SystemWire.to_wire(), poke_request_increment()),
+            )
+            .await
+            .expect("the first poke should complete")
+            .unwrap();
+
+            let PokeRequest {
+                action,
+                result_fut,
+                result_ack_sender,
+            } = PokeRequest::new(SystemWire.to_wire(), poke_request_increment());
+            let enqueued = tokio::time::timeout(POKE_REQUEST_WAIT, serf.action_sender.send(action))
+                .await
+                .expect("the second poke should enqueue");
+            assert!(enqueued.is_ok());
+            tokio::time::timeout(POKE_REQUEST_WAIT, async {
+                // Wait for a queued value without receiving it or sending a receipt.
+                while result_fut.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the second poke's result should be queued");
+            assert_eq!(serf.event_number.load(Ordering::SeqCst), 2);
+
+            // stop() sets the rotation stop flag before its future is polled.
+            let stop = serf.stop();
+            drop(result_fut);
+            drop(result_ack_sender);
+            tokio::time::timeout(POKE_REQUEST_WAIT, stop).await
+        });
+        // A stuck Serf join must not make dropping the runtime wait past the timeout.
+        runtime.shutdown_background();
+        stopped
+            .expect("Serf should stop after receipt abandonment")
+            .unwrap();
+
+        let mut log = EventLog::open(config.clone()).unwrap();
+        assert_eq!(log.max_event_num().unwrap(), Some(2));
+        let ready = log.ready_rotating_snapshots().unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].event_num, 1);
+        drop(log);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recovered = runtime.block_on(async {
+            tokio::time::timeout(
+                POKE_REQUEST_WAIT,
+                crate::kernel::boot::tests::assert_recovery_after_unread_result(config.path),
+            )
+            .await
+        });
+        runtime.shutdown_background();
+        recovered.expect("restart after receipt abandonment");
+    }
 
     fn dummy_serf() -> Serf {
         let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);

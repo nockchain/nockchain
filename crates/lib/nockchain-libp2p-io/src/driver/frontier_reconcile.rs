@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use super::kernel_io::{heaviest_chain_height_from_scry, heaviest_chain_scry_slab};
 use crate::metrics::NockchainP2PMetrics;
-use crate::p2p_state::P2PState;
+use crate::p2p_state::{BlockProgress, P2PState};
 use crate::traffic_cop;
 
 /// How long the frontier may sit still with deferred blocks parked above it
@@ -113,7 +113,7 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
     let (outcome, deferred_above) = {
         let mut state_guard = driver_state.lock().await;
         let previous_frontier = state_guard.first_negative;
-        let outcome = if state_guard.advance_seen_frontier(kernel_heaviest) {
+        let outcome = if state_guard.apply_block_progress(BlockProgress::Sampled(kernel_heaviest)) {
             FrontierReconcileOutcome::Advanced {
                 previous_frontier,
                 frontier: state_guard.first_negative,
@@ -125,7 +125,6 @@ pub(crate) async fn reconcile_seen_frontier_with_kernel(
                 kernel_heaviest,
             }
         };
-        state_guard.wake_deferred_if_ready();
         (
             outcome,
             state_guard.deferred_above_frontier(std::time::Instant::now()),

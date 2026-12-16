@@ -4851,13 +4851,14 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
         LIBP2P_CONFIG.seen_tx_clear_interval,
     )));
     let (swarm_tx, _swarm_rx) = tokio::sync::mpsc::channel(8);
+    let height = 42u64;
+    let block_seed = 10_042;
     {
         let mut state_guard = state_arc.lock().await;
-        state_guard.first_negative = 42;
+        state_guard.first_negative = height;
     }
     let peer = PeerId::random();
-    let height = 42u64;
-    let (response, _) = heard_block_fact_with_tx_ids(height, &[]);
+    let (response, _) = heard_block_fact_with_block_seed(height, block_seed, &[]);
     let block_id = match &response {
         NockchainFact::HeardBlock(block_id, _) => block_id.clone(),
         other => panic!("expected heard-block fact, got {other:?}"),
@@ -4886,7 +4887,12 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
     }
 
     route_response_fact(
-        peer, response, &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
+        peer,
+        response.clone(),
+        &scripted_traffic.traffic,
+        &metrics,
+        &state_arc,
+        &swarm_tx,
     )
     .await
     .expect("replay after ack without %seen should route");
@@ -4916,7 +4922,41 @@ async fn route_response_fact_heard_block_ack_without_seen_releases_processing_fo
             !state_guard.seen_blocks.contains(&block_id),
             "driver must not mark a block seen without the kernel %seen effect"
         );
+        assert_eq!(state_guard.first_negative, height);
     }
+
+    handle_effect(
+        seen_block_effect_slab(block_seed, height),
+        swarm_tx.clone(),
+        vec![],
+        false,
+        state_arc.clone(),
+        metrics.clone(),
+    )
+    .await
+    .expect("delayed height-bearing seen effect should succeed");
+    {
+        let state_guard = state_arc.lock().await;
+        assert!(state_guard.seen_blocks.contains(&block_id));
+        assert_eq!(state_guard.first_negative, height + 1);
+    }
+
+    route_response_fact(
+        peer, response, &scripted_traffic.traffic, &metrics, &state_arc, &swarm_tx,
+    )
+    .await
+    .expect("seen heard-block duplicate should gate cleanly");
+
+    assert_eq!(
+        scripted_traffic.poke_count.load(Ordering::SeqCst),
+        2,
+        "seen block below the frontier without kernel demand should not repoke"
+    );
+    assert_eq!(metrics.block_seen_cache_hits.fetch_add(0), 1);
+    assert_eq!(metrics.block_seen_cache_misses.fetch_add(0), 2);
+    let state_guard = state_arc.lock().await;
+    assert!(!state_guard.is_processing_block(&block_id));
+    assert!(state_guard.seen_blocks.contains(&block_id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6813,6 +6853,138 @@ async fn inflight_prefetch_does_not_suppress_kernel_singleton() {
     assert!(
         buffered_swarm_actions.is_empty(),
         "inflight prefetch should avoid only a duplicate range request"
+    );
+}
+
+async fn alternate_retry_at_height(
+    state: &Arc<Mutex<P2PState>>,
+    exclusions: &PeerExclusions,
+    height: u64,
+) -> (bool, VecDeque<SwarmAction>) {
+    let mut actions = VecDeque::new();
+    let queued = queue_block_height_retry_to_alternate_peer_with_dispatcher(
+        &mut SwarmActionDispatcher::Buffered(&mut actions),
+        state,
+        exclusions,
+        height,
+        block_by_height_message(height),
+    )
+    .await
+    .unwrap();
+    (queued, actions)
+}
+
+#[tokio::test]
+async fn alternate_retry_single_supplier() {
+    let height = 42;
+    let peer = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let mut state = P2PState::new(isolated_test_metrics(), 100);
+    state.set_prefetch_safety_config(3, Duration::from_secs(60), 50 * 1024 * 1024);
+    seed_connected_peer(&mut state, peer, 1);
+    let state = Arc::new(Mutex::new(state));
+
+    let exclusions = PeerExclusions::default();
+    let (queued, mut actions) = alternate_retry_at_height(&state, &exclusions, height).await;
+    assert!(queued);
+    match actions.pop_front() {
+        Some(SwarmAction::QueueKernelRequest {
+            peer_id,
+            request_message,
+        }) => {
+            assert_eq!(peer_id, peer);
+            assert_eq!(request_message, block_by_height_message(height));
+        }
+        other => panic!("expected a singleton retry, got {other:?}"),
+    }
+    assert!(actions.is_empty());
+    assert_eq!(
+        state.lock().await.get_block_height_attempted_peers(height),
+        vec![peer]
+    );
+}
+
+#[tokio::test]
+async fn alternate_retry_unavailable_preserves_attempts() {
+    use crate::config::PeerExclusionConfig;
+
+    let height = 42;
+    let attempted = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let untried = PeerId::from_bytes(&[0, 1, 2]).unwrap();
+    let address: Multiaddr = "/ip4/203.0.113.9/udp/3000/quic-v1".parse().unwrap();
+    let exclusions = PeerExclusions::new(PeerExclusionConfig {
+        wrong_peer_id_ip_threshold: 1,
+        ..PeerExclusionConfig::default()
+    });
+    assert!(exclusions
+        .record_wrong_peer_id(&address, Some(untried), attempted)
+        .ip_exclusion
+        .is_some());
+
+    for connected in [false, true] {
+        let mut state = P2PState::new(isolated_test_metrics(), 100);
+        state.set_prefetch_safety_config(3, Duration::from_secs(60), 50 * 1024 * 1024);
+        state.track_block_height_attempted_peers(height, [attempted]);
+        if connected {
+            state.peer_connections.insert(
+                untried,
+                BTreeMap::from([(ConnectionId::new_unchecked(1), address.clone())]),
+            );
+        }
+        let state = Arc::new(Mutex::new(state));
+
+        let (queued, actions) = alternate_retry_at_height(&state, &exclusions, height).await;
+        assert!(!queued);
+        assert!(actions.is_empty());
+        assert_eq!(
+            state.lock().await.get_block_height_attempted_peers(height),
+            vec![attempted]
+        );
+    }
+}
+
+#[tokio::test]
+async fn alternate_retry_exhausted_alternatives_recycle_without_sending() {
+    let height = 42;
+    let first = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let second = PeerId::from_bytes(&[0, 1, 2]).unwrap();
+    let mut state = P2PState::new(isolated_test_metrics(), 100);
+    state.set_prefetch_safety_config(3, Duration::from_secs(60), 50 * 1024 * 1024);
+    seed_connected_peer(&mut state, first, 1);
+    seed_connected_peer(&mut state, second, 2);
+    state.track_block_height_attempted_peers(height, [first, second]);
+    let state = Arc::new(Mutex::new(state));
+
+    let (queued, actions) =
+        alternate_retry_at_height(&state, &PeerExclusions::default(), height).await;
+    assert!(!queued);
+    assert!(actions.is_empty());
+    assert!(state
+        .lock()
+        .await
+        .get_block_height_attempted_peers(height)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn alternate_retry_exhausted_budget_backs_off_with_an_untried_supplier() {
+    let height = 42;
+    let attempted = PeerId::from_bytes(&[0, 1, 1]).unwrap();
+    let untried = PeerId::from_bytes(&[0, 1, 2]).unwrap();
+    let mut state = P2PState::new(isolated_test_metrics(), 100);
+    state.set_prefetch_safety_config(1, Duration::from_secs(60), 50 * 1024 * 1024);
+    seed_connected_peer(&mut state, untried, 1);
+    state.track_block_height_attempted_peers(height, [attempted]);
+    let state = Arc::new(Mutex::new(state));
+
+    let (queued, actions) =
+        alternate_retry_at_height(&state, &PeerExclusions::default(), height).await;
+    assert!(!queued);
+    assert!(actions.is_empty());
+    let state = state.lock().await;
+    assert!(state.is_block_height_stuck(height));
+    assert_eq!(
+        state.get_block_height_attempted_peers(height),
+        vec![attempted]
     );
 }
 
@@ -11635,7 +11807,22 @@ async fn block_height_source_preference_revisits_a_fork_after_an_old_tip_duplica
         .await
         .unwrap();
     assert_eq!(traffic.poke_count.load(Ordering::SeqCst), 2);
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.first_negative, 43);
+        assert!(guard.has_kernel_block_height_request(42));
+        assert!(guard
+            .get_block_height_attempted_peers(42)
+            .contains(&supplier));
+    }
     effect(seen_block_effect_slab(10_042, 42)).await;
+    // The delayed notification retires attempts, not the new fork request.
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.first_negative, 43);
+        assert!(guard.has_kernel_block_height_request(42));
+        assert!(guard.get_block_height_attempted_peers(42).is_empty());
+    }
     retry().await;
     expect_request(42, configured);
 
@@ -21196,6 +21383,15 @@ async fn req_res_driver_batch_block_timeout_queues_alternate_peer_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
+    check_batch_block_not_found_retry(0, 10_030).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_res_driver_batch_block_not_found_reconciles_alternate_at_frontier() {
+    check_batch_block_not_found_retry(10_030, 10_030).await;
+}
+
+async fn check_batch_block_not_found_retry(initial_frontier: u64, height: u64) {
     let metrics = isolated_test_metrics();
     let state_arc = Arc::new(Mutex::new(P2PState::new(
         metrics.clone(),
@@ -21209,11 +21405,13 @@ async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
     let initial_peers = canonical_peers.iter().take(8).copied().collect::<Vec<_>>();
     let source_peer = canonical_peers[0];
     let expected_retry_peer = canonical_peers[8];
-    let block_request_message = ByteBuf::from(jam_block_by_height_request(10030));
+    let block_seed = 20_030;
+    let block_request_message = ByteBuf::from(jam_block_by_height_request(height));
     let request_id = fresh_outbound_request_id();
 
     {
         let mut state_guard = state_arc.lock().await;
+        state_guard.first_negative = initial_frontier;
         for (index, peer_id) in peers.iter().copied().enumerate() {
             let remote_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 4900 + index)
                 .parse()
@@ -21231,7 +21429,7 @@ async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
                 },
             );
         }
-        state_guard.track_block_height_attempted_peers(10030, initial_peers.iter().copied());
+        state_guard.track_block_height_attempted_peers(height, initial_peers.iter().copied());
         state_guard.record_outbound_request(
             request_id,
             OutboundRequestContext::with_attempt(
@@ -21314,7 +21512,7 @@ async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
         state_arc
             .lock()
             .await
-            .get_block_height_attempted_peers(10030)
+            .get_block_height_attempted_peers(height)
             .contains(&expected_retry_peer),
         "alternate peer retry should be recorded as attempted"
     );
@@ -21340,10 +21538,12 @@ async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
             0,
         ),
     );
-    let block = bundled_block_from_fact(&heard_block_fact_with_tx_ids(10030, &[]).0);
+    let (fact, _) = heard_block_fact_with_block_seed(height, block_seed, &[]);
+    let block = bundled_block_from_fact(&fact);
+    let block_id = block.block_id.clone();
     let useful_traffic = build_scripted_traffic_cop(
         DriverTranscript::default(),
-        Vec::new(),
+        vec![Some(heaviest_chain_scry_result(height, block_seed))],
         vec![PokeResult::Ack],
     )
     .await;
@@ -21369,28 +21569,87 @@ async fn req_res_driver_batch_block_not_found_queues_alternate_peer_retry() {
         swarm_tx,
         &mut equix_builder,
         local_peer,
-        useful_traffic.traffic,
-        metrics,
+        useful_traffic.traffic.clone(),
+        metrics.clone(),
         state_arc.clone(),
         runtime_limits_from_config(&LIBP2P_CONFIG),
         exclusions.clone(),
     )
     .await
     .expect("alternate useful block should route");
-    let guard = state_arc.lock().await;
-    assert_eq!(guard.request_score(&source_peer), -1);
-    assert_eq!(guard.request_score(&expected_retry_peer), 2);
-    assert!(
-        guard
-            .get_block_height_attempted_peers(10030)
-            .contains(&expected_retry_peer),
-        "kernel Ack alone must not claim accepted-chain progress"
-    );
+    let attempts_after_response = {
+        let guard = state_arc.lock().await;
+        assert_eq!(guard.request_score(&source_peer), -1);
+        assert_eq!(guard.request_score(&expected_retry_peer), 2);
+        let attempts = guard.get_block_height_attempted_peers(height);
+        assert!(
+            attempts.contains(&expected_retry_peer),
+            "neither deferral nor kernel Ack establishes accepted-chain progress"
+        );
+        assert!(!guard.seen_blocks.contains(&block_id));
+        assert_eq!(guard.first_negative, initial_frontier);
+        attempts
+    };
     assert!(exclusions.is_peer_request_cooled_down(&source_peer));
     assert!(
         swarm_rx.try_recv().is_err(),
         "useful alternate must not retry"
     );
+    if height > initial_frontier {
+        assert_eq!(useful_traffic.poke_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state_arc.lock().await.deferred_heard_block_total(), 1);
+        return;
+    }
+    assert_eq!(useful_traffic.poke_count.load(Ordering::SeqCst), 1);
+
+    let (outcome, _) = reconcile_frontier_once(
+        &useful_traffic.traffic,
+        &state_arc,
+        &metrics,
+        Duration::from_secs(300),
+    )
+    .await;
+    let frontier = height + 1;
+    assert_eq!(
+        outcome,
+        frontier_reconcile::FrontierReconcileOutcome::Advanced {
+            previous_frontier: height,
+            frontier,
+            kernel_heaviest: height,
+        }
+    );
+    {
+        let guard = state_arc.lock().await;
+        assert_eq!(guard.first_negative, frontier);
+        assert_eq!(
+            guard.get_block_height_attempted_peers(height),
+            attempts_after_response,
+            "a covering sample must preserve the alternate attempt history"
+        );
+        assert!(!guard.seen_blocks.contains(&block_id));
+    }
+    assert_eq!(metrics.highest_block_height_seen.load(), height as f64);
+
+    let mut buffered_swarm_actions = VecDeque::new();
+    let mut swarm_actions = SwarmActionDispatcher::Buffered(&mut buffered_swarm_actions);
+    handle_effect_with_dispatcher(
+        seen_block_effect_slab(block_seed, height),
+        &mut swarm_actions,
+        vec![],
+        false,
+        PrefetchConfig::disabled(),
+        runtime_limits_from_config(&LIBP2P_CONFIG),
+        state_arc.clone(),
+        metrics.clone(),
+        exclusions,
+    )
+    .await
+    .expect("matching late seen block effect should be processed");
+    let guard = state_arc.lock().await;
+    assert!(guard.seen_blocks.contains(&block_id));
+    assert!(guard.get_block_height_attempted_peers(height).is_empty());
+    assert_eq!(guard.first_negative, frontier);
+    assert_eq!(metrics.highest_block_height_seen.load(), height as f64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

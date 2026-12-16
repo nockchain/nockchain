@@ -36,6 +36,169 @@ use crate::create_tx::{
 };
 use crate::recipient::{planner_recipient_outputs, RecipientSpec, BRIDGE_LOCK_ROOT_DEFAULT_B58};
 
+#[test]
+fn tx_status_missing_or_lower_tip_preserves_inclusion_details() {
+    let expected = concat!(
+        "## Transaction Status\n", "- tx id: `test-tx`\n",
+        "- status: **confirmed** (mined into a block)\n", "- block height: 42\n",
+        "- block id: `test-block`\n", "- confirmations: unavailable",
+    );
+    for tip in [None, Some(41)] {
+        assert_eq!(
+            format_confirmed_tx_status_markdown("test-tx", 42, "test-block", tip),
+            expected,
+            "tip: {tip:?}",
+        );
+    }
+}
+
+#[test]
+fn tx_status_equal_or_higher_tip_keeps_numeric_format() {
+    for (tip, expected) in [
+        (42, "- confirmations: 1 (tip at height 42)"),
+        (45, "- confirmations: 4 (tip at height 45)"),
+    ] {
+        let markdown = format_confirmed_tx_status_markdown("test-tx", 42, "test-block", Some(tip));
+        assert_eq!(markdown.lines().last(), Some(expected));
+    }
+}
+
+#[test]
+fn tx_status_confirmation_height_boundaries() {
+    for (height, tip, expected) in [
+        (u64::MAX, 0, "- confirmations: unavailable"),
+        (
+            u64::MAX,
+            u64::MAX,
+            "- confirmations: 1 (tip at height 18446744073709551615)",
+        ),
+        (
+            0,
+            u64::MAX,
+            "- confirmations: 18446744073709551615 (tip at height 18446744073709551615)",
+        ),
+    ] {
+        let markdown =
+            format_confirmed_tx_status_markdown("test-tx", height, "test-block", Some(tip));
+        assert_eq!(markdown.lines().last(), Some(expected));
+    }
+}
+
+#[test]
+fn tx_status_mempool_observations_preserve_one_shot_output() {
+    use nockapp_grpc::pb::common::v1::ErrorStatus;
+    use transaction_accepted_response::Result::{Accepted, Error};
+
+    let unknown_markdown = concat!(
+        "## Transaction Status\n", "- tx id: `test-tx`\n",
+        "- status: **unknown to node** (not in a block and not in the mempool)\n",
+        "- next: submit it with `send-tx <file>`.",
+    );
+    let deadline = Instant::now();
+    let after_deadline = deadline + Duration::from_nanos(1);
+    let response = |accepted| {
+        Some(TransactionAcceptedResponse {
+            result: Some(Accepted(accepted)),
+        })
+    };
+    for (response, expected, markdown) in [
+        (
+            response(true),
+            TxStatusObservation::Pending,
+            concat!(
+                "## Transaction Status\n", "- tx id: `test-tx`\n",
+                "- status: **pending** (in the node mempool, not yet mined)\n",
+                "- next: a miner must include it. If it has been pending a while, re-run ",
+                "`send-tx <file>` to re-broadcast (txs age out of network mempools).",
+            ),
+        ),
+        (
+            response(false),
+            TxStatusObservation::Unknown,
+            unknown_markdown,
+        ),
+        (
+            Some(TransactionAcceptedResponse {
+                result: Some(Error(ErrorStatus {
+                    code: 14,
+                    message: "mempool unavailable".to_string(),
+                    details: None,
+                })),
+            }),
+            TxStatusObservation::Unknown,
+            unknown_markdown,
+        ),
+        (
+            Some(TransactionAcceptedResponse { result: None }),
+            TxStatusObservation::Unknown,
+            unknown_markdown,
+        ),
+        (None, TxStatusObservation::Unknown, unknown_markdown),
+    ] {
+        let observation = tx_status_from_mempool_lookup("test-tx", response);
+        assert_eq!(observation, expected);
+        assert_eq!(format_tx_status_markdown("test-tx", &observation), markdown);
+        assert_eq!(
+            tx_status_poll(&observation, false, deadline, after_deadline),
+            TxStatusPoll::Complete,
+        );
+    }
+}
+
+#[test]
+fn tx_status_inclusion_completes_one_shot_and_wait_without_confirmation_depth() {
+    let deadline = Instant::now();
+    let after_deadline = deadline + Duration::from_nanos(1);
+    for tip in [None, Some(41), Some(42)] {
+        let observation = TxStatusObservation::Included {
+            height: 42,
+            block_id: hash(1),
+            tip,
+        };
+        assert_eq!(
+            format_tx_status_markdown("test-tx", &observation),
+            format_confirmed_tx_status_markdown("test-tx", 42, &hash(1).to_base58(), tip),
+        );
+        assert_eq!(
+            tx_status_poll(&observation, false, deadline, after_deadline),
+            TxStatusPoll::Complete,
+        );
+        assert_eq!(
+            tx_status_poll(&observation, true, deadline, after_deadline),
+            TxStatusPoll::Complete,
+        );
+    }
+}
+
+#[test]
+fn tx_status_wait_timeout_starts_at_deadline() {
+    let before_deadline = Instant::now();
+    let deadline = before_deadline + Duration::from_nanos(1);
+    let after_deadline = deadline + Duration::from_nanos(1);
+    for observation in [TxStatusObservation::Pending, TxStatusObservation::Unknown] {
+        assert_eq!(
+            tx_status_poll(&observation, true, deadline, before_deadline),
+            TxStatusPoll::Retry,
+        );
+        for now in [deadline, after_deadline] {
+            assert_eq!(
+                tx_status_poll(&observation, true, deadline, now),
+                TxStatusPoll::TimedOut,
+            );
+        }
+    }
+}
+
+#[test]
+fn tx_status_block_lookup_failure_keeps_error_message() {
+    let failure = tx_status_block_lookup_error("test-tx", "lookup failed");
+    assert!(matches!(
+        failure,
+        NockAppError::OtherError(message)
+            if message == "tx-status: get_transaction_block failed for test-tx: lookup failed"
+    ));
+}
+
 static INIT: Once = Once::new();
 
 fn init_tracing() {
