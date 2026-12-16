@@ -2165,7 +2165,6 @@ enum TxStatusObservation {
     },
     Pending,
     Unknown,
-    MempoolUnavailable,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2203,7 +2202,16 @@ async fn fetch_tx_status(
         .map_err(|err| tx_status_block_lookup_error(tx_id, err))?;
 
     if let Some((height, block_id)) = block {
-        let tip = client.explorer_heaviest_height().await.ok();
+        let tip = match client.explorer_heaviest_height().await {
+            Ok(tip) => Some(tip),
+            Err(err) => {
+                warn!(
+                    "tx-status: explorer_heaviest_height failed for {}: {}",
+                    tx_id, err
+                );
+                None
+            }
+        };
         return Ok(TxStatusObservation::Included {
             height,
             block_id,
@@ -2211,8 +2219,17 @@ async fn fetch_tx_status(
         });
     }
 
-    let mempool = client.transaction_accepted(tx_hash).await.ok();
-    Ok(tx_status_from_mempool_lookup(mempool))
+    let mempool = match client.transaction_accepted(tx_hash).await {
+        Ok(resp) => Some(resp),
+        Err(err) => {
+            warn!(
+                "tx-status: transaction_accepted failed for {}: {}",
+                tx_id, err
+            );
+            None
+        }
+    };
+    Ok(tx_status_from_mempool_lookup(tx_id, mempool))
 }
 
 fn tx_status_block_lookup_error(tx_id: &str, err: impl std::fmt::Display) -> NockAppError {
@@ -2223,6 +2240,7 @@ fn tx_status_block_lookup_error(tx_id: &str, err: impl std::fmt::Display) -> Noc
 }
 
 fn tx_status_from_mempool_lookup(
+    tx_id: &str,
     response: Option<TransactionAcceptedResponse>,
 ) -> TxStatusObservation {
     match response {
@@ -2230,8 +2248,17 @@ fn tx_status_from_mempool_lookup(
             result: Some(transaction_accepted_response::Result::Accepted(true)),
             ..
         }) => TxStatusObservation::Pending,
-        Some(_) => TxStatusObservation::Unknown,
-        None => TxStatusObservation::MempoolUnavailable,
+        Some(TransactionAcceptedResponse {
+            result: Some(transaction_accepted_response::Result::Error(err)),
+            ..
+        }) => {
+            warn!(
+                "tx-status: transaction_accepted returned error code {} for {}: {}",
+                err.code, tx_id, err.message
+            );
+            TxStatusObservation::Unknown
+        }
+        Some(_) | None => TxStatusObservation::Unknown,
     }
 }
 
@@ -2246,7 +2273,7 @@ fn format_tx_status_markdown(tx_id: &str, observation: &TxStatusObservation) -> 
             "- status: **pending** (in the node mempool, not yet mined)",
             "- next: a miner must include it. If it has been pending a while, re-run `send-tx <file>` to re-broadcast (txs age out of network mempools).",
         ),
-        TxStatusObservation::Unknown | TxStatusObservation::MempoolUnavailable => (
+        TxStatusObservation::Unknown => (
             "- status: **unknown to node** (not in a block and not in the mempool)",
             "- next: submit it with `send-tx <file>`.",
         ),

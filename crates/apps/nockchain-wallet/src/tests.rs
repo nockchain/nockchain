@@ -86,7 +86,8 @@ fn tx_status_confirmation_height_boundaries() {
 
 #[test]
 fn tx_status_mempool_observations_preserve_one_shot_output() {
-    use transaction_accepted_response::Result::Accepted;
+    use nockapp_grpc::pb::common::v1::ErrorStatus;
+    use transaction_accepted_response::Result::{Accepted, Error};
 
     let unknown_markdown = concat!(
         "## Transaction Status\n", "- tx id: `test-tx`\n",
@@ -117,12 +118,24 @@ fn tx_status_mempool_observations_preserve_one_shot_output() {
             unknown_markdown,
         ),
         (
-            None,
-            TxStatusObservation::MempoolUnavailable,
+            Some(TransactionAcceptedResponse {
+                result: Some(Error(ErrorStatus {
+                    code: 14,
+                    message: "mempool unavailable".to_string(),
+                    details: None,
+                })),
+            }),
+            TxStatusObservation::Unknown,
             unknown_markdown,
         ),
+        (
+            Some(TransactionAcceptedResponse { result: None }),
+            TxStatusObservation::Unknown,
+            unknown_markdown,
+        ),
+        (None, TxStatusObservation::Unknown, unknown_markdown),
     ] {
-        let observation = tx_status_from_mempool_lookup(response);
+        let observation = tx_status_from_mempool_lookup("test-tx", response);
         assert_eq!(observation, expected);
         assert_eq!(format_tx_status_markdown("test-tx", &observation), markdown);
         assert_eq!(
@@ -162,11 +175,7 @@ fn tx_status_wait_timeout_starts_at_deadline() {
     let before_deadline = Instant::now();
     let deadline = before_deadline + Duration::from_nanos(1);
     let after_deadline = deadline + Duration::from_nanos(1);
-    for observation in [
-        TxStatusObservation::Pending,
-        TxStatusObservation::Unknown,
-        TxStatusObservation::MempoolUnavailable,
-    ] {
+    for observation in [TxStatusObservation::Pending, TxStatusObservation::Unknown] {
         assert_eq!(
             tx_status_poll(&observation, true, deadline, before_deadline),
             TxStatusPoll::Retry,
