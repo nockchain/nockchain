@@ -17,6 +17,8 @@ use crate::utils::durability;
 const ACTIVE_SNAPSHOT_ID_KEY: &str = "active_snapshot_id";
 const PRUNED_THROUGH: &str = "pruned_through";
 const EVENT_LOG_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
+const READY_SNAPSHOT_ORDER: &str =
+    "CASE kind WHEN 'rotating' THEN 0 ELSE 1 END ASC, timestamp_tag DESC, snapshot_id DESC";
 
 diesel::table! {
     events (id) {
@@ -414,11 +416,7 @@ impl EventLog {
     ) -> Result<Vec<ReadySnapshotRecord>, EventLogError> {
         snapshots::table
             .filter(snapshots::state.eq("ready"))
-            .order((
-                sql::<Integer>("CASE kind WHEN 'rotating' THEN 0 ELSE 1 END").asc(),
-                snapshots::timestamp_tag.desc(),
-                snapshots::snapshot_id.desc(),
-            ))
+            .order(sql::<Integer>(READY_SNAPSHOT_ORDER))
             .load::<SnapshotRow>(&mut self.conn)?
             .into_iter()
             .map(SnapshotRow::try_into_record)
@@ -434,10 +432,7 @@ impl EventLog {
     }
 
     pub(crate) fn mark_snapshot_failed(&mut self, snapshot_id: i64) -> Result<(), EventLogError> {
-        diesel::update(snapshots::table.filter(snapshots::snapshot_id.eq(snapshot_id)))
-            .set(snapshots::state.eq("failed"))
-            .execute(&mut self.conn)?;
-        self.refresh_active_snapshot_after_state_change(snapshot_id)
+        self.invalidate_snapshot(snapshot_id, "failed")
     }
 
     pub(crate) fn active_snapshot_id(&mut self) -> Result<Option<i64>, EventLogError> {
@@ -474,10 +469,7 @@ impl EventLog {
     }
 
     pub(crate) fn retire_snapshot(&mut self, snapshot_id: i64) -> Result<(), EventLogError> {
-        diesel::update(snapshots::table.filter(snapshots::snapshot_id.eq(snapshot_id)))
-            .set(snapshots::state.eq("retired"))
-            .execute(&mut self.conn)?;
-        self.refresh_active_snapshot_after_state_change(snapshot_id)
+        self.invalidate_snapshot(snapshot_id, "retired")
     }
 
     pub(crate) fn replay_events_after(
@@ -555,30 +547,26 @@ PRAGMA foreign_keys = 1;
             .map_err(|err| EventLogError::Migration(err.to_string()))
     }
 
-    fn refresh_active_snapshot_after_state_change(
-        &mut self,
-        changed_snapshot_id: i64,
-    ) -> Result<(), EventLogError> {
-        let active_snapshot_id = self.active_snapshot_id()?;
-        if active_snapshot_id != Some(changed_snapshot_id) {
-            return Ok(());
-        }
-        let replacement = snapshots::table
-            .select(snapshots::snapshot_id)
-            .filter(snapshots::state.eq("ready"))
-            .order((
-                sql::<Integer>("CASE kind WHEN 'rotating' THEN 0 ELSE 1 END").asc(),
-                snapshots::timestamp_tag.desc(),
-                snapshots::snapshot_id.desc(),
-            ))
-            .first::<i64>(&mut self.conn)
-            .optional()?;
-        if let Some(replacement) = replacement {
-            self.set_active_snapshot_id(replacement)?;
-        } else {
-            delete_meta_key(&mut self.conn, ACTIVE_SNAPSHOT_ID_KEY)?;
-        }
-        Ok(())
+    fn invalidate_snapshot(&mut self, snapshot_id: i64, state: &str) -> Result<(), EventLogError> {
+        self.conn.immediate_transaction(|conn| {
+            diesel::update(snapshots::table.filter(snapshots::snapshot_id.eq(snapshot_id)))
+                .set(snapshots::state.eq(state))
+                .execute(conn)?;
+            if load_meta_i64(conn, ACTIVE_SNAPSHOT_ID_KEY)? != Some(snapshot_id) {
+                return Ok(());
+            }
+            let replacement = snapshots::table
+                .select(snapshots::snapshot_id)
+                .filter(snapshots::state.eq("ready"))
+                .order(sql::<Integer>(READY_SNAPSHOT_ORDER))
+                .first::<i64>(conn)
+                .optional()?;
+            if let Some(replacement) = replacement {
+                store_meta_i64(conn, ACTIVE_SNAPSHOT_ID_KEY, replacement)
+            } else {
+                delete_meta_key(conn, ACTIVE_SNAPSHOT_ID_KEY)
+            }
+        })
     }
 }
 
@@ -715,6 +703,200 @@ mod tests {
         }
         let pair = log.ready_rotating_snapshots()?;
         log.retain_after_rotation([&pair[0], &pair[1]], newest, || Ok(true))
+    }
+
+    fn transition_log(path: &Path) -> EventLog {
+        EventLog::open(EventLogConfig {
+            path: path.to_path_buf(),
+            rotating_retention: false,
+        })
+        .expect("open event log")
+    }
+
+    fn insert_transition_snapshot(log: &mut EventLog, kind: &str, timestamp_tag: &str) -> i64 {
+        log.insert_ready_snapshot(&ReadySnapshotRecord {
+            snapshot_id: 0,
+            kind: kind.into(),
+            event_num: 7,
+            pma_path: format!("{kind}-{timestamp_tag}.pma"),
+            manifest_path: format!("{kind}-{timestamp_tag}.manifest"),
+            alloc_words: 128,
+            kernel_root_raw: 0,
+            cold_offset: PmaOffsetWords::from_words(0),
+            used_blake3: vec![0; 32],
+            structure_blake3: None,
+            created_at_ms: 99,
+            activated_at_ms: Some(99),
+            base_snapshot_id: None,
+            timestamp_tag: timestamp_tag.into(),
+        })
+        .expect("insert ready snapshot")
+    }
+
+    fn committed_transition(path: &Path, id: i64) -> (String, Option<i64>) {
+        let mut conn = establish_connection(path).expect("open observer connection");
+        let state = snapshots::table
+            .find(id)
+            .select(snapshots::state)
+            .first(&mut conn)
+            .expect("read committed snapshot state");
+        let active = load_meta_i64(&mut conn, ACTIVE_SNAPSHOT_ID_KEY).expect("read active pointer");
+        (state, active)
+    }
+
+    #[test]
+    fn snapshot_order_lists_and_replaces_with_same_rank() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("event-log.sqlite3");
+        let mut log = transition_log(&path);
+        let best = insert_transition_snapshot(&mut log, "rotating", "03");
+        let older = insert_transition_snapshot(&mut log, "rotating", "02");
+        let failed = insert_transition_snapshot(&mut log, "rotating", "04");
+        let epoch = insert_transition_snapshot(&mut log, "epoch", "05");
+        log.mark_snapshot_failed(failed).unwrap();
+        log.set_active_snapshot_id(epoch).unwrap();
+
+        let listed_ids: Vec<_> = log
+            .list_ready_snapshots()
+            .unwrap()
+            .into_iter()
+            .map(|snapshot| snapshot.snapshot_id)
+            .collect();
+        assert_eq!(listed_ids, vec![best, older, epoch]);
+        assert_eq!(log.active_snapshot_id().unwrap(), Some(epoch));
+
+        log.retire_snapshot(epoch).unwrap();
+        assert_eq!(log.active_snapshot_id().unwrap(), Some(best));
+    }
+
+    #[test]
+    fn snapshot_transition_replace() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("event-log.sqlite3");
+        let mut log = transition_log(&path);
+        let active = insert_transition_snapshot(&mut log, "rotating", "04");
+        // Equal timestamps within a kind are forbidden. Use a later-inserted,
+        // older rotation and a newer epoch to distinguish the ranking keys.
+        let best = insert_transition_snapshot(&mut log, "rotating", "03");
+        let older = insert_transition_snapshot(&mut log, "rotating", "02");
+        let epoch = insert_transition_snapshot(&mut log, "epoch", "05");
+        log.set_active_snapshot_id(active).unwrap();
+
+        log.retire_snapshot(active).unwrap();
+        assert_eq!(
+            committed_transition(&path, active),
+            ("retired".into(), Some(best))
+        );
+        log.mark_snapshot_failed(best).unwrap();
+        assert_eq!(
+            committed_transition(&path, best),
+            ("failed".into(), Some(older))
+        );
+        log.retire_snapshot(older).unwrap();
+        assert_eq!(
+            committed_transition(&path, older),
+            ("retired".into(), Some(epoch))
+        );
+    }
+
+    #[test]
+    fn snapshot_transition_clear() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("event-log.sqlite3");
+        let mut log = transition_log(&path);
+        let active = insert_transition_snapshot(&mut log, "rotating", "01");
+        let failed = insert_transition_snapshot(&mut log, "rotating", "02");
+        log.set_active_snapshot_id(active).unwrap();
+        log.mark_snapshot_failed(failed).unwrap();
+
+        log.retire_snapshot(active).unwrap();
+        assert_eq!(
+            committed_transition(&path, active),
+            ("retired".into(), None)
+        );
+    }
+
+    #[test]
+    fn snapshot_transition_inactive() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("event-log.sqlite3");
+        let mut log = transition_log(&path);
+        let active = insert_transition_snapshot(&mut log, "epoch", "01");
+        let changed = insert_transition_snapshot(&mut log, "rotating", "02");
+        insert_transition_snapshot(&mut log, "rotating", "03");
+        log.set_active_snapshot_id(active).unwrap();
+        log.conn.batch_execute(
+            "CREATE TRIGGER no_active_update BEFORE UPDATE ON meta
+             WHEN OLD.key = 'active_snapshot_id' BEGIN SELECT RAISE(ABORT, 'unexpected active update'); END;
+             CREATE TRIGGER no_active_delete BEFORE DELETE ON meta
+             WHEN OLD.key = 'active_snapshot_id' BEGIN SELECT RAISE(ABORT, 'unexpected active delete'); END;
+             CREATE TRIGGER no_active_insert BEFORE INSERT ON meta
+             WHEN NEW.key = 'active_snapshot_id' BEGIN SELECT RAISE(ABORT, 'unexpected active insert'); END;",
+        ).unwrap();
+
+        log.mark_snapshot_failed(changed).unwrap();
+        assert_eq!(
+            committed_transition(&path, changed),
+            ("failed".into(), Some(active))
+        );
+        log.retire_snapshot(changed).unwrap();
+        assert_eq!(
+            committed_transition(&path, changed),
+            ("retired".into(), Some(active))
+        );
+    }
+
+    #[test]
+    fn snapshot_transition_rollback() {
+        for state in ["failed", "retired"] {
+            for has_replacement in [true, false] {
+                let temp = TempDir::new().expect("tempdir");
+                let path = temp.path().join("event-log.sqlite3");
+                let mut log = transition_log(&path);
+                let active = insert_transition_snapshot(&mut log, "rotating", "02");
+                let replacement =
+                    has_replacement.then(|| insert_transition_snapshot(&mut log, "rotating", "01"));
+                log.set_active_snapshot_id(active).unwrap();
+
+                let write = if has_replacement { "UPDATE" } else { "DELETE" };
+                log.conn
+                    .batch_execute(&format!(
+                        "CREATE TRIGGER abort_active_write BEFORE {write} ON meta
+                     WHEN OLD.key = 'active_snapshot_id' AND EXISTS (
+                         SELECT 1 FROM snapshots WHERE snapshot_id = {active} AND state = '{state}'
+                     ) BEGIN SELECT RAISE(ABORT, 'abort active pointer write'); END;"
+                    ))
+                    .unwrap();
+                let transition = if state == "failed" {
+                    EventLog::mark_snapshot_failed
+                } else {
+                    EventLog::retire_snapshot
+                };
+                let err = transition(&mut log, active).expect_err("pointer write must abort");
+                assert!(
+                    matches!(
+                        err,
+                        EventLogError::Query(diesel::result::Error::DatabaseError(_, ref info))
+                            if info.message() == "abort active pointer write"
+                    ),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(
+                    committed_transition(&path, active),
+                    ("ready".into(), Some(active)),
+                    "{state} with replacement={has_replacement}: row and pointer must roll back together"
+                );
+
+                log.conn
+                    .batch_execute("DROP TRIGGER abort_active_write")
+                    .unwrap();
+                transition(&mut log, active).expect("retry after removing fault");
+                assert_eq!(
+                    committed_transition(&path, active),
+                    (state.into(), replacement)
+                );
+            }
+        }
     }
 
     #[test]
