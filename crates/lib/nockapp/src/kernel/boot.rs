@@ -373,7 +373,7 @@ fn parse_optional_u64(input: &str) -> Result<u64, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
@@ -393,6 +393,7 @@ mod tests {
         parse_pma_size, select_boot_state, setup_, BootEventLogPolicy, BootSelection, SetupResult,
         DEFAULT_GC_INTERVAL_SECS,
     };
+    use crate::event_log::{EventLog, EventLogConfig};
     use crate::metrics::NockAppMetrics;
     use crate::nockapp::wire::{wire_to_noun, SystemWire, Wire};
     use crate::noun::slab::{slab_equality, NockJammer, NounSlab};
@@ -552,6 +553,80 @@ mod tests {
 
     async fn stop_app(app: &mut NockApp<NockJammer>) {
         app.kernel.serf.stop().await.expect("stop kernel");
+    }
+
+    fn prune_first_fixture_event(path: &Path) {
+        let mut conn = Connection::open(path).expect("open event log sqlite");
+        let tx = conn
+            .transaction()
+            .expect("begin pruning fixture transaction");
+        assert_eq!(
+            tx.execute("DELETE FROM events WHERE event_num = 1", [])
+                .expect("remove event covered by the recovery anchor"),
+            1
+        );
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('pruned_through', 1)",
+            [],
+        )
+        .expect("record pruned prefix");
+        tx.commit().expect("commit pruning fixture");
+    }
+
+    pub(in crate::kernel) async fn assert_recovery_after_unread_result(log_path: PathBuf) {
+        // Only the ready rotation at event 1 can bridge the missing prefix.
+        prune_first_fixture_event(&log_path);
+
+        let without_anchor = TempDir::new().expect("fresh negative-control runtime");
+        let copied_log = without_anchor.path().join("event-log.sqlite3");
+        // Copy the committed fixture through SQLite so WAL contents are included.
+        Connection::open(&log_path)
+            .expect("open pruned fixture")
+            .execute("VACUUM INTO ?1", [copied_log.to_str().expect("UTF-8 path")])
+            .expect("copy pruned fixture");
+        {
+            let mut log = EventLog::open(EventLogConfig {
+                path: copied_log,
+                rotating_retention: false,
+            })
+            .expect("open copied event log");
+            let rotations = log
+                .ready_rotating_snapshots()
+                .expect("read copied rotations");
+            let [anchor] = rotations.as_slice() else {
+                panic!("expected one ready rotation in copied fixture");
+            };
+            assert_eq!(anchor.event_num, 1);
+            // Retire only the copied row; leave the original snapshot files alone.
+            log.retire_snapshot(anchor.snapshot_id)
+                .expect("withhold copied event-1 rotation");
+        }
+        let err = match try_setup_test_app(without_anchor.path(), None).await {
+            Ok(mut app) => {
+                stop_app(&mut app).await;
+                panic!("restarted without the rotation or a complete event log");
+            }
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("event log continuity check failed from fresh boot event_num=0")
+                && err.contains("expected event_num 1, found 2"),
+            "unexpected error without event-1 rotation: {err}"
+        );
+
+        let data = TempDir::new().expect("fresh runtime");
+        let jam = load_test_jam_bytes();
+        let mut cli = durable_test_boot_cli(false);
+        cli.data_dir = Some(data.path().to_path_buf());
+        cli.event_log_path = Some(log_path);
+        let SetupResult::App(mut app) = setup_::<NockJammer>(&jam, cli, &[], "recovery-test", None)
+            .await
+            .expect("restart")
+        else {
+            panic!("unexpected export")
+        };
+        assert_counter_state(&mut app, 2).await;
+        stop_app(&mut app).await;
     }
 
     fn clear_pma_files(data_dir: &Path) {

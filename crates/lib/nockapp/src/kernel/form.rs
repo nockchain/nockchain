@@ -3841,6 +3841,103 @@ mod tests {
         serf.stop().await.unwrap();
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn poke_request_stop_with_unread_result_and_abandoned_receipt() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let tmp = TempDir::new().unwrap();
+        let config = EventLogConfig {
+            path: tmp.path().join("events.db"),
+            rotating_retention: true,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopped = runtime.block_on(async {
+            let mut serf = SerfThread::<SaveableCheckpoint>::new_with_event_log(
+                load_jam_bytes("test-ker.jam"),
+                None,
+                vec![],
+                NOCK_STACK_SIZE_TINY,
+                Some(PmaConfig {
+                    path_0: tmp.path().join("0.pma"),
+                    path_1: tmp.path().join("1.pma"),
+                    words: 1 << 22,
+                    reserved_words: None,
+                    open_existing: false,
+                    create_snapshots: true,
+                    rotating_snapshot_interval_event_time: Some(Duration::ZERO),
+                    restore_manifest: None,
+                    gc_interval: None,
+                }),
+                Some(config.clone()),
+                vec![],
+                TraceOpts::default(),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(
+                POKE_REQUEST_WAIT,
+                serf.poke(SystemWire.to_wire(), poke_request_increment()),
+            )
+            .await
+            .expect("the first poke should complete")
+            .unwrap();
+
+            let PokeRequest {
+                action,
+                result_fut,
+                result_ack_sender,
+            } = PokeRequest::new(SystemWire.to_wire(), poke_request_increment());
+            let enqueued = tokio::time::timeout(POKE_REQUEST_WAIT, serf.action_sender.send(action))
+                .await
+                .expect("the second poke should enqueue");
+            assert!(enqueued.is_ok());
+            tokio::time::timeout(POKE_REQUEST_WAIT, async {
+                // Wait for a queued value without receiving it or sending a receipt.
+                while result_fut.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the second poke's result should be queued");
+            assert_eq!(serf.event_number.load(Ordering::SeqCst), 2);
+
+            // stop() sets the rotation stop flag before its future is polled.
+            let stop = serf.stop();
+            drop(result_fut);
+            drop(result_ack_sender);
+            tokio::time::timeout(POKE_REQUEST_WAIT, stop).await
+        });
+        // A stuck Serf join must not make dropping the runtime wait past the timeout.
+        runtime.shutdown_background();
+        stopped
+            .expect("Serf should stop after receipt abandonment")
+            .unwrap();
+
+        let mut log = EventLog::open(config.clone()).unwrap();
+        assert_eq!(log.max_event_num().unwrap(), Some(2));
+        let ready = log.ready_rotating_snapshots().unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].event_num, 1);
+        drop(log);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recovered = runtime.block_on(async {
+            tokio::time::timeout(
+                POKE_REQUEST_WAIT,
+                crate::kernel::boot::tests::assert_recovery_after_unread_result(config.path),
+            )
+            .await
+        });
+        runtime.shutdown_background();
+        recovered.expect("restart after receipt abandonment");
+    }
+
     fn dummy_serf() -> Serf {
         let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
         let cold = Cold::new(&mut stack);
