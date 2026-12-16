@@ -3244,6 +3244,11 @@ pub fn gap<'src>() -> impl Parser<'src, &'src str, (), Err<'src>> {
         .labelled("Gap")
 }
 
+/// Hoon's `gaw`: any run of spaces, newlines and comments, possibly empty.
+pub fn gaw<'src>() -> impl Parser<'src, &'src str, (), Err<'src>> {
+    choice((vul(), gah())).repeated().ignored()
+}
+
 pub fn list_term_hoon<'src>(
     hoon: impl ParserExt<'src, Hoon>,
 ) -> impl Parser<'src, &'src str, Vec<(String, Hoon)>, Err<'src>> {
@@ -6354,6 +6359,7 @@ pub struct LineMap {
     starts: Vec<usize>,
     col_offsets: Vec<u64>,
     source: Arc<str>,
+    import_body_start: usize,
     docs_enabled: bool,
 }
 
@@ -6431,8 +6437,15 @@ impl LineMap {
             starts,
             col_offsets,
             source,
+            import_body_start: crate::runes::fas::import_body_start(src),
             docs_enabled,
         }
+    }
+
+    /// Length in characters of the parsed import prefix. Chumsky consumes
+    /// characters, but source spots use the original byte offsets.
+    pub fn import_header_chars(&self) -> usize {
+        self.source[..self.import_body_start].chars().count()
     }
 
     #[inline(always)]
@@ -7965,7 +7978,7 @@ impl LineMap {
     /// line anchors the next production's span at that `::`.
     fn expand_gap_start(&self, start: usize) -> usize {
         let bytes = self.source.as_bytes();
-        let mut start = start.min(bytes.len());
+        let mut start = start.clamp(self.import_body_start, bytes.len());
         while start < bytes.len() {
             match bytes[start] {
                 b' ' | b'\t' | b'\n' | b'\r' => start += 1,
@@ -7973,7 +7986,7 @@ impl LineMap {
             }
         }
         let mut line_start = start;
-        while line_start > 0 && bytes[line_start - 1] != b'\n' {
+        while line_start > self.import_body_start && bytes[line_start - 1] != b'\n' {
             line_start -= 1;
         }
         let mut saw_non_space = false;
@@ -8001,10 +8014,10 @@ impl LineMap {
         // code line (the parent's `jump` began right after it) or the file top.
         let mut gap_top = line_start;
         let mut boundary: Option<(usize, usize)> = None;
-        while gap_top > 0 {
+        while gap_top > self.import_body_start {
             let prev_end = gap_top - 1;
             let mut prev_start = prev_end;
-            while prev_start > 0 && bytes[prev_start - 1] != b'\n' {
+            while prev_start > self.import_body_start && bytes[prev_start - 1] != b'\n' {
                 prev_start -= 1;
             }
             let line = &bytes[prev_start..prev_end];
@@ -8017,27 +8030,16 @@ impl LineMap {
             boundary = Some((prev_start, prev_end));
             break;
         }
-        if boundary.is_none() {
+        let Some((code_start, code_end)) = boundary else {
             return start;
-        }
-        if let Some((code_start, _)) = boundary {
-            // A `/`-directive (import) line: the build wrapper strips these
-            // before the body reaches ++vest, so everything between the last
-            // directive and the first body token is the file-leading gap that
-            // `gay` consumes — no span ever anchors into it.
-            if bytes.get(code_start) == Some(&b'/') {
-                return start;
-            }
-        }
+        };
 
         // A trailing comment on the boundary code line is inside the gap:
         // `leap` stops at it when it is doccord-shaped (`%stet  ::    doc`).
-        if let Some((code_start, code_end)) = boundary {
-            if let Some(off) = trailing_comment_offset(&bytes[code_start..code_end]) {
-                let abs = code_start + off;
-                if doccord_comment_anchors(&bytes[abs..code_end]) {
-                    return abs;
-                }
+        if let Some(off) = trailing_comment_offset(&bytes[code_start..code_end]) {
+            let abs = code_start + off;
+            if doccord_comment_anchors(&bytes[abs..code_end]) {
+                return abs;
             }
         }
 
@@ -11509,6 +11511,9 @@ fn unanchor_spot_start(spot: &mut Spot, linemap: &LineMap) {
     spot.q.p = (new_line as u64, new_col as u64);
 }
 
+/// Second characters of import runes, including unsupported `/%`.
+pub const IMPORT_RUNE_TAILS: &str = "-+=*#?%";
+
 pub fn wrap_hoon_with_trace(
     wer: Path,
     linemap: Arc<LineMap>,
@@ -11521,41 +11526,6 @@ pub fn wrap_hoon_with_trace(
         let node = apply_hoon_docs(node, span, &linemap);
         if let Hoon::Dbug(existing_spot, inner) = node {
             if existing_spot == spot {
-                return Hoon::Dbug(existing_spot, inner);
-            }
-
-            let line_idx = spot.q.p.0;
-            let should_skip_outer = if spot.p == existing_spot.p {
-                let idx = line_idx.saturating_sub(1) as usize;
-                if idx < linemap.starts.len() {
-                    let start = linemap.starts[idx];
-                    let mut end = linemap
-                        .starts
-                        .get(idx + 1)
-                        .copied()
-                        .unwrap_or(linemap.source.len());
-                    let bytes = linemap.source.as_bytes();
-                    if end > start && bytes[end - 1] == b'\n' {
-                        end -= 1;
-                    }
-                    let line = &bytes[start..end];
-                    let mut cursor = 0;
-                    while cursor < line.len() && (line[cursor] == b' ' || line[cursor] == b'\t') {
-                        cursor += 1;
-                    }
-                    matches!(
-                        line.get(cursor),
-                        Some(b'/')
-                            if matches!(line.get(cursor + 1), Some(b'=') | Some(b'*') | Some(b'#'))
-                    )
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if should_skip_outer {
                 return Hoon::Dbug(existing_spot, inner);
             }
 
@@ -11889,7 +11859,8 @@ fn chumsky_spot_to_hoon_spot(span: (usize, usize), wer: &Path, linemap: &Arc<Lin
         None => non_doc_start_after_leading_doc_span(raw_start, end, linemap)
             .unwrap_or_else(|| linemap.expand_gap_start(raw_start)),
     };
-    let start = skip_plain_doc_before_equals_slash_start(start, raw_start, linemap);
+    let start = skip_plain_doc_before_equals_slash_start(start, raw_start, linemap)
+        .max(linemap.import_body_start);
     let (sl, sc) = linemap.line_col(start);
     let (el, ec) = linemap.line_col(end);
 
