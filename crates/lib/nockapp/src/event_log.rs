@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use diesel::connection::SimpleConnection;
-use diesel::dsl::{max, sql};
+use diesel::dsl::{case_when, max};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Integer, Text};
-use diesel::sqlite::SqliteConnection;
+use diesel::sqlite::{Sqlite, SqliteConnection};
 use diesel::{sql_query, OptionalExtension};
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 use nockvm::offset::PmaOffsetWords;
@@ -17,8 +17,6 @@ use crate::utils::durability;
 const ACTIVE_SNAPSHOT_ID_KEY: &str = "active_snapshot_id";
 const PRUNED_THROUGH: &str = "pruned_through";
 const EVENT_LOG_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
-const READY_SNAPSHOT_ORDER: &str =
-    "CASE kind WHEN 'rotating' THEN 0 ELSE 1 END ASC, timestamp_tag DESC, snapshot_id DESC";
 
 diesel::table! {
     events (id) {
@@ -414,9 +412,7 @@ impl EventLog {
     pub(crate) fn list_ready_snapshots(
         &mut self,
     ) -> Result<Vec<ReadySnapshotRecord>, EventLogError> {
-        snapshots::table
-            .filter(snapshots::state.eq("ready"))
-            .order(sql::<Integer>(READY_SNAPSHOT_ORDER))
+        ready_snapshots_query()
             .load::<SnapshotRow>(&mut self.conn)?
             .into_iter()
             .map(SnapshotRow::try_into_record)
@@ -555,10 +551,8 @@ PRAGMA foreign_keys = 1;
             if load_meta_i64(conn, ACTIVE_SNAPSHOT_ID_KEY)? != Some(snapshot_id) {
                 return Ok(());
             }
-            let replacement = snapshots::table
+            let replacement = ready_snapshots_query()
                 .select(snapshots::snapshot_id)
-                .filter(snapshots::state.eq("ready"))
-                .order(sql::<Integer>(READY_SNAPSHOT_ORDER))
                 .first::<i64>(conn)
                 .optional()?;
             if let Some(replacement) = replacement {
@@ -568,6 +562,19 @@ PRAGMA foreign_keys = 1;
             }
         })
     }
+}
+
+fn ready_snapshots_query() -> snapshots::BoxedQuery<'static, Sqlite> {
+    snapshots::table
+        .filter(snapshots::state.eq("ready"))
+        .order((
+            case_when(snapshots::kind.eq("rotating"), 0_i32.into_sql::<Integer>())
+                .otherwise(1_i32.into_sql::<Integer>())
+                .asc(),
+            snapshots::timestamp_tag.desc(),
+            snapshots::snapshot_id.desc(),
+        ))
+        .into_boxed()
 }
 
 // Bound maintenance per commit. SQLite reuses freed pages without a blocking

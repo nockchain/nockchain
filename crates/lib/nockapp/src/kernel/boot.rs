@@ -45,13 +45,6 @@ const DEFAULT_PMA_INITIAL_MIN_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_PMA_INITIAL_KERNEL_MULTIPLIER: usize = 16;
 const WORD_BYTES: usize = std::mem::size_of::<u64>();
 
-#[derive(Debug)]
-enum BootSource {
-    Snapshot { path: PathBuf, event_num: u64 },
-    Checkpoint { path: PathBuf, event_num: u64 },
-    Fresh,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PmaSize {
     words: usize,
@@ -2650,18 +2643,11 @@ async fn select_boot_state<J: Jammer>(
                             let _ = std::fs::remove_file(&stale);
                         }
                     }
-                    let boot_source = BootSource::Snapshot {
-                        path: PathBuf::from(&snapshot.pma_path),
-                        event_num: snapshot.event_num,
-                    };
-                    match &boot_source {
-                        BootSource::Snapshot { path, event_num } => info!(
-                            "Boot source: snapshot path={} event_num={}",
-                            path.display(),
-                            event_num
-                        ),
-                        _ => unreachable!(),
-                    }
+                    info!(
+                        "Boot source: snapshot path={} event_num={}",
+                        Path::new(&snapshot.pma_path).display(),
+                        snapshot.event_num
+                    );
                     return Ok(BootSelection {
                         checkpoint: None,
                         pma_open_existing: true,
@@ -2740,22 +2726,13 @@ async fn select_boot_state<J: Jammer>(
             if replay_reaches_target(&replay_entries, summary.event_num, event_log_max)
                 || checkpoint_bootstraps_empty_event_log
             {
-                let boot_source = BootSource::Checkpoint {
-                    path: summary.path.clone(),
-                    event_num: summary.event_num,
-                };
-                match &boot_source {
-                    BootSource::Checkpoint { path, event_num } => {
-                        info!(
-                            "Boot source: checkpoint path={} event_num={} event_log_max={} empty_event_log_bootstrap={} checkpoint_cold_state=empty",
-                            path.display(),
-                            event_num,
-                            event_log_max,
-                            checkpoint_bootstraps_empty_event_log
-                        );
-                    }
-                    _ => unreachable!(),
-                }
+                info!(
+                    "Boot source: checkpoint path={} event_num={} event_log_max={} empty_event_log_bootstrap={} checkpoint_cold_state=empty",
+                    summary.path.display(),
+                    summary.event_num,
+                    event_log_max,
+                    checkpoint_bootstraps_empty_event_log
+                );
                 return Ok(BootSelection {
                     checkpoint: Some(checkpoint),
                     pma_open_existing: false,
@@ -2787,13 +2764,7 @@ async fn select_boot_state<J: Jammer>(
                 ))
             })?;
             if replay_reaches_target(&replay_entries, 0, event_log_max) {
-                let boot_source = BootSource::Fresh;
-                match boot_source {
-                    BootSource::Fresh => {
-                        info!("Boot source: fresh kernel state with event-log replay")
-                    }
-                    _ => unreachable!(),
-                }
+                info!("Boot source: fresh kernel state with event-log replay");
                 return Ok(BootSelection {
                     checkpoint: None,
                     pma_open_existing: false,
@@ -2807,11 +2778,7 @@ async fn select_boot_state<J: Jammer>(
         )));
     }
 
-    let boot_source = BootSource::Fresh;
-    match boot_source {
-        BootSource::Fresh => info!("Boot source: fresh kernel state"),
-        _ => unreachable!(),
-    }
+    info!("Boot source: fresh kernel state");
     Ok(BootSelection {
         checkpoint: None,
         pma_open_existing: false,

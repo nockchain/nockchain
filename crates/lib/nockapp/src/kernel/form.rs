@@ -3544,18 +3544,21 @@ mod tests {
     fn timed_poke_channels() -> (
         SerfThread<SaveableCheckpoint>,
         mpsc::Receiver<SerfAction<SaveableCheckpoint>>,
+        Arc<std::sync::atomic::AtomicIsize>,
     ) {
         let (action_sender, action_receiver) = mpsc::channel(1);
+        let dummy = dummy_serf();
+        let running_status = dummy.context.running_status.clone();
         let serf = SerfThread {
             handle: None,
             action_sender,
-            cancel_token: dummy_serf().cancel_token.clone(),
+            cancel_token: dummy.cancel_token.clone(),
             inhibit: Arc::new(AtomicBool::new(false)),
             snapshot_stop: Arc::new(AtomicBool::new(false)),
             event_number: Arc::new(AtomicU64::new(0)),
             pma_timing: None,
         };
-        (serf, action_receiver)
+        (serf, action_receiver, running_status)
     }
 
     async fn recv_timed_poke(
@@ -3579,7 +3582,8 @@ mod tests {
     async fn timed_poke_success_sends_receipt() {
         use crate::nockapp::wire::{SystemWire, Wire};
 
-        let (serf, mut actions) = timed_poke_channels();
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
         let poke = serf.poke_timeout(
             SystemWire.to_wire(),
             poke_request_increment(),
@@ -3595,6 +3599,11 @@ mod tests {
             receipt
                 .await
                 .expect("successful result should get a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "successful timed poke must not cancel the interpreter"
+            );
         };
         let (effects, ()) = tokio::join!(poke, worker);
         let effects = effects.unwrap();
@@ -3606,7 +3615,8 @@ mod tests {
     async fn timed_poke_enqueue_timeout_leaves_queue_intact() {
         use crate::nockapp::wire::{SystemWire, Wire};
 
-        let (serf, mut actions) = timed_poke_channels();
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
         let (result, mut earlier_reply) = oneshot::channel();
         assert!(serf
             .action_sender
@@ -3623,6 +3633,11 @@ mod tests {
                 )
                 .await;
             assert!(matches!(expired, Err(CrownError::Timeout)));
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "enqueue timeout must not cancel an earlier running request"
+            );
 
             let Ok(SerfAction::GetColdStateSlab { result }) = actions.try_recv() else {
                 panic!("the earlier request should still be queued");
@@ -3661,7 +3676,8 @@ mod tests {
     async fn timed_poke_receive_timeout_sends_receipt_and_allows_next_action() {
         use crate::nockapp::wire::{SystemWire, Wire};
 
-        let (serf, mut actions) = timed_poke_channels();
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
         let caller = async {
             // The empty queue accepts the poke immediately; only the reply has to wait.
             let result = serf
@@ -3680,6 +3696,11 @@ mod tests {
             receipt
                 .await
                 .expect("receive timeout should send a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                -1,
+                "receive timeout must cancel the interpreter before releasing the receipt"
+            );
             assert!(result.send(Ok(poke_request_increment())).is_err());
 
             let Some(SerfAction::GetColdStateSlab { result }) = actions.recv().await else {
@@ -3697,7 +3718,8 @@ mod tests {
     async fn timed_poke_closed_result_channel_sends_receipt() {
         use crate::nockapp::wire::{SystemWire, Wire};
 
-        let (serf, mut actions) = timed_poke_channels();
+        let (serf, mut actions, running_status) = timed_poke_channels();
+        running_status.store(1, Ordering::SeqCst);
         let poke = serf.poke_timeout(
             SystemWire.to_wire(),
             poke_request_increment(),
@@ -3709,6 +3731,11 @@ mod tests {
             receipt
                 .await
                 .expect("closed result channel should get a receipt");
+            assert_eq!(
+                running_status.load(Ordering::SeqCst),
+                1,
+                "closed result channel must not cancel the interpreter"
+            );
         };
         let (result, ()) = tokio::join!(poke, worker);
         let (sender, receiver) = oneshot::channel::<()>();
@@ -3726,7 +3753,7 @@ mod tests {
     async fn timed_poke_drop_after_dequeue_allows_next_action() {
         use crate::nockapp::wire::{SystemWire, Wire};
 
-        let (serf, mut actions) = timed_poke_channels();
+        let (serf, mut actions, _running_status) = timed_poke_channels();
         let (result, mut receipt) = {
             let poke = serf.poke_timeout(
                 SystemWire.to_wire(),
