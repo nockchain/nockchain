@@ -680,6 +680,29 @@ pub(crate) enum SerfAction<C> {
     },
 }
 
+struct PokeRequest<C> {
+    action: SerfAction<C>,
+    result_fut: oneshot::Receiver<Result<NounSlab>>,
+    result_ack_sender: oneshot::Sender<()>,
+}
+
+impl<C> PokeRequest<C> {
+    fn new(wire: WireRepr, cause: NounSlab) -> Self {
+        let (result, result_fut) = oneshot::channel();
+        let (result_ack_sender, result_ack) = oneshot::channel();
+        Self {
+            action: SerfAction::Poke {
+                wire,
+                cause,
+                result,
+                result_ack,
+            },
+            result_fut,
+            result_ack_sender,
+        }
+    }
+}
+
 pub struct SerfThread<C> {
     handle: Option<std::thread::JoinHandle<()>>,
     action_sender: mpsc::Sender<SerfAction<C>>,
@@ -1012,18 +1035,14 @@ impl<C> SerfThread<C> {
 
     // We are very carefully ensuring that the future does not contain the &self reference, to allow spawning a task without lifetime issues
     pub fn poke(&self, wire: WireRepr, cause: NounSlab) -> impl Future<Output = Result<NounSlab>> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
         let action_sender = self.action_sender.clone();
         async move {
-            action_sender
-                .send(SerfAction::Poke {
-                    wire,
-                    cause,
-                    result,
-                    result_ack,
-                })
-                .await?;
+            action_sender.send(action).await?;
             let res = result_fut.await?;
             let _ = result_ack_sender.send(());
             res
@@ -1036,23 +1055,18 @@ impl<C> SerfThread<C> {
         cause: NounSlab,
         timeout: Duration,
     ) -> impl Future<Output = Result<NounSlab>> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
         let action_sender = self.action_sender.clone();
         let cancel = self.cancel_token.clone();
         async move {
             let deadline = tokio::time::Instant::now() + timeout;
-            tokio::time::timeout_at(
-                deadline,
-                action_sender.send(SerfAction::Poke {
-                    wire,
-                    cause,
-                    result,
-                    result_ack,
-                }),
-            )
-            .await
-            .map_err(|_| CrownError::Timeout)??;
+            tokio::time::timeout_at(deadline, action_sender.send(action))
+                .await
+                .map_err(|_| CrownError::Timeout)??;
 
             let cancel_for_task = cancel.clone();
             let cancel_task = tokio::spawn(async move {
@@ -1064,33 +1078,26 @@ impl<C> SerfThread<C> {
             cancel_task.abort();
             let _ = cancel_task.await;
 
-            match result {
-                Ok(Ok(res)) => {
-                    let _ = result_ack_sender.send(());
-                    res
-                }
-                Ok(Err(err)) => {
-                    let _ = result_ack_sender.send(());
-                    Err(err.into())
-                }
+            let result = match result {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => Err(err.into()),
                 Err(_) => {
                     cancel.cancel();
-                    let _ = result_ack_sender.send(());
                     Err(CrownError::Timeout)
                 }
-            }
+            };
+            let _ = result_ack_sender.send(());
+            result
         }
     }
 
     pub(crate) fn poke_sync(&self, wire: WireRepr, cause: NounSlab) -> Result<NounSlab> {
-        let (result, result_fut) = oneshot::channel();
-        let (result_ack_sender, result_ack) = oneshot::channel();
-        self.action_sender.blocking_send(SerfAction::Poke {
-            wire,
-            cause,
-            result,
-            result_ack,
-        })?;
+        let PokeRequest {
+            action,
+            result_fut,
+            result_ack_sender,
+        } = PokeRequest::new(wire, cause);
+        self.action_sender.blocking_send(action)?;
         let res = result_fut.blocking_recv()?;
         let _ = result_ack_sender.send(());
         res
@@ -3758,6 +3765,80 @@ mod tests {
         .await
         .expect("the request after the abandoned poke should complete");
         state.expect("the cold state request should succeed");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn poke_request_dropped_unpolled_does_not_commit() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let mut serf = SerfThread::<SaveableCheckpoint>::new(
+            load_jam_bytes("test-ker.jam"),
+            None,
+            vec![],
+            NOCK_STACK_SIZE_TINY,
+            None,
+            vec![],
+            TraceOpts::default(),
+        )
+        .await
+        .unwrap();
+
+        drop(serf.poke(SystemWire.to_wire(), poke_request_increment()));
+        let state = tokio::time::timeout(POKE_REQUEST_WAIT, serf.export())
+            .await
+            .expect("the export queued after the drop should complete")
+            .unwrap();
+        assert_eq!(state.event_num, 0);
+        serf.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn poke_request_timed_result_error_allows_next_poke() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        let tmp = TempDir::new().unwrap();
+        let mut serf = SerfThread::<SaveableCheckpoint>::new_with_event_log(
+            load_jam_bytes("test-ker.jam"),
+            None,
+            vec![],
+            NOCK_STACK_SIZE_TINY,
+            None,
+            Some(EventLogConfig {
+                path: tmp.path().join("events.db"),
+                rotating_retention: false,
+            }),
+            vec![],
+            TraceOpts::default(),
+        )
+        .await
+        .unwrap();
+
+        // Event log metadata rejects versions that cannot fit in its signed column.
+        let mut wire = SystemWire.to_wire();
+        wire.version = !0;
+        let expected = CrownError::from(i64::try_from(wire.version).unwrap_err());
+        let err = serf
+            .poke_timeout(wire, poke_request_increment(), POKE_REQUEST_WAIT)
+            .await
+            .expect_err("the timed poke should return the Serf error");
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected)
+        );
+        assert_eq!(err.to_string(), expected.to_string());
+        assert_eq!(serf.event_number.load(Ordering::SeqCst), 0);
+
+        tokio::time::timeout(
+            POKE_REQUEST_WAIT,
+            serf.poke(SystemWire.to_wire(), poke_request_increment()),
+        )
+        .await
+        .expect("the next poke should complete after a result error")
+        .unwrap();
+        assert_eq!(serf.event_number.load(Ordering::SeqCst), 1);
+        serf.stop().await.unwrap();
     }
 
     fn dummy_serf() -> Serf {

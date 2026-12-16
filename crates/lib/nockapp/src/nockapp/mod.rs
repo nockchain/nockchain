@@ -836,6 +836,33 @@ mod native_poke_tests {
     }
 
     #[tokio::test]
+    async fn failed_poke_with_lost_ack_consumes_result_without_observing_or_broadcasting() {
+        let (broadcast, mut effects_receiver) = broadcast::channel(8);
+        let (ack, receiver) = oneshot::channel();
+        drop(receiver);
+        let mut result_produced = false;
+
+        complete_poke(
+            async {
+                result_produced = true;
+                Err(crate::CrownError::InvalidKernelInput)
+            },
+            ack,
+            Arc::new(broadcast),
+            Some(NativePokeObserver::new(clock, |_, _, _| {
+                panic!("lost acknowledgement must not be observed")
+            })),
+        )
+        .await;
+
+        assert!(result_produced, "lost ack must not skip the poke result");
+        assert!(matches!(
+            effects_receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
     async fn cancelled_round_trip_never_calls_completion_observer() {
         let (broadcast, _effects_receiver) = broadcast::channel(8);
         let (ack, mut receiver) = oneshot::channel();
