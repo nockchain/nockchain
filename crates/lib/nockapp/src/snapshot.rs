@@ -2125,6 +2125,163 @@ mod tests {
         }
     }
 
+    fn assert_retention_replay(log: &mut EventLog, floor: u64, tip: u64, active_id: i64) {
+        assert_eq!(log.active_snapshot_id().unwrap(), Some(active_id));
+        assert_eq!(log.replay_floor().unwrap(), floor);
+        let replay: Vec<_> = log
+            .replay_events_after(floor)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.event_num, row.job_jam))
+            .collect();
+        let expected: Vec<_> = (floor + 1..=tip)
+            .map(|n| (n, rotation_entry(n).job_jam))
+            .collect();
+        assert_eq!(replay, expected);
+
+        // These isolated fixtures should contain only the suffix, even on disk.
+        let conn = rusqlite::Connection::open_with_flags(
+            log.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open fixture event log read-only");
+        let mut stmt = conn
+            .prepare("SELECT event_num, job_jam FROM events ORDER BY event_num ASC")
+            .expect("prepare persisted fixture event query");
+        let persisted: Vec<(u64, Vec<u8>)> = stmt
+            .query_map([], |row| {
+                let event: i64 = row.get(0)?;
+                Ok((
+                    u64::try_from(event).expect("nonnegative event number"),
+                    row.get(1)?,
+                ))
+            })
+            .expect("query persisted fixture events")
+            .collect::<rusqlite::Result<_>>()
+            .expect("read persisted fixture events");
+        assert_eq!(
+            persisted, expected,
+            "persisted fixture events at floor {floor}"
+        );
+    }
+
+    fn assert_retention_after_append_and_reopen(
+        mut log: EventLog,
+        floor: u64,
+        tip: u64,
+        active_id: i64,
+    ) {
+        log.append_event(&rotation_entry(tip)).unwrap();
+        assert_retention_replay(&mut log, floor, tip, active_id);
+        let config = EventLogConfig {
+            path: log.path().to_owned(),
+            rotating_retention: true,
+        };
+        drop(log);
+        let mut log = EventLog::open(config).unwrap();
+        assert_retention_replay(&mut log, floor, tip, active_id);
+        log.append_event(&rotation_entry(tip + 1)).unwrap();
+        assert_retention_replay(&mut log, floor, tip + 1, active_id);
+    }
+
+    #[test]
+    fn retention_recheck_publication_cancels_pruning_even_if_retirement_fails() {
+        for publish_newer in [false, true] {
+            let mut fixture = RotationFixture::new();
+            for n in 1..=12 {
+                fixture.log.append_event(&rotation_entry(n)).unwrap();
+                if n == 8 || n == 10 {
+                    assert!(fixture.rotate(n).created());
+                }
+            }
+            fixture.retention.finish(&mut fixture.log, 12).unwrap();
+            let pair = fixture.log.ready_rotating_snapshots().unwrap();
+            assert_retention_replay(&mut fixture.log, 4, 12, pair[0].snapshot_id);
+
+            let (floor, active_id) = if publish_newer {
+                // remove_file fails on a directory, after the new row is published.
+                let oldest = Path::new(&pair[1].pma_path);
+                let saved = fixture.sandbox.path().join("saved-older.pma");
+                fs::rename(oldest, &saved).unwrap();
+                fs::create_dir(oldest).unwrap();
+                assert!(matches!(
+                    fixture.rotate(12),
+                    RotatingSnapshotBuildStatus::CreatedWithCleanupError(SnapshotBuildError::Io(_))
+                ));
+                fs::remove_dir(oldest).unwrap();
+                fs::rename(&saved, oldest).unwrap();
+                assert!(!fixture.retention.pending());
+                let ready = fixture.log.ready_rotating_snapshots().unwrap();
+                assert_eq!(ready.len(), 3);
+                assert_eq!(ready[0].event_num, 12);
+                assert_eq!(&ready[1..], pair.as_slice());
+                assert_retention_replay(&mut fixture.log, 4, 12, ready[0].snapshot_id);
+                (4, ready[0].snapshot_id)
+            } else {
+                // With no new publication, the next append must drain the backlog.
+                (8, pair[0].snapshot_id)
+            };
+            assert_retention_after_append_and_reopen(fixture.log, floor, 13, active_id);
+        }
+    }
+
+    #[test]
+    fn retention_recheck_final_file_veto_is_distinct_from_io_error() {
+        enum FileState {
+            Unchanged,
+            Replaced,
+            Missing,
+        }
+
+        for state in [FileState::Unchanged, FileState::Replaced, FileState::Missing] {
+            let mut fixture = RotationFixture::new();
+            let release = fixture.hold_pair();
+            let pair = fixture.log.ready_rotating_snapshots().unwrap();
+            let active_id = pair[0].snapshot_id;
+            let older = Path::new(&pair[1].pma_path);
+            fixture.log.append_event(&rotation_entry(3)).unwrap();
+            assert_retention_replay(&mut fixture.log, 0, 3, active_id);
+
+            // Full verification has succeeded; the commit must check the paths again.
+            match state {
+                FileState::Unchanged => (),
+                FileState::Replaced => {
+                    let saved = fixture.sandbox.path().join("verified-older.pma");
+                    fs::rename(older, &saved).unwrap();
+                    fs::copy(&saved, older).unwrap();
+                }
+                FileState::Missing => fs::remove_file(older).unwrap(),
+            }
+            release.send(()).unwrap();
+            let result = fixture.retention.finish(&mut fixture.log, 3);
+            assert!(!fixture.retention.pending());
+            let floor = match state {
+                FileState::Unchanged => {
+                    result.unwrap();
+                    1
+                }
+                FileState::Replaced => {
+                    result.expect("file identity mismatch is a veto, not an I/O error");
+                    0
+                }
+                FileState::Missing => {
+                    match result {
+                        Err(SnapshotBuildError::EventLog(EventLogError::Io(err)))
+                        | Err(SnapshotBuildError::Io(err)) => {
+                            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                        }
+                        other => {
+                            panic!("expected an I/O error from the file recheck, got {other:?}")
+                        }
+                    }
+                    0
+                }
+            };
+            assert_retention_replay(&mut fixture.log, floor, 3, active_id);
+            assert_retention_after_append_and_reopen(fixture.log, floor, 4, active_id);
+        }
+    }
+
     #[test]
     fn shutdown_cancels_and_joins_an_active_verifier() {
         use std::sync::mpsc::channel;

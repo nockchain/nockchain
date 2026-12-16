@@ -47,7 +47,6 @@ const WORD_BYTES: usize = std::mem::size_of::<u64>();
 
 #[derive(Debug)]
 enum BootSource {
-    Pma { path: PathBuf, event_num: u64 },
     Snapshot { path: PathBuf, event_num: u64 },
     Checkpoint { path: PathBuf, event_num: u64 },
     Fresh,
@@ -390,10 +389,10 @@ pub(super) mod tests {
 
     use super::{
         default_boot_cli, default_pma_initial_words, export_kernel_state, parse_optional_u64,
-        parse_pma_size, select_boot_state, setup_, BootEventLogPolicy, BootSelection, SetupResult,
-        DEFAULT_GC_INTERVAL_SECS,
+        parse_pma_size, replay_reaches_target, select_boot_state, setup_, BootEventLogPolicy,
+        BootSelection, SetupResult, DEFAULT_GC_INTERVAL_SECS,
     };
-    use crate::event_log::{EventLog, EventLogConfig};
+    use crate::event_log::{EventLog, EventLogConfig, EventLogError};
     use crate::metrics::NockAppMetrics;
     use crate::nockapp::wire::{wire_to_noun, SystemWire, Wire};
     use crate::noun::slab::{slab_equality, NockJammer, NounSlab};
@@ -836,6 +835,71 @@ INSERT INTO events (
             ),
         )
         .expect("insert event job");
+    }
+
+    fn open_replay_test_log(data_dir: &Path, event_nums: &[u64]) -> EventLog {
+        let log = EventLog::open(EventLogConfig {
+            path: data_dir.join("event-log.sqlite3"),
+            rotating_retention: false,
+        })
+        .expect("open event log");
+        for &event_num in event_nums {
+            insert_event_job_for_test(data_dir, event_num, logged_poke_job_jam(event_num, 0));
+        }
+        log
+    }
+
+    #[test]
+    fn replay_suffix_complete() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut log = open_replay_test_log(temp.path(), &[5, 6]);
+        let entries = log.replay_events_after(4).expect("read contiguous suffix");
+        assert!(replay_reaches_target(&entries, 4, 6));
+    }
+
+    #[test]
+    fn replay_suffix_empty() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut log = open_replay_test_log(temp.path(), &[]);
+        for (anchor, reaches_target) in [(6, true), (4, false), (7, false)] {
+            let entries = log.replay_events_after(anchor).expect("read empty suffix");
+            assert!(entries.is_empty());
+            assert_eq!(
+                replay_reaches_target(&entries, anchor, 6),
+                reaches_target,
+                "empty suffix from anchor {anchor} to target 6"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_suffix_short() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut log = open_replay_test_log(temp.path(), &[5]);
+        let entries = log.replay_events_after(4).expect("read contiguous suffix");
+        assert!(!replay_reaches_target(&entries, 4, 6));
+    }
+
+    #[test]
+    fn replay_suffix_excess() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut log = open_replay_test_log(temp.path(), &[5, 6, 7]);
+        let entries = log.replay_events_after(4).expect("read contiguous suffix");
+        assert!(!replay_reaches_target(&entries, 4, 6));
+    }
+
+    #[test]
+    fn replay_suffix_gap() {
+        for (event_nums, missing, next) in [(&[6][..], 5, 6), (&[5, 7][..], 6, 7)] {
+            let temp = TempDir::new().expect("tempdir");
+            let mut log = open_replay_test_log(temp.path(), event_nums);
+            let err = log.replay_events_after(4).expect_err("reject sequence gap");
+            assert!(
+                matches!(err, EventLogError::EventSequenceGap { expected, found }
+                    if expected == missing && found == next),
+                "unexpected error for {event_nums:?}: {err:?}"
+            );
+        }
     }
 
     fn rewrite_snapshot_manifest_ker_hash(manifest_path: &Path, ker_hash: [u8; 32]) {
@@ -1515,10 +1579,47 @@ INSERT INTO events (
         assert_eq!(max_event_num_for_test(&data_dir), Some(2));
         restore_runtime_pma_files(&data_dir, &event_1_pma_backup);
 
+        let pma_path_0 = pma_dir.join("0.pma");
+        let pma_path_1 = pma_dir.join("1.pma");
+        let jam = load_test_jam_bytes();
+        let status = super::inspect_existing_pma(&pma_path_0, &pma_path_1, &jam);
+        assert!(
+            matches!(status, super::ExistingPmaStatus::Valid { event_num: 1, .. }),
+            "expected valid lagging PMA, got {status:?}"
+        );
+
         let mut third = setup_test_app(&data_dir).await;
         assert_counter_state(&mut third, 2).await;
         stop_app(&mut third).await;
         drop(third);
+
+        // Selection can replace the runtime PMA, so restore the lagging slab again after boot.
+        restore_runtime_pma_files(&data_dir, &event_1_pma_backup);
+        let selection = select_boot_state::<NockJammer>(
+            &data_dir.join("checkpoints"),
+            &jam,
+            &data_dir.join("event-log.sqlite3"),
+            &pma_path_0,
+            &pma_path_1,
+            Arc::new(NockAppMetrics::default()),
+            BootEventLogPolicy {
+                preexisting: true,
+                allow_empty_bootstrap: false,
+            },
+        )
+        .await
+        .expect("select boot state with lagging PMA");
+        assert!(selection.pma_open_existing);
+        let manifest = selection.snapshot_manifest.expect("select snapshot anchor");
+        assert_eq!(manifest.event_num, 0);
+        assert_eq!(
+            selection
+                .replay_jobs
+                .iter()
+                .map(|job| job.event_num)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1549,6 +1650,88 @@ INSERT INTO events (
         assert_counter_state(&mut third, 2).await;
         stop_app(&mut third).await;
         drop(third);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn checkpoint_reopen_replays_pruned_suffix_after_pma_loss() {
+        let temp = TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("checkpoint-reopen");
+        let checkpoint_path = data_dir.join("checkpoints/0.chkjam");
+        let event_log_path = data_dir.join("event-log.sqlite3");
+        let pma_dir = data_dir.join("pma");
+        let logged_events = || {
+            let conn = Connection::open(&event_log_path).expect("open event log sqlite");
+            let mut stmt = conn
+                .prepare("SELECT event_num FROM events ORDER BY event_num")
+                .expect("prepare event query");
+            let rows = stmt
+                .query_map([], |row| row.get::<_, i64>(0))
+                .expect("query event numbers");
+            rows.collect::<Result<Vec<_>, _>>()
+                .expect("read event numbers")
+        };
+
+        let mut first = setup_test_app(&data_dir).await;
+        poke_inc(&first).await;
+        assert_counter_state(&mut first, 1).await;
+        write_checkpoint_bootstrap_fixture(&first, &data_dir).await;
+        stop_app(&mut first).await;
+        drop(first);
+
+        let mut second = setup_test_app(&data_dir).await;
+        assert_counter_state(&mut second, 1).await;
+        poke_inc(&second).await;
+        assert_counter_state(&mut second, 2).await;
+        poke_inc(&second).await;
+        assert_counter_state(&mut second, 3).await;
+        stop_app(&mut second).await;
+        drop(second);
+        assert_eq!(logged_events(), [1, 2, 3]);
+        assert!(pma_dir.join("0.pma").is_file() || pma_dir.join("1.pma").is_file());
+
+        // Leave the checkpoint as the only anchor for the retained suffix.
+        clear_ready_snapshots_for_test(&data_dir);
+        fs::remove_dir_all(&pma_dir).expect("remove runtime PMAs and snapshot files");
+        prune_first_fixture_event(&event_log_path);
+        assert_eq!(logged_events(), [2, 3]);
+
+        let withheld_checkpoint = temp.path().join("withheld.chkjam");
+        fs::rename(&checkpoint_path, &withheld_checkpoint).expect("withhold only checkpoint");
+        let err = match try_setup_test_app(&data_dir, None).await {
+            Ok(mut app) => {
+                stop_app(&mut app).await;
+                panic!("reopened without a checkpoint or complete event log")
+            }
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("event log continuity check failed from fresh boot event_num=0")
+                && err.contains("expected event_num 1, found 2"),
+            "unexpected error without checkpoint: {err}"
+        );
+        assert_eq!(logged_events(), [2, 3]);
+
+        let pma_status = super::inspect_existing_pma(
+            &pma_dir.join("0.pma"),
+            &pma_dir.join("1.pma"),
+            &load_test_jam_bytes(),
+        );
+        assert!(
+            !matches!(pma_status, super::ExistingPmaStatus::Valid { .. }),
+            "unexpected runtime PMA before checkpoint restore: {pma_status:?}"
+        );
+        assert_eq!(ready_snapshot_count(&data_dir), 0);
+
+        fs::rename(&withheld_checkpoint, &checkpoint_path).expect("restore event-1 checkpoint");
+        let mut third = setup_test_app(&data_dir).await;
+        assert_counter_state(&mut third, 3).await;
+        assert_eq!(logged_events(), [2, 3]);
+        poke_inc(&third).await;
+        assert_counter_state(&mut third, 4).await;
+        stop_app(&mut third).await;
+        drop(third);
+        assert_eq!(logged_events(), [2, 3, 4]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1831,43 +2014,30 @@ INSERT INTO events (
         let temp = TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("rotating-snapshot-retention");
 
-        let mut first = setup_test_app(&data_dir).await;
-        poke_inc(&first).await;
-        wait_for_serf_idle(&first).await;
-        stop_app(&mut first).await;
-        drop(first);
-        set_event_processing_duration_for_test(&data_dir, 1, Duration::from_secs(1));
-        clear_pma_files(&data_dir);
+        let interval_secs = 1;
+        for odd_event in [1, 3, 5] {
+            // Odd pokes cannot rotate, and the persisted budget makes the next even
+            // poke eligible regardless of how long either poke takes.
+            let mut unarmed = setup_test_app(&data_dir).await;
+            poke_inc(&unarmed).await;
+            wait_for_serf_idle(&unarmed).await;
+            stop_app(&mut unarmed).await;
+            drop(unarmed);
+            set_event_processing_duration_for_test(
+                &data_dir,
+                odd_event,
+                Duration::from_secs(interval_secs),
+            );
+            clear_pma_files(&data_dir);
 
-        let mut second = try_setup_test_app(&data_dir, Some(1))
-            .await
-            .expect("setup rotating snapshot retention app");
-        poke_inc(&second).await;
-        poke_inc(&second).await;
-        wait_for_serf_idle(&second).await;
-        stop_app(&mut second).await;
-        drop(second);
-        set_event_processing_duration_for_test(&data_dir, 3, Duration::from_secs(1));
-        clear_pma_files(&data_dir);
-
-        let mut third = try_setup_test_app(&data_dir, Some(1))
-            .await
-            .expect("setup rotating snapshot retention app after event 3");
-        poke_inc(&third).await;
-        poke_inc(&third).await;
-        wait_for_serf_idle(&third).await;
-        stop_app(&mut third).await;
-        drop(third);
-        set_event_processing_duration_for_test(&data_dir, 5, Duration::from_secs(1));
-        clear_pma_files(&data_dir);
-
-        let mut fourth = try_setup_test_app(&data_dir, Some(1))
-            .await
-            .expect("setup rotating snapshot retention app after event 5");
-        poke_inc(&fourth).await;
-        wait_for_serf_idle(&fourth).await;
-        stop_app(&mut fourth).await;
-        drop(fourth);
+            let mut armed = try_setup_test_app(&data_dir, Some(interval_secs))
+                .await
+                .expect("setup rotating snapshot retention app");
+            poke_inc(&armed).await;
+            wait_for_serf_idle(&armed).await;
+            stop_app(&mut armed).await;
+            drop(armed);
+        }
 
         let rotating = ready_rotating_snapshots(&data_dir);
         assert_eq!(rotating.len(), 2);
@@ -2021,6 +2191,80 @@ INSERT INTO events (
         assert_eq!(fourth.kernel.serf.event_number.load(Ordering::SeqCst), 4);
         stop_app(&mut fourth).await;
         drop(fourth);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn snapshot_transition_missing_image() {
+        use crate::event_log::{EventLog, EventLogConfig};
+
+        let temp = TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("missing-active-snapshot");
+        let mut app = setup_test_app(&data_dir).await;
+        poke_inc(&app).await;
+        for last_event in [1, 3] {
+            wait_for_serf_idle(&app).await;
+            stop_app(&mut app).await;
+            drop(app);
+            set_event_processing_duration_for_test(&data_dir, last_event, Duration::from_secs(1));
+            clear_pma_files(&data_dir);
+            app = try_setup_test_app(&data_dir, Some(1))
+                .await
+                .expect("setup app with rotation");
+            poke_inc(&app).await;
+            if last_event == 1 {
+                poke_inc(&app).await;
+            }
+        }
+        wait_for_serf_idle(&app).await;
+        stop_app(&mut app).await;
+        drop(app);
+
+        let rotating = ready_rotating_snapshots(&data_dir);
+        let [lost, anchor] = rotating.as_slice() else {
+            panic!("expected two ready rotations, got {rotating:?}");
+        };
+        assert_eq!((lost.3, anchor.3), (4, 2));
+        assert_eq!(active_snapshot_id_for_test(&data_dir), Some(lost.0));
+        let path = data_dir.join("event-log.sqlite3");
+        let mut log = EventLog::open(EventLogConfig {
+            path: path.clone(),
+            rotating_retention: true,
+        })
+        .expect("open event log");
+        crate::snapshot::verify_rotation_pair_for_test(&mut log, 4).expect("verify rotations");
+        assert_eq!(log.replay_floor().unwrap(), 2);
+
+        let fault = Connection::open(&path).expect("open fault connection");
+        fault
+            .execute_batch(
+                "CREATE TRIGGER abort_retirement BEFORE UPDATE ON meta
+                 WHEN OLD.key = 'active_snapshot_id'
+                 BEGIN SELECT RAISE(ABORT, 'abort retirement pointer write'); END;",
+            )
+            .unwrap();
+        // Retirement unlinks the image and manifest before updating the catalog.
+        fs::remove_file(&lost.1).expect("remove snapshot image");
+        fs::remove_file(&lost.2).expect("remove snapshot manifest");
+        let err = log.retire_snapshot(lost.0).expect_err("abort retirement");
+        assert!(err.to_string().contains("abort retirement pointer write"));
+        drop(log);
+        assert_eq!(snapshot_state_for_test(&data_dir, lost.0), "ready");
+        assert_eq!(active_snapshot_id_for_test(&data_dir), Some(lost.0));
+        assert!(!Path::new(&lost.1).exists());
+        assert!(!Path::new(&lost.2).exists());
+        fault
+            .execute_batch("DROP TRIGGER abort_retirement")
+            .unwrap();
+        drop(fault);
+
+        clear_pma_files(&data_dir);
+        fs::remove_dir_all(data_dir.join("checkpoints")).expect("remove checkpoint inputs");
+        let mut recovered = setup_test_app(&data_dir).await;
+        assert_counter_state(&mut recovered, 4).await;
+        assert_eq!(snapshot_state_for_test(&data_dir, lost.0), "failed");
+        assert_eq!(active_snapshot_id_for_test(&data_dir), Some(anchor.0));
+        stop_app(&mut recovered).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2192,6 +2436,11 @@ fn order_snapshot_candidates(
     ready_snapshots
 }
 
+// The log reader has already checked that the entries are contiguous from the anchor.
+fn replay_reaches_target(entries: &[ReplayLogEntry], anchor: u64, target: u64) -> bool {
+    entries.last().map_or(anchor, |entry| entry.event_num) == target
+}
+
 async fn select_boot_state<J: Jammer>(
     jams_dir: &Path,
     kernel_bytes: &[u8],
@@ -2285,20 +2534,11 @@ async fn select_boot_state<J: Jammer>(
                     event_num
                 )));
             }
-            let boot_source = BootSource::Pma {
-                path: path.clone(),
-                event_num: *event_num,
-            };
-            match &boot_source {
-                BootSource::Pma { path, event_num } => {
-                    info!(
-                        "Boot source: PMA path={} event_num={} event_log_max=0 empty_event_log_bootstrap=true",
-                        path.display(),
-                        event_num
-                    );
-                }
-                _ => unreachable!(),
-            }
+            info!(
+                "Boot source: PMA path={} event_num={} event_log_max=0 empty_event_log_bootstrap=true",
+                path.display(),
+                event_num
+            );
             return Ok(BootSelection {
                 checkpoint: None,
                 pma_open_existing: true,
@@ -2308,20 +2548,11 @@ async fn select_boot_state<J: Jammer>(
         }
         match event_num.cmp(&event_log_max) {
             std::cmp::Ordering::Equal => {
-                let boot_source = BootSource::Pma {
-                    path: path.clone(),
-                    event_num: *event_num,
-                };
-                match &boot_source {
-                    BootSource::Pma { path, event_num } => {
-                        info!(
-                            "Boot source: PMA path={} event_num={}",
-                            path.display(),
-                            event_num
-                        );
-                    }
-                    _ => unreachable!(),
-                }
+                info!(
+                    "Boot source: PMA path={} event_num={}",
+                    path.display(),
+                    event_num
+                );
                 return Ok(BootSelection {
                     checkpoint: None,
                     pma_open_existing: true,
@@ -2391,12 +2622,7 @@ async fn select_boot_state<J: Jammer>(
                     snapshot.pma_path, snapshot.event_num
                 ))
                     })?;
-            let replay_reaches_event_log_max = replay_entries
-                .last()
-                .map(|entry| entry.event_num)
-                .unwrap_or(snapshot.event_num)
-                == event_log_max;
-            if !replay_reaches_event_log_max {
+            if !replay_reaches_target(&replay_entries, snapshot.event_num, event_log_max) {
                 warn!(
                     "Snapshot {} event_num={} does not replay to event log max {}; marking failed",
                     snapshot.pma_path, snapshot.event_num, event_log_max
@@ -2511,13 +2737,9 @@ async fn select_boot_state<J: Jammer>(
             } else {
                 Vec::new()
             };
-            let replay_reaches_event_log_max = replay_entries
-                .last()
-                .map(|entry| entry.event_num)
-                .unwrap_or(summary.event_num)
-                == event_log_max
-                || checkpoint_bootstraps_empty_event_log;
-            if replay_reaches_event_log_max {
+            if replay_reaches_target(&replay_entries, summary.event_num, event_log_max)
+                || checkpoint_bootstraps_empty_event_log
+            {
                 let boot_source = BootSource::Checkpoint {
                     path: summary.path.clone(),
                     event_num: summary.event_num,
@@ -2564,12 +2786,7 @@ async fn select_boot_state<J: Jammer>(
                     "event log continuity check failed from fresh boot event_num=0: {err}"
                 ))
             })?;
-            let replay_reaches_event_log_max = replay_entries
-                .last()
-                .map(|entry| entry.event_num)
-                .unwrap_or(0)
-                == event_log_max;
-            if replay_reaches_event_log_max {
+            if replay_reaches_target(&replay_entries, 0, event_log_max) {
                 let boot_source = BootSource::Fresh;
                 match boot_source {
                     BootSource::Fresh => {
