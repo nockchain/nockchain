@@ -25,6 +25,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 #[cfg(test)]
@@ -45,7 +46,7 @@ use nockapp::{
     NockApp, NockAppError,
 };
 use nockapp_grpc::pb::common::v1::Base58Hash as PbBase58Hash;
-use nockapp_grpc::pb::public::v2::transaction_accepted_response;
+use nockapp_grpc::pb::public::v2::{transaction_accepted_response, TransactionAcceptedResponse};
 use nockapp_grpc::{private_nockapp, public_nockchain};
 use nockchain_types::common::{Hash, SchnorrPubkey, TimelockRangeAbsolute, TimelockRangeRelative};
 use nockchain_types::tx_engine::common::Name;
@@ -2126,100 +2127,159 @@ async fn run_tx_status(
         })?;
 
     const POLL_INTERVAL_SECS: u64 = 5;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let skin = MadSkin::default_dark();
 
     loop {
-        let (markdown, confirmed) = fetch_tx_status_markdown(&mut client, tx_id).await?;
-
-        if confirmed || !wait {
-            println!("{}", skin.term_text(&markdown));
-            return Ok(());
+        // Fetch even after sleeping past the deadline: inclusion or a lookup error takes precedence.
+        let observation = fetch_tx_status(&mut client, tx_id).await?;
+        let poll = tx_status_poll(&observation, wait, deadline, Instant::now());
+        if poll == TxStatusPoll::Retry {
+            info!(
+                "tx-status: {} not yet confirmed, polling again in {}s...",
+                tx_id, POLL_INTERVAL_SECS
+            );
+            tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
+            continue;
         }
 
-        // --wait and still pending/unknown: report progress, then poll again
-        // until confirmed or the deadline passes.
-        if std::time::Instant::now() >= deadline {
-            println!("{}", skin.term_text(&markdown));
-            return Err(NockAppError::OtherError(format!(
+        let markdown = format_tx_status_markdown(tx_id, &observation);
+        println!("{}", skin.term_text(&markdown));
+        return if poll == TxStatusPoll::TimedOut {
+            Err(NockAppError::OtherError(format!(
                 "tx-status: {} did not confirm within {}s",
                 tx_id, timeout_secs
-            )));
-        }
-        info!(
-            "tx-status: {} not yet confirmed, polling again in {}s...",
-            tx_id, POLL_INTERVAL_SECS
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(POLL_INTERVAL_SECS)).await;
+            )))
+        } else {
+            Ok(())
+        };
     }
 }
 
-/// Fetches a transaction's lifecycle status as a rendered markdown block.
-/// Returns `(markdown, is_confirmed)` so callers can poll on the boolean.
-async fn fetch_tx_status_markdown(
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum TxStatusObservation {
+    Included {
+        height: u64,
+        block_id: Hash,
+        tip: Option<u64>,
+    },
+    Pending,
+    Unknown,
+    MempoolUnavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TxStatusPoll {
+    Complete,
+    TimedOut,
+    Retry,
+}
+
+fn tx_status_poll(
+    observation: &TxStatusObservation,
+    wait: bool,
+    deadline: Instant,
+    now: Instant,
+) -> TxStatusPoll {
+    if !wait || matches!(observation, TxStatusObservation::Included { .. }) {
+        TxStatusPoll::Complete
+    } else if now >= deadline {
+        TxStatusPoll::TimedOut
+    } else {
+        TxStatusPoll::Retry
+    }
+}
+
+async fn fetch_tx_status(
     client: &mut public_nockchain::PublicNockchainGrpcClient,
     tx_id: &str,
-) -> Result<(String, bool), NockAppError> {
+) -> Result<TxStatusObservation, NockAppError> {
     let tx_hash = PbBase58Hash {
         hash: tx_id.to_string(),
     };
-
-    // 1) Is it confirmed in a block? The explorer returns Some((height, block))
-    //    once the tx is mined, and None while it is pending or unknown.
     let block = client
         .get_transaction_block(tx_hash.clone())
         .await
-        .map_err(|err| {
-            NockAppError::OtherError(format!(
-                "tx-status: get_transaction_block failed for {}: {}",
-                tx_id, err
-            ))
-        })?;
+        .map_err(|err| tx_status_block_lookup_error(tx_id, err))?;
 
     if let Some((height, block_id)) = block {
-        // Depth against the current tip; fall back to the inclusion height if
-        // the tip lookup fails so we still report a sensible >=1 confirmation.
-        let tip = client.explorer_heaviest_height().await.unwrap_or(height);
-        let confirmations = tip.saturating_sub(height).saturating_add(1);
-        let markdown = [
-            "## Transaction Status".to_string(),
-            format!("- tx id: `{}`", tx_id),
-            "- status: **confirmed** (mined into a block)".to_string(),
-            format!("- block height: {}", height),
-            format!("- block id: `{}`", block_id.to_base58()),
-            format!("- confirmations: {} (tip at height {})", confirmations, tip),
-        ]
-        .join("\n");
-        return Ok((markdown, true));
+        let tip = client.explorer_heaviest_height().await.ok();
+        return Ok(TxStatusObservation::Included {
+            height,
+            block_id,
+            tip,
+        });
     }
 
-    // Not in a block: distinguish "sitting in the mempool" from "the node has
-    // never heard of it" so the user knows whether to (re)broadcast.
-    let in_mempool = match client.transaction_accepted(tx_hash).await {
-        Ok(resp) => matches!(
-            resp.result,
-            Some(transaction_accepted_response::Result::Accepted(true))
+    let mempool = client.transaction_accepted(tx_hash).await.ok();
+    Ok(tx_status_from_mempool_lookup(mempool))
+}
+
+fn tx_status_block_lookup_error(tx_id: &str, err: impl std::fmt::Display) -> NockAppError {
+    NockAppError::OtherError(format!(
+        "tx-status: get_transaction_block failed for {}: {}",
+        tx_id, err
+    ))
+}
+
+fn tx_status_from_mempool_lookup(
+    response: Option<TransactionAcceptedResponse>,
+) -> TxStatusObservation {
+    match response {
+        Some(TransactionAcceptedResponse {
+            result: Some(transaction_accepted_response::Result::Accepted(true)),
+            ..
+        }) => TxStatusObservation::Pending,
+        Some(_) => TxStatusObservation::Unknown,
+        None => TxStatusObservation::MempoolUnavailable,
+    }
+}
+
+fn format_tx_status_markdown(tx_id: &str, observation: &TxStatusObservation) -> String {
+    let (status, next) = match observation {
+        TxStatusObservation::Included {
+            height,
+            block_id,
+            tip,
+        } => return format_confirmed_tx_status_markdown(tx_id, *height, &block_id.to_base58(), *tip),
+        TxStatusObservation::Pending => (
+            "- status: **pending** (in the node mempool, not yet mined)",
+            "- next: a miner must include it. If it has been pending a while, re-run `send-tx <file>` to re-broadcast (txs age out of network mempools).",
         ),
-        Err(_) => false,
+        TxStatusObservation::Unknown | TxStatusObservation::MempoolUnavailable => (
+            "- status: **unknown to node** (not in a block and not in the mempool)",
+            "- next: submit it with `send-tx <file>`.",
+        ),
     };
-    let markdown = if in_mempool {
-        [
-            "## Transaction Status".to_string(),
-            format!("- tx id: `{}`", tx_id),
-            "- status: **pending** (in the node mempool, not yet mined)".to_string(),
-            "- next: a miner must include it. If it has been pending a while, re-run `send-tx <file>` to re-broadcast (txs age out of network mempools).".to_string(),
-        ]
-        .join("\n")
-    } else {
-        [
-            "## Transaction Status".to_string(),
-            format!("- tx id: `{}`", tx_id),
-            "- status: **unknown to node** (not in a block and not in the mempool)".to_string(),
-            "- next: submit it with `send-tx <file>`.".to_string(),
-        ]
-        .join("\n")
+    format!(
+        "## Transaction Status\n- tx id: `{}`\n{}\n{}",
+        tx_id, status, next
+    )
+}
+
+fn format_confirmed_tx_status_markdown(
+    tx_id: &str,
+    height: u64,
+    block_id: &str,
+    tip: Option<u64>,
+) -> String {
+    let confirmations_line = match tip {
+        Some(tip) if tip >= height => {
+            let confirmations = (tip - height).saturating_add(1);
+            format!("- confirmations: {} (tip at height {})", confirmations, tip)
+        }
+        _ => "- confirmations: unavailable".to_string(),
     };
-    Ok((markdown, false))
+
+    [
+        "## Transaction Status".to_string(),
+        format!("- tx id: `{}`", tx_id),
+        "- status: **confirmed** (mined into a block)".to_string(),
+        format!("- block height: {}", height),
+        format!("- block id: `{}`", block_id),
+        confirmations_line,
+    ]
+    .join("\n")
 }
 
 /// Renders a compact markdown summary for transaction acceptance status.
