@@ -80,6 +80,9 @@ and transaction commands. Never commit `.env`, keys, or node state.
 - [Native Hoon compiler](docs/native-compiler/README.md), [parser](docs/native-parser/README.md), and [NockApp scaffolding](crates/tools/nockup/README.md).
 - [Dependency maintenance and build constraints](docs/dependencies.md).
 - [Project vision](docs/vision/nockchain-eli5.md), [ZK Compute Network](docs/vision/zk-compute-network-eli5.md), and [AI Compute Network](docs/vision/ai-compute-network-eli5.md). Proposed designs do not override active protocol rules.
+- [External documentation](https://docs.nockchain.org), [research](https://nockchain.org/research), and [roadmap](https://nockchain.org/roadmap).
+- Formal verification in Lean 4 ([overview](https://docs.nockchain.org/start-here/formal-verification); verifies specifications and research models, not the Rust/Hoon code in this repository): [`nockchain/nock-zkvm`](https://github.com/nockchain/nock-zkvm) (Open Proof Machine; alpha research release: unaudited, not zero-knowledge, not used by live mining), [`nockchain/lean-wallets`](https://github.com/nockchain/lean-wallets) (Cheetah Schnorr and proposed Sige PQ locks, classical proofs), and [`nockchain/pure-nock-lean`](https://github.com/nockchain/pure-nock-lean) (Pure Nock semantics).
+- [Security disclosure and bug bounty](https://nockchain.org/bug-bounty) (report vulnerabilities privately via [GitHub security advisories](https://github.com/nockchain/nockchain/security/advisories/new)).
 
 ## License
 
