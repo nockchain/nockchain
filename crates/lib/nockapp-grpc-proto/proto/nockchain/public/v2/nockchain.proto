@@ -350,8 +350,10 @@ message CoinbaseSplitV1Entry {
 }
 
 message PageMsg {
-  // Raw message bytes
+  // Legacy cord bytes: low 32 bits of each belt, little-endian, including padding.
   bytes raw = 1;
-  // UTF-8 decoded if valid, otherwise empty
+  // UTF-8 decoding of raw if valid, otherwise empty.
   string decoded = 2;
+  // Exact message belts in list order. Empty for legacy atom messages.
+  repeated uint64 belts = 3;
 }

@@ -37,7 +37,7 @@ use crate::pb::common::v2::{
 use crate::pb::public::v2::{
     wallet_get_balance_response, WalletGetBalanceResponse as PbWalletGetBalanceResponse,
 };
-use crate::v1::convert::checked_seed_gift;
+use crate::v1::convert::{checked_nicks, checked_seed_gift};
 
 impl From<NoteDataEntry> for PbNoteDataEntry {
     fn from(entry: NoteDataEntry) -> Self {
@@ -109,15 +109,24 @@ impl TryFrom<PbNote> for Note {
     fn try_from(note: PbNote) -> Result<Self, Self::Error> {
         match note.note_version.required("Note", "note_version")? {
             note::NoteVersion::Legacy(legacy) => Ok(Note::V0(legacy.try_into()?)),
-            note::NoteVersion::V1(v1) => Ok(Note::V1(NoteV1 {
-                version: v1::Version::V1,
-                origin_page: v1::BlockHeight::try_from(
-                    v1.origin_page.required("NoteV1", "origin_page")?,
-                )?,
-                name: v0::Name::try_from(v1.name.required("NoteV1", "name")?)?,
-                note_data: NoteData::try_from(v1.note_data.required("NoteV1", "note_data")?)?,
-                assets: v1.assets.required("NoteV1", "assets")?.into(),
-            })),
+            note::NoteVersion::V1(v1) => {
+                let version_value = v1.version.required("NoteV1", "version")?.value;
+                if version_value != 1 {
+                    return Err(ConversionError::Invalid("NoteV1.version"));
+                }
+                Ok(Note::V1(NoteV1 {
+                    version: v1::Version::V1,
+                    origin_page: v1::BlockHeight::try_from(
+                        v1.origin_page.required("NoteV1", "origin_page")?,
+                    )?,
+                    name: v0::Name::try_from(v1.name.required("NoteV1", "name")?)?,
+                    note_data: NoteData::try_from(v1.note_data.required("NoteV1", "note_data")?)?,
+                    assets: checked_nicks(
+                        v1.assets.required("NoteV1", "assets")?,
+                        "NoteV1.assets",
+                    )?,
+                }))
+            }
         }
     }
 }
@@ -129,10 +138,18 @@ impl TryFrom<PbBalance> for BalanceUpdate {
             .notes
             .into_iter()
             .map(|be| -> Result<(v1::Name, v1::Note), ConversionError> {
-                Ok((
-                    v1::Name::try_from(be.name.required("BalanceEntry", "name")?)?,
-                    v1::Note::try_from(be.note.required("BalanceEntry", "note")?)?,
-                ))
+                let name = v1::Name::try_from(be.name.required("BalanceEntry", "name")?)?;
+                let note = v1::Note::try_from(be.note.required("BalanceEntry", "note")?)?;
+                let inner_name = match &note {
+                    v1::Note::V0(v0) => &v0.tail.name,
+                    v1::Note::V1(v1) => &v1.name,
+                };
+                if &name != inner_name {
+                    return Err(ConversionError::Invalid(
+                        "BalanceEntry outer name does not match inner note name",
+                    ));
+                }
+                Ok((name, note))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(BalanceUpdate {
@@ -417,6 +434,7 @@ impl TryFrom<PbLockPrimitive> for LockPrimitive {
     fn try_from(primitive: PbLockPrimitive) -> Result<Self, Self::Error> {
         match primitive.primitive.required("LockPrimitive", "primitive")? {
             lock_primitive::Primitive::Pkh(pkh) => {
+                require_based(pkh.m, "PkhLock.m")?;
                 let hashes = pkh
                     .hashes
                     .into_iter()
@@ -470,6 +488,7 @@ impl TryFrom<PbLockMerkleProof> for LockMerkleProof {
                 .required("LockMerkleProof", "spend_condition")?,
         )?;
         let axis = proof.axis;
+        require_based(axis, "LockMerkleProof.axis")?;
         let merkle_proof =
             MerkleProof::try_from(proof.proof.required("LockMerkleProof", "proof")?)?;
         if let Some(version) = pb_version {
@@ -657,7 +676,7 @@ impl TxDecoder<'_> {
             Some(budget) => budget.cue_blob(&mut slab, preimage.value, "HaxPreimage.value")?,
             None => {
                 const DEFAULT_PREIMAGE_MAX_NODES: usize = 1 << 20;
-                const DEFAULT_PREIMAGE_MAX_DEPTH: usize = 2_048;
+                const DEFAULT_PREIMAGE_MAX_DEPTH: usize = 8_192;
                 let mut remaining_nodes = DEFAULT_PREIMAGE_MAX_NODES;
                 slab.cue_into_with_node_and_logical_budget(
                     &preimage.value, &mut remaining_nodes, DEFAULT_PREIMAGE_MAX_DEPTH,
@@ -705,7 +724,7 @@ impl TxDecoder<'_> {
                 .signature
                 .required("LegacySpend", "signature")?
                 .try_into()?,
-            fee: spend.fee.required("LegacySpend", "fee")?.into(),
+            fee: checked_nicks(spend.fee.required("LegacySpend", "fee")?, "LegacySpend.fee")?,
             seeds: self.seeds(spend.seeds)?,
         })
     }
@@ -713,7 +732,10 @@ impl TxDecoder<'_> {
     fn witness_spend(&mut self, spend: PbWitnessSpend) -> Result<Spend1, ConversionError> {
         Ok(Spend1 {
             witness: self.witness(spend.witness.required("WitnessSpend", "witness")?)?,
-            fee: spend.fee.required("WitnessSpend", "fee")?.into(),
+            fee: checked_nicks(
+                spend.fee.required("WitnessSpend", "fee")?,
+                "WitnessSpend.fee",
+            )?,
             seeds: self.seeds(spend.seeds)?,
         })
     }
@@ -757,12 +779,13 @@ impl TxDecoder<'_> {
 
 #[cfg(test)]
 mod tests {
+    use nockchain_math::belt::Belt;
     use nockchain_types::tx_engine::common::{Hash, Name, Nicks, Version};
 
     use super::*;
 
     fn sample_hash(seed: u64) -> Hash {
-        Hash::from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+        Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("valid limbs")
     }
 
     fn sample_spend_condition() -> SpendCondition {
@@ -771,8 +794,8 @@ mod tests {
 
     fn sample_merkle_proof() -> MerkleProof {
         MerkleProof {
-            root: Hash::from_limbs(&[1, 2, 3, 4, 5]),
-            path: vec![Hash::from_limbs(&[6, 7, 8, 9, 10])],
+            root: Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("valid limbs"),
+            path: vec![Hash::try_from_limbs(&[6, 7, 8, 9, 10]).expect("valid limbs")],
         }
     }
 
@@ -1080,7 +1103,7 @@ mod tests {
             jam_depth: 1,
         };
         assert_eq!(
-            decode_raw_transaction(pb.clone(), limits).unwrap(),
+            decode_raw_transaction(pb.clone(), limits).expect("tx should fit limits"),
             expected
         );
 
@@ -1106,6 +1129,141 @@ mod tests {
                 decode_raw_transaction(pb.clone(), smaller),
                 Err(ConversionError::ResourceLimit(_)),
             ));
+        }
+    }
+
+    #[test]
+    fn v2_proto_conversions_reject_non_based_heights_and_timelocks() {
+        use nockchain_math::belt::PRIME;
+
+        use crate::pb::common::v1::BlockHeightDelta as PbBlockHeightDelta;
+
+        let valid_hash = PbHash::from(sample_hash(10));
+        let valid_name = PbName::from(Name::new(sample_hash(20), sample_hash(30)));
+
+        for bad in [PRIME, u64::MAX] {
+            let bad_note = PbNote {
+                note_version: Some(note::NoteVersion::V1(PbNoteV1 {
+                    version: Some(PbNoteVersion { value: 1 }),
+                    origin_page: Some(PbBlockHeight { value: bad }),
+                    name: Some(valid_name),
+                    note_data: Some(PbNoteData {
+                        entries: Vec::new(),
+                    }),
+                    assets: Some(PbNicks { value: 1 }),
+                })),
+            };
+            assert!(matches!(
+                Note::try_from(bad_note),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let bad_balance = PbBalance {
+                notes: Vec::new(),
+                height: Some(PbBlockHeight { value: bad }),
+                block_id: Some(valid_hash),
+                page: None,
+            };
+            assert!(matches!(
+                BalanceUpdate::try_from(bad_balance),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let bad_abs_tim = PbLockPrimitive {
+                primitive: Some(lock_primitive::Primitive::Tim(PbLockTim {
+                    rel: Some(PbTimeLockRangeRelative {
+                        min: None,
+                        max: None,
+                    }),
+                    abs: Some(PbTimeLockRangeAbsolute {
+                        min: Some(PbBlockHeight { value: bad }),
+                        max: None,
+                    }),
+                })),
+            };
+            assert!(matches!(
+                LockPrimitive::try_from(bad_abs_tim),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let bad_rel_tim = PbLockPrimitive {
+                primitive: Some(lock_primitive::Primitive::Tim(PbLockTim {
+                    rel: Some(PbTimeLockRangeRelative {
+                        min: None,
+                        max: Some(PbBlockHeightDelta { value: bad }),
+                    }),
+                    abs: Some(PbTimeLockRangeAbsolute {
+                        min: None,
+                        max: None,
+                    }),
+                })),
+            };
+            assert!(matches!(
+                LockPrimitive::try_from(bad_rel_tim),
+                Err(ConversionError::Invalid("BlockHeightDelta"))
+            ));
+
+            let bad_note_assets = PbNote {
+                note_version: Some(note::NoteVersion::V1(PbNoteV1 {
+                    version: Some(PbNoteVersion { value: 1 }),
+                    origin_page: Some(PbBlockHeight { value: 1 }),
+                    name: Some(valid_name),
+                    note_data: Some(PbNoteData {
+                        entries: Vec::new(),
+                    }),
+                    assets: Some(PbNicks { value: bad }),
+                })),
+            };
+            assert!(matches!(
+                Note::try_from(bad_note_assets),
+                Err(ConversionError::Invalid("NoteV1.assets"))
+            ));
+
+            let bad_pkh = PbLockPrimitive {
+                primitive: Some(lock_primitive::Primitive::Pkh(PbPkhLock {
+                    m: bad,
+                    hashes: vec![valid_hash],
+                })),
+            };
+            assert!(matches!(
+                LockPrimitive::try_from(bad_pkh),
+                Err(ConversionError::Invalid("PkhLock.m"))
+            ));
+
+            let bad_lmp = PbLockMerkleProof {
+                spend_condition: Some(PbSpendCondition {
+                    primitives: vec![PbLockPrimitive {
+                        primitive: Some(lock_primitive::Primitive::Burn(PbBurnLock {})),
+                    }],
+                }),
+                axis: bad,
+                proof: Some(PbMerkleProof {
+                    root: Some(valid_hash),
+                    path: Vec::new(),
+                }),
+                lmp_version: None,
+            };
+            assert!(matches!(
+                LockMerkleProof::try_from(bad_lmp),
+                Err(ConversionError::Invalid("LockMerkleProof.axis"))
+            ));
+        }
+
+        for bad_version in
+            [None, Some(PbNoteVersion { value: 0 }), Some(PbNoteVersion { value: 2 })]
+        {
+            let bad_note_version = PbNote {
+                note_version: Some(note::NoteVersion::V1(PbNoteV1 {
+                    version: bad_version,
+                    origin_page: Some(PbBlockHeight { value: 1 }),
+                    name: Some(valid_name),
+                    note_data: Some(PbNoteData {
+                        entries: Vec::new(),
+                    }),
+                    assets: Some(PbNicks { value: 1 }),
+                })),
+            };
+            assert!(Note::try_from(bad_note_version).is_err());
         }
     }
 }

@@ -64,10 +64,17 @@ pub fn encode_cursor_address(cur: &PageCursorAddress) -> String {
     hex::encode(bytes)
 }
 
+const MAX_CURSOR_HEX_LEN: usize = 2048;
+const MAX_CURSOR_DECODE_BYTES: usize = 1024;
+
 pub fn decode_cursor_address(s: &str) -> Option<PageCursorAddress> {
+    if s.len() > MAX_CURSOR_HEX_LEN {
+        return None;
+    }
     let bytes = hex::decode(s).ok()?;
+    let config = bincode::config::standard().with_limit::<MAX_CURSOR_DECODE_BYTES>();
     let (cur, _len): (PageCursorAddress, usize) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).ok()?;
+        bincode::serde::decode_from_slice(&bytes, config).ok()?;
     Some(cur)
 }
 
@@ -134,9 +141,13 @@ pub fn encode_cursor_first_name(cur: &PageCursorFirstName) -> String {
 }
 
 pub fn decode_cursor_first_name(s: &str) -> Option<PageCursorFirstName> {
+    if s.len() > MAX_CURSOR_HEX_LEN {
+        return None;
+    }
     let bytes = hex::decode(s).ok()?;
+    let config = bincode::config::standard().with_limit::<MAX_CURSOR_DECODE_BYTES>();
     let (cur, _len): (PageCursorFirstName, usize) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).ok()?;
+        bincode::serde::decode_from_slice(&bytes, config).ok()?;
     Some(cur)
 }
 
@@ -187,5 +198,15 @@ mod tests {
     #[test]
     fn test_cursor_decode_invalid() {
         assert!(decode_cursor_address("not-hex").is_none());
+    }
+
+    #[test]
+    fn test_cursor_decode_rejects_oversized_length_prefix_without_allocating() {
+        let forged_len = "ffffffffffffffffff";
+        assert!(decode_cursor_address(forged_len).is_none());
+        assert!(decode_cursor_first_name(forged_len).is_none());
+        let oversized = "00".repeat(MAX_CURSOR_HEX_LEN / 2 + 1);
+        assert!(decode_cursor_address(&oversized).is_none());
+        assert!(decode_cursor_first_name(&oversized).is_none());
     }
 }

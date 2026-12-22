@@ -14,8 +14,8 @@ pub(super) const TX_LIMITS: TransactionLimits = TransactionLimits {
     collection_items: 1_024,
     total_items: 16_384,
     jam_bytes: 2 * 1024 * 1024,
-    jam_nodes: 1 << 18,
-    jam_depth: 2_048,
+    jam_nodes: 2_000_000,
+    jam_depth: 8_192,
 };
 
 #[derive(Clone)]

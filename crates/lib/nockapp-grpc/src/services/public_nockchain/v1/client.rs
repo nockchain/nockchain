@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+
 //use futures::{stream, Stream};
 use nockchain_types::tx_engine::v0;
+use prost::Message;
 use tonic::transport::Channel;
 
 use crate::error::{NockAppGrpcError, Result};
@@ -25,12 +28,26 @@ impl PublicNockchainGrpcClient {
         &mut self,
         address: String,
     ) -> Result<crate::pb::common::v1::WalletBalanceData> {
+        const MAX_BALANCE_PAGES: usize = 10_000;
+        const MAX_BALANCE_NOTES: usize = 1_000_000;
+        const MAX_BALANCE_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_PAGE_TOKEN_BYTES: usize = 2048;
+
         let mut page_token = String::new();
+        let mut seen_tokens: HashSet<[u8; 32]> = HashSet::new();
+        let mut pages_fetched = 0usize;
+        let mut total_encoded_bytes = 0usize;
         let mut all_notes: Vec<pb_common::BalanceEntry> = Vec::new();
         let mut height: Option<pb_common::BlockHeight> = None;
         let mut block_id: Option<pb_common::Hash> = None;
 
         loop {
+            pages_fetched = pages_fetched.saturating_add(1);
+            if pages_fetched > MAX_BALANCE_PAGES {
+                return Err(NockAppGrpcError::Internal(format!(
+                    "Balance pagination exceeded maximum page limit ({MAX_BALANCE_PAGES})"
+                )));
+            }
             let req = WalletGetBalanceRequest {
                 address: address.clone(),
                 page: Some(PageRequest {
@@ -48,19 +65,28 @@ impl PublicNockchainGrpcClient {
                 None => return Err(NockAppGrpcError::Internal("Empty response".into())),
             };
 
-            if height.is_none() {
-                height = balance.height.clone();
-                block_id = balance.block_id.clone();
+            total_encoded_bytes = total_encoded_bytes.saturating_add(balance.encoded_len());
+            if total_encoded_bytes > MAX_BALANCE_BYTES {
+                return Err(NockAppGrpcError::Internal(format!(
+                    "Balance pagination exceeded maximum byte limit ({MAX_BALANCE_BYTES})"
+                )));
             }
 
-            if balance.height != height || balance.block_id != block_id {
+            if pages_fetched == 1 {
+                if balance.height.is_none() || balance.block_id.is_none() {
+                    return Err(NockAppGrpcError::Internal(
+                        "Balance page missing required snapshot height or block_id".into(),
+                    ));
+                }
+                height = balance.height.clone();
+                block_id = balance.block_id.clone();
+            } else if balance.height != height || balance.block_id != block_id {
                 return Err(NockAppGrpcError::Internal(
                     "Snapshot changed during pagination; retry".into(),
                 ));
             }
 
-            all_notes.extend(balance.notes.into_iter());
-            page_token = balance
+            let next_token = balance
                 .page
                 .and_then(|p| {
                     if p.next_page_token.is_empty() {
@@ -71,9 +97,34 @@ impl PublicNockchainGrpcClient {
                 })
                 .unwrap_or_default();
 
-            if page_token.is_empty() {
+            if !next_token.is_empty() && next_token.len() > MAX_PAGE_TOKEN_BYTES {
+                return Err(NockAppGrpcError::Internal(format!(
+                    "Server returned oversized pagination cursor (>{MAX_PAGE_TOKEN_BYTES} bytes)"
+                )));
+            }
+            if balance.notes.is_empty() && !next_token.is_empty() {
+                return Err(NockAppGrpcError::Internal(
+                    "Server returned empty non-terminal balance page".into(),
+                ));
+            }
+
+            if all_notes.len().saturating_add(balance.notes.len()) > MAX_BALANCE_NOTES {
+                return Err(NockAppGrpcError::Internal(format!(
+                    "Balance pagination exceeded maximum note limit ({MAX_BALANCE_NOTES})"
+                )));
+            }
+            all_notes.extend(balance.notes.into_iter());
+
+            if next_token.is_empty() {
                 break;
             }
+            let token_digest: [u8; 32] = blake3::hash(next_token.as_bytes()).into();
+            if !seen_tokens.insert(token_digest) {
+                return Err(NockAppGrpcError::Internal(
+                    "Server returned repeated pagination cursor".into(),
+                ));
+            }
+            page_token = next_token;
         }
 
         Ok(pb_common::WalletBalanceData {

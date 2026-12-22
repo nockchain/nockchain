@@ -185,9 +185,10 @@ pub enum CoinbaseSplitValue {
 }
 
 /// Page message value
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PageMsgValue {
     pub raw: Vec<u8>,
+    pub belts: Vec<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -237,6 +238,62 @@ pub struct BlockExplorerCache {
     last_backfill: Arc<RwLock<Option<Instant>>>,
     get_blocks_latency: Arc<LatencyTracker>,
     get_block_details_latency: Arc<LatencyTracker>,
+    full_page_cache: Arc<RwLock<FullPageCache>>,
+    full_page_peek_semaphore: Arc<Semaphore>,
+    tx_peek_semaphore: Arc<Semaphore>,
+}
+
+struct FullPageCache {
+    generation: u64,
+    order: VecDeque<u64>,
+    entries: HashMap<u64, FullPageDetails>,
+}
+
+impl FullPageCache {
+    const MAX_ENTRIES: usize = 128;
+
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            order: VecDeque::with_capacity(Self::MAX_ENTRIES),
+            entries: HashMap::with_capacity(Self::MAX_ENTRIES),
+        }
+    }
+
+    fn clear(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.generation = generation;
+        }
+        self.order.clear();
+        self.entries.clear();
+    }
+
+    fn get(&self, generation: u64, height: u64) -> Option<FullPageDetails> {
+        if self.generation != generation {
+            return None;
+        }
+        self.entries.get(&height).cloned()
+    }
+
+    fn insert(&mut self, generation: u64, height: u64, page: FullPageDetails) {
+        if generation < self.generation {
+            return;
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.order.clear();
+            self.entries.clear();
+        }
+        if !self.entries.contains_key(&height) {
+            while self.order.len() >= Self::MAX_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                }
+            }
+            self.order.push_back(height);
+        }
+        self.entries.insert(height, page);
+    }
 }
 
 impl BlockExplorerCache {
@@ -285,6 +342,9 @@ impl BlockExplorerCache {
             last_backfill: Arc::new(RwLock::new(None)),
             get_blocks_latency: Arc::new(LatencyTracker::new(512)),
             get_block_details_latency: Arc::new(LatencyTracker::new(512)),
+            full_page_cache: Arc::new(RwLock::new(FullPageCache::new())),
+            full_page_peek_semaphore: Arc::new(Semaphore::new(4)),
+            tx_peek_semaphore: Arc::new(Semaphore::new(8)),
         }
     }
 
@@ -788,7 +848,11 @@ impl BlockExplorerCache {
                     .filter(|block| block.block_id == first.2)
                     .map(|_| parent_height)
             });
-        self.chain_generation.fetch_add(1, Ordering::AcqRel);
+        let next_generation = self
+            .chain_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.full_page_cache.write().await.clear(next_generation);
         let orphaned = match common {
             Some(common) => by_height.split_off(&common.saturating_add(1)),
             None => std::mem::take(&mut *by_height),
@@ -876,7 +940,11 @@ impl BlockExplorerCache {
         if self.chain_generation.load(Ordering::Acquire) != generation {
             return false;
         }
-        self.chain_generation.fetch_add(1, Ordering::AcqRel);
+        let next_generation = self
+            .chain_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.full_page_cache.write().await.clear(next_generation);
         by_height.clear();
         by_id.clear();
         tx_index.clear();
@@ -976,20 +1044,83 @@ impl BlockExplorerCache {
         height: u64,
     ) -> GrpcResult<FullPageDetails> {
         tracing::Span::current().record("height", &tracing::field::display(height));
-        let generation = {
+        let (generation, expected_block_id, initial_hit) = {
             let chain = self.blocks_by_height.read().await;
-            if !self.seed_ready.load(Ordering::Acquire) && !chain.is_empty() {
+            let ready = self.seed_ready.load(Ordering::Acquire);
+            if !ready && !chain.is_empty() {
                 return Err(Self::canonical_unavailable());
             }
-            self.chain_generation.load(Ordering::Acquire)
+            let generation = self.chain_generation.load(Ordering::Acquire);
+            let expected = ready
+                .then(|| chain.get(&height).map(|meta| meta.block_id.clone()))
+                .flatten();
+            let hit = if let Some(ref expected_id) = expected {
+                self.full_page_cache
+                    .read()
+                    .await
+                    .get(generation, height)
+                    .filter(|cached| &cached.block_id == expected_id)
+            } else {
+                None
+            };
+            (generation, expected, hit)
         };
+        if let Some(cached) = initial_hit {
+            return Ok(cached);
+        }
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.full_page_peek_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable(
+                "Block details lookup busy; retry",
+            ))
+        })?
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable(
+                "Block details lookup unavailable",
+            ))
+        })?;
+        if let Some(ref expected) = expected_block_id {
+            let chain = self.blocks_by_height.read().await;
+            let still_ready = self.seed_ready.load(Ordering::Acquire);
+            if self.chain_generation.load(Ordering::Acquire) != generation
+                || (!still_ready && !chain.is_empty())
+            {
+                return Err(Self::canonical_unavailable());
+            }
+            if still_ready {
+                if let Some(cached) = self.full_page_cache.read().await.get(generation, height) {
+                    if &cached.block_id == expected {
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
         let result = self.peek_full_page(handle, height).await;
         let chain = self.blocks_by_height.read().await;
+        let still_ready = self.seed_ready.load(Ordering::Acquire);
         if self.chain_generation.load(Ordering::Acquire) != generation
-            || (!self.seed_ready.load(Ordering::Acquire) && !chain.is_empty())
+            || (!still_ready && !chain.is_empty())
         {
             return Err(Self::canonical_unavailable());
         }
+        let verified_expected = still_ready
+            .then(|| chain.get(&height).map(|meta| meta.block_id.clone()))
+            .flatten();
+        if let (Some(expected), Ok(ref page)) = (verified_expected, &result) {
+            if page.block_id == expected
+                && self.chain_generation.load(Ordering::Acquire) == generation
+            {
+                self.full_page_cache
+                    .write()
+                    .await
+                    .insert(generation, height, page.clone());
+            }
+        }
+        drop(chain);
         result
     }
 
@@ -1010,7 +1141,7 @@ impl BlockExplorerCache {
             NockAppGrpcError::InvalidRequest(format!("Invalid block_id: {}", block_id))
         })?;
 
-        let (generation, height) = {
+        let (generation, height, initial_hit) = {
             let _chain = self.blocks_by_height.read().await;
             if !self.seed_ready.load(Ordering::Acquire) {
                 return Err(Self::canonical_unavailable());
@@ -1020,8 +1151,47 @@ impl BlockExplorerCache {
             if meta.height > self.heaviest_height.load(Ordering::Acquire) {
                 return Err(NockAppGrpcError::NotFound);
             }
-            (self.chain_generation.load(Ordering::Acquire), meta.height)
+            let generation = self.chain_generation.load(Ordering::Acquire);
+            let height = meta.height;
+            drop(blocks);
+            let hit = self.full_page_cache.read().await.get(generation, height);
+            (generation, height, hit)
         };
+        if let Some(cached) = initial_hit {
+            if cached.block_id == hash {
+                return Ok(cached);
+            }
+            return Err(NockAppGrpcError::NotFound);
+        }
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.full_page_peek_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable(
+                "Block details lookup busy; retry",
+            ))
+        })?
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable(
+                "Block details lookup unavailable",
+            ))
+        })?;
+        {
+            let _chain = self.blocks_by_height.read().await;
+            if self.chain_generation.load(Ordering::Acquire) != generation
+                || !self.seed_ready.load(Ordering::Acquire)
+            {
+                return Err(Self::canonical_unavailable());
+            }
+            if let Some(cached) = self.full_page_cache.read().await.get(generation, height) {
+                if cached.block_id == hash {
+                    return Ok(cached);
+                }
+                return Err(NockAppGrpcError::NotFound);
+            }
+        }
         let result = self.peek_full_page(handle, height).await;
         let _chain = self.blocks_by_height.read().await;
         if self.chain_generation.load(Ordering::Acquire) != generation
@@ -1033,6 +1203,12 @@ impl BlockExplorerCache {
         // A kernel height read must still match the requested cached identity.
         if page.block_id != hash {
             return Err(NockAppGrpcError::NotFound);
+        }
+        if self.chain_generation.load(Ordering::Acquire) == generation {
+            self.full_page_cache
+                .write()
+                .await
+                .insert(generation, height, page.clone());
         }
         Ok(page)
     }
@@ -1246,6 +1422,17 @@ impl BlockExplorerCache {
         let path = nockvm::noun::T(&mut path_slab, &[tag, block_id, tx_id_noun, SIG]);
         path_slab.set_root(path);
 
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tx_peek_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable("Transaction lookup busy; retry"))
+        })?
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable("Transaction lookup unavailable"))
+        })?;
         let result = handle
             .peek(path_slab)
             .await
@@ -1393,6 +1580,17 @@ impl BlockExplorerCache {
         let path_noun = nockvm::noun::T(&mut path_slab, &[tag, tx_id_noun, SIG]);
         path_slab.set_root(path_noun);
 
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tx_peek_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable("Transaction lookup busy; retry"))
+        })?
+        .map_err(|_| {
+            NockAppGrpcError::Status(tonic::Status::unavailable("Transaction lookup unavailable"))
+        })?;
         let result = handle
             .peek(path_slab)
             .await
@@ -2211,7 +2409,11 @@ fn decode_v1_spends(noun: &NounHandle) -> Result<(Vec<TxV1Input>, u64), NounDeco
                     let fee_noun = seeds_fee.tail();
                     if let Ok(fee_atom) = fee_noun.as_atom() {
                         if let Ok(fee) = fee_atom.as_u64() {
-                            total_fee += fee;
+                            total_fee = total_fee.checked_add(fee).ok_or_else(|| {
+                                NounDecodeError::Custom(
+                                    "decode_spends_v1: total_fee overflow".into(),
+                                )
+                            })?;
                         }
                     }
                 }
@@ -2413,7 +2615,7 @@ fn build_transaction_details_v0(
     let mut inputs = Vec::new();
     for (name, input) in &raw_tx.inputs.0 {
         let amount = input.note.tail.assets.0 as u64;
-        total_input += amount;
+        total_input = total_input.saturating_add(amount);
         inputs.push(TransactionInput {
             note_name_b58: note_name_to_b58(name),
             amount: Some(pb_common::Nicks { value: amount }),
@@ -2426,7 +2628,7 @@ fn build_transaction_details_v0(
     let mut outputs_proto = Vec::new();
     for output in outputs {
         let amount = output.note.tail.assets.0 as u64;
-        total_output += amount;
+        total_output = total_output.saturating_add(amount);
         outputs_proto.push(TransactionOutput {
             note_name_b58: note_name_to_b58(&output.note.tail.name),
             amount_required: Some(transaction_output::AmountRequired::Amount(
@@ -2485,15 +2687,17 @@ fn build_transaction_details_v1(
     let mut total_output = 0u64;
     let mut outputs_proto = Vec::new();
     for output in tx_outputs {
-        total_output += output.assets;
+        total_output = total_output.saturating_add(output.assets);
+        let lock_root_b58 = output.lock_root.to_base58();
+        let lock_prefix: String = lock_root_b58.chars().take(8).collect();
         outputs_proto.push(TransactionOutput {
-            note_name_b58: output.lock_root.to_base58(),
+            note_name_b58: lock_root_b58,
             amount_required: Some(transaction_output::AmountRequired::Amount(
                 pb_common::Nicks {
                     value: output.assets,
                 },
             )),
-            lock_summary: format!("lock:{}", &output.lock_root.to_base58()[..8]),
+            lock_summary: format!("lock:{lock_prefix}"),
         });
     }
 
@@ -2854,7 +3058,7 @@ fn decode_v1_page(
 fn decode_pow(noun: &NounHandle) -> Result<(bool, Option<Vec<u8>>), NounDecodeError> {
     if noun.is_atom() {
         let atom = noun.as_atom()?;
-        if atom.as_u64()? == 0 {
+        if atom.as_u64() == Ok(0) {
             return Ok((false, None));
         }
         Ok((true, Some(atom.as_ne_bytes().to_vec())))
@@ -2874,9 +3078,19 @@ fn decode_bignum(noun: &NounHandle) -> Result<BigNumValue, NounDecodeError> {
                 let mut chunks: Vec<u32> = Vec::new();
                 let mut current = cell.tail();
                 while let Ok(list_cell) = current.as_cell() {
-                    let chunk = list_cell.head().as_atom()?.as_u64()? as u32;
+                    let raw_chunk = list_cell.head().as_atom()?.as_u64()?;
+                    let chunk = u32::try_from(raw_chunk).map_err(|_| {
+                        NounDecodeError::Custom(format!(
+                            "bignum chunk {raw_chunk} exceeds u32::MAX"
+                        ))
+                    })?;
                     chunks.push(chunk);
                     current = list_cell.tail();
+                }
+                if current.as_atom()?.as_u64()? != 0 {
+                    return Err(NounDecodeError::Custom(
+                        "bignum chunk list must terminate with 0".into(),
+                    ));
                 }
                 // Reconstruct bytes from u32 chunks (LSB first)
                 let mut bytes = Vec::new();
@@ -2972,26 +3186,36 @@ fn count_map_entries(noun: &NounHandle) -> usize {
 }
 
 fn decode_page_msg(noun: &NounHandle) -> Result<PageMsgValue, NounDecodeError> {
-    // PageMsg is a list of u32, we'll just get the raw bytes
+    // Hoon `page-msg` is `(list belt)` validated by `(levy tap |=(t=@ (based t)))`
+    // (`0 <= t < PRIME`). Standard cord messages pack 32-bit chunks via `rip 5`,
+    // while consensus also permits belts in `[2^32, PRIME - 1]`.
     if let Ok(atom) = noun.as_atom() {
         if atom.as_u64()? == 0 {
-            return Ok(PageMsgValue { raw: vec![] });
+            return Ok(PageMsgValue::default());
         }
         return Ok(PageMsgValue {
             raw: atom.as_ne_bytes().to_vec(),
+            belts: Vec::new(),
         });
     }
-    // List of u32
-    let mut bytes = Vec::new();
+    let mut msg = PageMsgValue::default();
     let mut current = *noun;
     while let Ok(cell) = current.as_cell() {
-        if let Ok(val) = cell.head().as_atom() {
-            let v = val.as_u64().unwrap_or(0) as u32;
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
+        let raw = cell.head().as_atom()?.as_u64()?;
+        let belt = nockchain_math::belt::Belt::try_from(raw).map_err(|_| {
+            NounDecodeError::Custom(format!("page msg word {raw} is not a valid belt (< PRIME)"))
+        })?;
+        let value = belt.as_u64();
+        msg.belts.push(value);
+        msg.raw.extend_from_slice(&value.to_le_bytes()[..4]);
         current = cell.tail();
     }
-    Ok(PageMsgValue { raw: bytes })
+    if current.as_atom()?.as_u64()? != 0 {
+        return Err(NounDecodeError::Custom(
+            "page msg list must terminate with 0".into(),
+        ));
+    }
+    Ok(msg)
 }
 
 fn jammed_noun_len(noun: Noun, space: &NounSpace) -> usize {
@@ -3004,9 +3228,14 @@ fn jammed_noun_len(noun: Noun, space: &NounSpace) -> usize {
 // Proto Conversion
 // ============================================================================
 
+fn checked_u32_count(count: usize, field: &'static str) -> GrpcResult<u32> {
+    u32::try_from(count)
+        .map_err(|_| NockAppGrpcError::Internal(format!("{field} {count} exceeds u32::MAX")))
+}
+
 impl FullPageDetails {
-    pub fn to_proto(&self) -> BlockDetails {
-        BlockDetails {
+    pub fn to_proto(&self) -> GrpcResult<BlockDetails> {
+        Ok(BlockDetails {
             block_id: Some(hash_to_proto(&self.block_id)),
             height: self.height,
             parent: Some(hash_to_proto(&self.parent_id)),
@@ -3033,19 +3262,19 @@ impl FullPageDetails {
                     hash: id.to_base58(),
                 })
                 .collect(),
-            coinbase: Some(self.coinbase_to_proto()),
-            msg: Some(self.msg_to_proto()),
-            tx_count: self.tx_ids.len() as u32,
+            coinbase: Some(self.coinbase_to_proto()?),
+            msg: Some(self.msg.to_proto()),
+            tx_count: checked_u32_count(self.tx_ids.len(), "block tx_count")?,
             has_pow: self.pow_present,
             version: self.version,
             raw_page_bytes: Some(self.raw_page_bytes),
-        }
+        })
     }
 
-    fn coinbase_to_proto(&self) -> ProtoCoinbaseSplit {
+    fn coinbase_to_proto(&self) -> GrpcResult<ProtoCoinbaseSplit> {
         use crate::pb::public::v2::coinbase_split::Version as CbVersion;
 
-        match &self.coinbase {
+        Ok(match &self.coinbase {
             CoinbaseSplitValue::V0(_bytes) => {
                 // V0 coinbase - legacy format with bytes
                 ProtoCoinbaseSplit {
@@ -3061,7 +3290,7 @@ impl FullPageDetails {
                 ProtoCoinbaseSplit {
                     version: Some(CbVersion::V0(ProtoCoinbaseSplitV0 {
                         entries: vec![],
-                        entry_count: *count as u32,
+                        entry_count: checked_u32_count(*count, "coinbase entry_count")?,
                         note: "V0 coinbase (sig-based)".into(),
                     })),
                 }
@@ -3079,14 +3308,18 @@ impl FullPageDetails {
                         .collect(),
                 })),
             },
-        }
+        })
     }
+}
 
-    fn msg_to_proto(&self) -> ProtoPageMsg {
-        let decoded = String::from_utf8(self.msg.raw.clone()).unwrap_or_default();
+impl PageMsgValue {
+    fn to_proto(&self) -> ProtoPageMsg {
         ProtoPageMsg {
-            raw: self.msg.raw.clone(),
-            decoded,
+            raw: self.raw.clone(),
+            decoded: std::str::from_utf8(&self.raw)
+                .unwrap_or_default()
+                .to_owned(),
+            belts: self.belts.clone(),
         }
     }
 }
@@ -3565,6 +3798,7 @@ pub(super) mod tests {
 
         assert_eq!(details.raw_page_bytes, expected_raw_page_bytes);
         assert!(details.msg.raw.is_empty());
+        assert!(details.msg.belts.is_empty());
     }
 
     #[test]
@@ -5579,7 +5813,9 @@ pub(super) mod tests {
             assert_eq!(details.timestamp, summary.timestamp);
             assert_eq!(details.tx_ids, summary.tx_ids);
         }
-        assert_eq!(handle.state.lock().proof_reads, 2);
+        // Height and block-id lookups for the same canonical block share the
+        // bounded full-page cache, avoiding redundant kernel peeks.
+        assert_eq!(handle.state.lock().proof_reads, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5723,5 +5959,231 @@ pub(super) mod tests {
             .expect("expected atom")
             .as_u64()
             .expect("expected u64 atom")
+    }
+
+    #[test]
+    fn decode_bignum_rejects_out_of_range_and_indirect_chunks() {
+        use nockvm::noun::Atom;
+        let mut slab: NounSlab = NounSlab::new();
+        let bn_tag = Atom::new(&mut slab, 28_258).as_noun();
+
+        // Valid u32::MAX chunk succeeds.
+        let max_chunk = Atom::new(&mut slab, u64::from(u32::MAX)).as_noun();
+        let valid_list = nockvm::noun::T(&mut slab, &[max_chunk, nockvm::noun::D(0)]);
+        let valid_bn = nockvm::noun::T(&mut slab, &[bn_tag, valid_list]);
+        let space = slab.noun_space();
+        let parsed = decode_bignum(&valid_bn.in_space(&space)).expect("u32::MAX chunk must decode");
+        assert_eq!(parsed.raw_bytes, u32::MAX.to_le_bytes());
+
+        // Chunk == 2^32 (fits in u64, overflows u32) must be rejected instead of truncating.
+        let overflow_chunk = Atom::new(&mut slab, 1u64 << 32).as_noun();
+        let overflow_list = nockvm::noun::T(&mut slab, &[overflow_chunk, nockvm::noun::D(0)]);
+        let overflow_bn = nockvm::noun::T(&mut slab, &[bn_tag, overflow_list]);
+        let space = slab.noun_space();
+        assert!(
+            decode_bignum(&overflow_bn.in_space(&space)).is_err(),
+            "chunk >= 2^32 must be rejected rather than truncated to u32"
+        );
+
+        // Indirect atom > u64::MAX must be rejected.
+        let wide_bytes = [0xffu8; 16];
+        let wide_atom = unsafe {
+            nockvm::noun::IndirectAtom::new_raw_bytes(&mut slab, 16, wide_bytes.as_ptr())
+        }
+        .as_atom()
+        .as_noun();
+        let wide_list = nockvm::noun::T(&mut slab, &[wide_atom, nockvm::noun::D(0)]);
+        let wide_bn = nockvm::noun::T(&mut slab, &[bn_tag, wide_list]);
+        let space = slab.noun_space();
+        assert!(
+            decode_bignum(&wide_bn.in_space(&space)).is_err(),
+            "indirect > u64::MAX chunk must be rejected"
+        );
+
+        // Improper list tail must be rejected.
+        let improper_list = nockvm::noun::T(&mut slab, &[max_chunk, nockvm::noun::D(1)]);
+        let improper_bn = nockvm::noun::T(&mut slab, &[bn_tag, improper_list]);
+        let space = slab.noun_space();
+        assert!(
+            decode_bignum(&improper_bn.in_space(&space)).is_err(),
+            "improper bignum chunk list must be rejected"
+        );
+    }
+
+    #[test]
+    fn page_msg_preserves_belt_boundaries_and_legacy_cords() {
+        use nockvm::noun::{Atom, D, T};
+        use prost::Message;
+
+        // Variable-width concatenation rendered both mixed lists as "abcdefghijkl".
+        let a = u64::from(u32::from_le_bytes(*b"abcd"));
+        let b = u64::from(u32::from_le_bytes(*b"efgh"));
+        let c = u64::from(u32::from_le_bytes(*b"ijkl"));
+        for (belts, cord) in [
+            ([a | (b << 32), c], "abcdijkl"),
+            ([a, b | (c << 32)], "abcdefgh"),
+            ([a, b], "abcdefgh"),
+            ([a, u64::from(b'e')], "abcde\0\0\0"),
+        ] {
+            let mut slab: NounSlab = NounSlab::new();
+            let [first, second] = belts.map(|value| Atom::new(&mut slab, value).as_noun());
+            let noun = T(&mut slab, &[first, second, D(0)]);
+            let space = slab.noun_space();
+            let msg = decode_page_msg(&noun.in_space(&space)).expect("valid belt list");
+            let wire = msg.to_proto().encode_to_vec();
+            let parsed = ProtoPageMsg::decode(wire.as_slice()).expect("decode public PageMsg");
+            assert_eq!(parsed.belts, belts);
+            assert_eq!(parsed.raw, cord.as_bytes());
+            assert_eq!(parsed.decoded, cord);
+        }
+    }
+
+    #[test]
+    fn decode_page_msg_accepts_all_valid_belts_and_rejects_non_based_or_indirect_elements() {
+        use nockchain_math::belt::PRIME;
+        use nockvm::noun::Atom;
+        let mut slab: NounSlab = NounSlab::new();
+
+        // Valid u32 list decodes as 4-byte LE words (preserving cord display).
+        let word0 = Atom::new(&mut slab, u64::from(u32::MAX)).as_noun();
+        let word1 = Atom::new(&mut slab, 0x1234_5678).as_noun();
+        let valid_msg = nockvm::noun::T(&mut slab, &[word0, word1, nockvm::noun::D(0)]);
+        let space = slab.noun_space();
+        let parsed = decode_page_msg(&valid_msg.in_space(&space)).expect("valid u32 list decodes");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&u32::MAX.to_le_bytes());
+        expected.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(parsed.raw, expected);
+        assert_eq!(parsed.belts, [u64::from(u32::MAX), 0x1234_5678]);
+        assert!(parsed.to_proto().decoded.is_empty());
+
+        // Consensus-valid belts in [2^32, PRIME - 1] must decode losslessly without error.
+        let high_belt_0 = 1u64 << 32;
+        let high_belt_1 = PRIME - 1;
+        let hb0_noun = Atom::new(&mut slab, high_belt_0).as_noun();
+        let hb1_noun = Atom::new(&mut slab, high_belt_1).as_noun();
+        let high_msg = nockvm::noun::T(&mut slab, &[hb0_noun, hb1_noun, nockvm::noun::D(0)]);
+        let space = slab.noun_space();
+        let parsed_high =
+            decode_page_msg(&high_msg.in_space(&space)).expect("valid high belts must decode");
+        let proto = parsed_high.to_proto();
+        assert_eq!(proto.belts, [high_belt_0, high_belt_1]);
+        assert_eq!(proto.raw, [0; 8]);
+        assert_eq!(proto.decoded, "\0\0\0\0\0\0\0\0");
+
+        // Non-based values (>= PRIME) must be rejected.
+        for non_based in [PRIME, u64::MAX] {
+            let bad_word = Atom::new(&mut slab, non_based).as_noun();
+            let bad_msg = nockvm::noun::T(&mut slab, &[bad_word, nockvm::noun::D(0)]);
+            let space = slab.noun_space();
+            assert!(
+                decode_page_msg(&bad_msg.in_space(&space)).is_err(),
+                "non-based page msg element {non_based} must be rejected"
+            );
+        }
+
+        // Indirect atom > u64::MAX must be rejected rather than silently zeroed via unwrap_or(0).
+        let wide_bytes = [0xabu8; 16];
+        let wide_atom = unsafe {
+            nockvm::noun::IndirectAtom::new_raw_bytes(&mut slab, 16, wide_bytes.as_ptr())
+        }
+        .as_atom()
+        .as_noun();
+        let wide_msg = nockvm::noun::T(&mut slab, &[wide_atom, nockvm::noun::D(0)]);
+        let space = slab.noun_space();
+        assert!(
+            decode_page_msg(&wide_msg.in_space(&space)).is_err(),
+            "indirect page msg element must be rejected instead of zeroed"
+        );
+
+        // Cell element inside list must be rejected instead of silently skipped.
+        let cell_elem = nockvm::noun::T(&mut slab, &[nockvm::noun::D(1), nockvm::noun::D(2)]);
+        let cell_msg = nockvm::noun::T(&mut slab, &[cell_elem, nockvm::noun::D(0)]);
+        let space = slab.noun_space();
+        assert!(
+            decode_page_msg(&cell_msg.in_space(&space)).is_err(),
+            "non-atom page msg element must be rejected"
+        );
+
+        // Improper list tail must be rejected.
+        let improper_msg = nockvm::noun::T(&mut slab, &[word1, nockvm::noun::D(7)]);
+        let space = slab.noun_space();
+        assert!(
+            decode_page_msg(&improper_msg.in_space(&space)).is_err(),
+            "improper page msg list must be rejected"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn full_page_details_to_proto_rejects_u32_overflow_counts() {
+        let details = FullPageDetails {
+            height: 1,
+            block_id: test_hash(1),
+            parent_id: test_hash(0),
+            version: 1,
+            pow_present: false,
+            pow_raw: None,
+            timestamp: 10,
+            epoch_counter: 0,
+            target: BigNumValue { raw_bytes: vec![1] },
+            accumulated_work: BigNumValue { raw_bytes: vec![1] },
+            tx_ids: Vec::new(),
+            coinbase: CoinbaseSplitValue::V0Raw((u32::MAX as usize) + 1),
+            raw_page_bytes: 128,
+            msg: PageMsgValue::default(),
+        };
+        assert!(
+            details.to_proto().is_err(),
+            "coinbase entry_count exceeding u32::MAX must be rejected rather than truncated"
+        );
+        assert_eq!(
+            checked_u32_count(u32::MAX as usize, "block tx_count").expect("u32::MAX fits"),
+            u32::MAX
+        );
+        assert!(checked_u32_count((u32::MAX as usize) + 1, "block tx_count").is_err());
+    }
+
+    #[test]
+    fn build_transaction_details_v1_handles_short_base58_lock_root_and_indirect_pow() {
+        let metadata = BlockMetadata {
+            height: 10,
+            block_id: test_hash(1),
+            parent_id: test_hash(0),
+            timestamp: 100,
+            tx_ids: Vec::new(),
+        };
+        let short_lock_root = Hash([Belt::zero(); 5]);
+        assert!(short_lock_root.to_base58().len() < 8);
+        let details = build_transaction_details_v1(
+            &metadata,
+            &test_hash(2),
+            TxV1Data {
+                total_size: 64,
+                total_fee: 10,
+                inputs: Vec::new(),
+                outputs: vec![TxV1Output {
+                    lock_root: short_lock_root.clone(),
+                    assets: u64::MAX,
+                }],
+            },
+        );
+        assert_eq!(
+            details.outputs[0].lock_summary,
+            format!("lock:{}", short_lock_root.to_base58())
+        );
+
+        let mut slab: NounSlab = NounSlab::new();
+        let big_pow = nockvm::noun::Atom::from_ubig(
+            &mut slab,
+            &(ibig::UBig::from(u64::MAX) + ibig::UBig::from(1u64)),
+        )
+        .as_noun();
+        slab.set_root(big_pow);
+        let space = slab.noun_space();
+        let (present, bytes) =
+            decode_pow(&big_pow.in_space(&space)).expect("indirect pow atom must decode");
+        assert!(present);
+        assert!(bytes.is_some_and(|b| !b.is_empty()));
     }
 }

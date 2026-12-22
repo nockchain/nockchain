@@ -741,6 +741,12 @@ impl TryFrom<WalletBalanceData> for v0::BalanceUpdate {
                     .note
                     .required("WalletBalanceData", "note")?
                     .try_into()?;
+                if name != note.tail.name {
+                    return Err(ConversionError::Invalid(
+                        "BalanceEntry outer name does not match inner note name",
+                    )
+                    .into());
+                }
                 Ok((name, note))
             })
             .collect::<Result<Vec<(v0::Name, v0::NoteV0)>, Self::Error>>()?;
