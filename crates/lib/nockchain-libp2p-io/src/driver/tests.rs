@@ -1281,7 +1281,8 @@ fn observed_address_identify_preserves_claimed_ip_evidence_and_remote_discovery(
     let claimed = "/ip4/203.0.113.10/udp/4001/quic-v1".parse().unwrap();
     let excluded: Multiaddr = "/ip4/198.51.100.30/udp/3000/quic-v1".parse().unwrap();
     exclusions.record_permission_denied(&excluded);
-    let discovered: Multiaddr = "/ip4/198.51.100.20/udp/3000/quic-v1".parse().unwrap();
+    let spoofed_third_party: Multiaddr = "/ip4/198.51.100.20/udp/3000/quic-v1".parse().unwrap();
+    let discovered: Multiaddr = "/ip4/198.51.100.1/udp/3001/quic-v1".parse().unwrap();
     let dnsaddr: Multiaddr = "/dnsaddr/example.com".parse().unwrap();
     let metrics = isolated_test_metrics();
     let mut reporting_peers = Vec::new();
@@ -1293,7 +1294,8 @@ fn observed_address_identify_preserves_claimed_ip_evidence_and_remote_discovery(
         observed_address_test_connection(
             &mut swarm, peer, connection, "/ip4/198.51.100.1/udp/3000/quic-v1",
         );
-        // A rejected observation still carries ordinary peer discovery data.
+        // A rejected observation still carries ordinary peer discovery data,
+        // while spoofed third-party listen_addrs must be dropped.
         let invalid = "/ip4/0.0.0.0/udp/4001/quic-v1".parse().unwrap();
         identify_received(
             &mut swarm,
@@ -1303,7 +1305,12 @@ fn observed_address_identify_preserves_claimed_ip_evidence_and_remote_discovery(
             observed_address_test_info(
                 &keypair,
                 &invalid,
-                vec![discovered.clone(), excluded.clone(), dnsaddr.clone()],
+                vec![
+                    discovered.clone(),
+                    spoofed_third_party.clone(),
+                    excluded.clone(),
+                    dnsaddr.clone(),
+                ],
             ),
             &exclusions,
             &metrics,
@@ -23687,5 +23694,183 @@ async fn frontier_reconcile_live_accepted_genesis_resyncs_and_flushes_replay() {
         "test_evidence live_accepted_genesis kernel_tip=0 frontier=1 resyncs=1 \
          real_kernel_block_acks=2 replay_flushes=1 deferred_remaining=0 \
          successor_eligibility_proven=false"
+    );
+}
+
+#[tokio::test]
+async fn inbound_codec_read_failures_surface_close_connection_and_block_repeat_peer() {
+    let config = LibP2PConfig::default();
+    let exclusions = PeerExclusions::default();
+    let metrics = isolated_test_metrics();
+    let state = Arc::new(Mutex::new(P2PState::new(metrics.clone(), 100)));
+
+    let mut victim = start_swarm(
+        config.clone(),
+        Keypair::generate_ed25519(),
+        vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
+        None,
+        connection_limits::ConnectionLimits::default(),
+        None,
+        exclusions.clone(),
+    )
+    .unwrap();
+    let (mut attacker, _trace, raw_request, _raw_response) =
+        crate::test_support::build_req_res_test_swarm_with_protocol_trace(
+            "codec-abuse-attacker",
+            config,
+            Keypair::generate_ed25519(),
+            Vec::new(),
+        )
+        .unwrap();
+    let victim_peer = *victim.local_peer_id();
+    let attacker_peer = *attacker.local_peer_id();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let victim_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = victim.select_next_some().await {
+                break address;
+            }
+        };
+
+        let mut buffered_actions = VecDeque::new();
+        let mut saw_block_peer = false;
+        let mut saw_exclusion_outcome = false;
+
+        // Round 0: 3 truncated streams (UnexpectedEof) close conn1 and record Strong abuse
+        // without contributing a permanent BlockPeer strike.
+        // Round 1: 3 malformed CBOR streams close conn2 (1st corrupt-framing strike; no BlockPeer yet).
+        // Round 2: 3 malformed CBOR streams close conn3 (2nd corrupt-framing strike -> BlockPeer).
+        for (round, payload, expected_kind) in [
+            (0usize, Vec::new(), std::io::ErrorKind::UnexpectedEof),
+            (1usize, b"\xa1\x63Bad\xf6".to_vec(), std::io::ErrorKind::InvalidData),
+            (2usize, b"\xa1\x63Bad\xf6".to_vec(), std::io::ErrorKind::InvalidData),
+        ] {
+            attacker.dial(victim_addr.clone()).unwrap();
+            let conn_id = loop {
+                tokio::select! {
+                    event = victim.select_next_some() => {
+                        if let SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } = event {
+                            assert_eq!(peer_id, attacker_peer);
+                            state.lock().await.track_connection(
+                                connection_id,
+                                peer_id,
+                                endpoint.get_remote_address(),
+                                endpoint.clone(),
+                            );
+                            break connection_id;
+                        }
+                    }
+                    event = attacker.select_next_some() => {
+                        if let SwarmEvent::OutgoingConnectionError { error, .. } = event {
+                            panic!("attacker dial failed in round {round}: {error}");
+                        }
+                    }
+                }
+            };
+
+            let mut received_failures = 0usize;
+            let mut conn_closed = false;
+            for seq in 0..3u64 {
+                raw_request.inject_once(payload.clone());
+                attacker.behaviour_mut().request_response.send_request(
+                    &victim_peer,
+                    NockchainRequest::BatchRequest {
+                        pow: [0; 16],
+                        nonce: (round as u64) * 10 + seq,
+                        items: Vec::new(),
+                    },
+                );
+                while received_failures <= seq as usize {
+                    tokio::select! {
+                        event = victim.select_next_some() => match event {
+                            SwarmEvent::Behaviour(NockchainEvent::InboundCodecFailure(failure)) => {
+                                assert_eq!(failure.peer, attacker_peer);
+                                assert_eq!(failure.connection_id, conn_id);
+                                assert_eq!(failure.kind, expected_kind);
+                                received_failures += 1;
+                                let mut dispatcher =
+                                    SwarmActionDispatcher::Buffered(&mut buffered_actions);
+                                handle_inbound_codec_failure_with_dispatcher(
+                                    &mut victim,
+                                    &mut dispatcher,
+                                    &state,
+                                    &metrics,
+                                    &exclusions,
+                                    &std::collections::HashSet::new(),
+                                    &[],
+                                    &[],
+                                    &[],
+                                    failure,
+                                )
+                                .await;
+                            }
+                            SwarmEvent::ConnectionClosed { connection_id, .. } if connection_id == conn_id => {
+                                conn_closed = true;
+                            }
+                            _ => {}
+                        },
+                        _ = attacker.select_next_some() => {}
+                    }
+                }
+            }
+
+            while !conn_closed {
+                tokio::select! {
+                    event = victim.select_next_some() => {
+                        if let SwarmEvent::ConnectionClosed { connection_id, .. } = event {
+                            if connection_id == conn_id {
+                                conn_closed = true;
+                            }
+                        }
+                    }
+                    _ = attacker.select_next_some() => {}
+                }
+            }
+
+            while let Some(action) = buffered_actions.pop_front() {
+                match action {
+                    SwarmAction::RecordExclusionOutcome { .. } => saw_exclusion_outcome = true,
+                    SwarmAction::BlockPeer { peer_id } => {
+                        assert_eq!(peer_id, attacker_peer);
+                        saw_block_peer = true;
+                        victim.behaviour_mut().allow_block_list.block_peer(peer_id);
+                    }
+                    _ => {}
+                }
+            }
+            if round < 2 {
+                assert!(
+                    saw_exclusion_outcome,
+                    "round {round} closed connection must emit Strong abuse exclusion outcome"
+                );
+                assert!(
+                    !saw_block_peer,
+                    "round {round} must not permanently block peer yet"
+                );
+            }
+        }
+
+        assert!(
+            saw_block_peer,
+            "second corrupt-framing closed connection must escalate to BlockPeer"
+        );
+        assert!(victim
+            .behaviour()
+            .allow_block_list
+            .blocked_peers()
+            .contains(&attacker_peer));
+    })
+    .await
+    .expect("live two-swarm inbound codec abuse escalation test timed out");
+}
+
+#[test]
+fn quic_stream_limit_leaves_headroom_above_request_response_cap() {
+    let config = LibP2PConfig::default();
+    assert_eq!(QUIC_MAX_CONCURRENT_STREAM_LIMIT, 96);
+    assert!(
+        (QUIC_MAX_CONCURRENT_STREAM_LIMIT as usize)
+            > config.request_response_max_concurrent_streams(),
+        "QUIC stream limit must stay above request_response stream cap so ping/identify/kad are never starved"
     );
 }

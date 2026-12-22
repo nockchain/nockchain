@@ -154,6 +154,7 @@ struct ExclusionState {
     peers: HashMap<PeerId, PeerPenalty>,
     ip_history: HashMap<IpAddr, IpHistory>,
     evidence_by_ip: HashMap<IpAddr, IpEvidence>,
+    dynamic_allow_ips: HashSet<IpAddr>,
 }
 
 fn read_state(lock: &RwLock<ExclusionState>) -> RwLockReadGuard<'_, ExclusionState> {
@@ -199,6 +200,21 @@ impl PeerExclusions {
         }
     }
 
+    pub(crate) fn allow_ip(&self, ip: IpAddr) {
+        let ip = canonical_ip(ip);
+        let mut state = write_state(&self.inner);
+        state.dynamic_allow_ips.insert(ip);
+        state.ips.remove(&ip);
+        state.addresses.retain(|key, _| key.ip != ip);
+        state.evidence_by_ip.remove(&ip);
+    }
+
+    pub(crate) fn is_ip_allowlisted(&self, ip: &IpAddr) -> bool {
+        let ip = canonical_ip(*ip);
+        self.config.allow_ips.contains(&ip)
+            || read_state(&self.inner).dynamic_allow_ips.contains(&ip)
+    }
+
     pub(crate) fn address_key(
         &self,
         addr: &Multiaddr,
@@ -224,7 +240,11 @@ impl PeerExclusions {
         if !self.config.enabled || self.config.allow_ips.contains(&ip) {
             return false;
         }
-        read_state(&self.inner)
+        let state = read_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&ip) {
+            return false;
+        }
+        state
             .ips
             .get(&ip)
             .is_some_and(|entry| entry.expires_at > now)
@@ -245,10 +265,14 @@ impl PeerExclusions {
         if !self.config.enabled || self.config.allow_ips.contains(&ip) {
             return false;
         }
+        let state = read_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&ip) {
+            return false;
+        }
         let Some(key) = address_key(addr, expected_peer) else {
             return false;
         };
-        address_is_excluded(&read_state(&self.inner), key, now)
+        address_is_excluded(&state, key, now)
     }
 
     pub(crate) fn record_wrong_peer_id(
@@ -270,11 +294,14 @@ impl PeerExclusions {
         let Some(key) = address_key(address, expected_peer) else {
             return ExclusionOutcome::default();
         };
-        if !self.config.enabled || self.config.allow_ips.contains(&key.ip) {
+        if !self.config.enabled || self.is_ip_allowlisted(&key.ip) {
             return ExclusionOutcome::default();
         }
 
         let mut state = write_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&key.ip) {
+            return ExclusionOutcome::default();
+        }
         prune_state(&mut state, now, &self.config);
         push_event(
             &mut state,
@@ -333,11 +360,14 @@ impl PeerExclusions {
         let Some(key) = address_key(address, Some(peer_id)) else {
             return ExclusionOutcome::default();
         };
-        if !self.config.enabled || self.config.allow_ips.contains(&key.ip) {
+        if !self.config.enabled || self.is_ip_allowlisted(&key.ip) {
             return ExclusionOutcome::default();
         }
 
         let mut state = write_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&key.ip) {
+            return ExclusionOutcome::default();
+        }
         prune_state(&mut state, now, &self.config);
         push_event(
             &mut state,
@@ -436,11 +466,14 @@ impl PeerExclusions {
         let Some(key) = address_key(address, expected_peer) else {
             return ExclusionOutcome::default();
         };
-        if !self.config.enabled || self.config.allow_ips.contains(&key.ip) {
+        if !self.config.enabled || self.is_ip_allowlisted(&key.ip) {
             return ExclusionOutcome::default();
         }
 
         let mut state = write_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&key.ip) {
+            return ExclusionOutcome::default();
+        }
         prune_state(&mut state, now, &self.config);
         push_event(
             &mut state,
@@ -488,7 +521,7 @@ impl PeerExclusions {
 
     pub(crate) fn record_positive_ip(&self, ip: IpAddr) {
         let ip = canonical_ip(ip);
-        if !self.config.enabled || self.config.allow_ips.contains(&ip) {
+        if !self.config.enabled || self.is_ip_allowlisted(&ip) {
             return;
         }
         let now = Instant::now();
@@ -577,7 +610,7 @@ impl PeerExclusions {
         now: Instant,
     ) -> Option<IpExclusionOutcome> {
         let ip = canonical_ip(ip);
-        if !self.config.enabled || self.config.allow_ips.contains(&ip) {
+        if !self.config.enabled || self.is_ip_allowlisted(&ip) {
             return None;
         }
         if peer_count < self.config.same_ip_kad_entry_threshold
@@ -587,6 +620,9 @@ impl PeerExclusions {
         }
 
         let mut state = write_state(&self.inner);
+        if state.dynamic_allow_ips.contains(&ip) {
+            return None;
+        }
         prune_state(&mut state, now, &self.config);
         push_event(
             &mut state,

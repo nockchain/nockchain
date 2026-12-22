@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::PeerId;
@@ -23,6 +24,81 @@ const HIGH_PRIORITY_QUEUE_MAX_TOTAL: usize = 16_384;
 const HIGH_PRIORITY_QUEUE_MAX_PER_KEY: usize = 512;
 const LOW_PRIORITY_QUEUE_MAX_TOTAL: usize = 8_192;
 const LOW_PRIORITY_QUEUE_MAX_PER_KEY: usize = 256;
+const GOSSIP_MAX_QUEUED_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+const GOSSIP_MAX_QUEUED_BYTES_PER_PEER: usize = 16 * 1024 * 1024;
+const RESPONSE_MAX_QUEUED_BYTES_TOTAL: usize = 256 * 1024 * 1024;
+const RESPONSE_MAX_QUEUED_BYTES_PER_PEER: usize = 128 * 1024 * 1024;
+const DEFERRED_BLOCK_MAX_QUEUED_BYTES_TOTAL: usize = 96 * 1024 * 1024;
+const DEFERRED_BLOCK_MAX_QUEUED_BYTES_PER_PEER: usize = 96 * 1024 * 1024;
+const LOW_PRIORITY_MAX_QUEUED_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+const LOW_PRIORITY_MAX_QUEUED_BYTES_PER_PEER: usize = 16 * 1024 * 1024;
+const MIN_SLAB_CHARGE_BYTES: usize = 256;
+
+#[derive(Default)]
+struct QueueByteUsage {
+    total_bytes: usize,
+    per_peer_bytes: HashMap<PeerId, usize>,
+}
+
+struct QueueByteBudget {
+    max_total_bytes: usize,
+    max_per_peer_bytes: usize,
+    usage: Mutex<QueueByteUsage>,
+}
+
+impl QueueByteBudget {
+    fn new(max_total_bytes: usize, max_per_peer_bytes: usize) -> Self {
+        Self {
+            max_total_bytes,
+            max_per_peer_bytes,
+            usage: Mutex::new(QueueByteUsage::default()),
+        }
+    }
+
+    fn try_reserve(self: &Arc<Self>, peer: Option<PeerId>, bytes: usize) -> Option<QueueByteLease> {
+        let charged = bytes.max(MIN_SLAB_CHARGE_BYTES);
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let next_total = usage.total_bytes.saturating_add(charged);
+        if next_total > self.max_total_bytes {
+            return None;
+        }
+        if let Some(peer_id) = peer {
+            let current_peer = usage.per_peer_bytes.get(&peer_id).copied().unwrap_or(0);
+            let next_peer = current_peer.saturating_add(charged);
+            if next_peer > self.max_per_peer_bytes {
+                return None;
+            }
+            usage.per_peer_bytes.insert(peer_id, next_peer);
+        }
+        usage.total_bytes = next_total;
+        Some(QueueByteLease {
+            budget: Arc::clone(self),
+            peer,
+            bytes: charged,
+        })
+    }
+}
+
+struct QueueByteLease {
+    budget: Arc<QueueByteBudget>,
+    peer: Option<PeerId>,
+    bytes: usize,
+}
+
+impl Drop for QueueByteLease {
+    fn drop(&mut self) {
+        let mut usage = self.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.total_bytes = usage.total_bytes.saturating_sub(self.bytes);
+        if let Some(peer_id) = self.peer {
+            if let Some(entry) = usage.per_peer_bytes.get_mut(&peer_id) {
+                *entry = entry.saturating_sub(self.bytes);
+                if *entry == 0 {
+                    usage.per_peer_bytes.remove(&peer_id);
+                }
+            }
+        }
+    }
+}
 
 /// A shared process-local monotonic clock for native service, queue and flush events.
 ///
@@ -80,6 +156,7 @@ enum TrafficCopAction {
     Peek {
         path: NounSlab,
         queued_at: Instant,
+        _byte_lease: Option<QueueByteLease>,
         result: oneshot::Sender<Result<Option<NounSlab>, NockAppError>>,
     },
 }
@@ -88,6 +165,7 @@ struct TrafficCopPoke {
     queued_at: Instant,
     wire: WireRepr,
     cause: NounSlab,
+    _byte_lease: Option<QueueByteLease>,
     timing: Option<oneshot::Sender<Duration>>,
     observer: Option<NativePokeObserver>,
     enable: Pin<Box<dyn Future<Output = bool> + Send>>,
@@ -138,6 +216,10 @@ pub(crate) struct TrafficCop {
     responses: key_fair_queue::Sender<PeerId, TrafficCopPoke>,
     gossip: key_fair_queue::Sender<PeerId, TrafficCopPoke>,
     low_priority: key_fair_queue::Sender<Option<PeerId>, TrafficCopAction>,
+    response_budget: Arc<QueueByteBudget>,
+    gossip_budget: Arc<QueueByteBudget>,
+    deferred_block_budget: Arc<QueueByteBudget>,
+    low_priority_budget: Arc<QueueByteBudget>,
     /// Unix timestamp of the last successful TrafficCop kernel operation.
     /// See `unix_now` docstring above. Exposed via `last_poke_completed_at()`
     /// for libp2p-watchdog stall detection independent of the driver
@@ -197,7 +279,19 @@ impl TrafficCop {
                 responses,
                 gossip,
                 low_priority,
-                last_poke_completed_at: Arc::new(AtomicU64::new(unix_now())),
+                response_budget: Arc::new(QueueByteBudget::new(
+                    RESPONSE_MAX_QUEUED_BYTES_TOTAL, RESPONSE_MAX_QUEUED_BYTES_PER_PEER,
+                )),
+                gossip_budget: Arc::new(QueueByteBudget::new(
+                    GOSSIP_MAX_QUEUED_BYTES_TOTAL, GOSSIP_MAX_QUEUED_BYTES_PER_PEER,
+                )),
+                deferred_block_budget: Arc::new(QueueByteBudget::new(
+                    DEFERRED_BLOCK_MAX_QUEUED_BYTES_TOTAL, DEFERRED_BLOCK_MAX_QUEUED_BYTES_PER_PEER,
+                )),
+                low_priority_budget: Arc::new(QueueByteBudget::new(
+                    LOW_PRIORITY_MAX_QUEUED_BYTES_TOTAL, LOW_PRIORITY_MAX_QUEUED_BYTES_PER_PEER,
+                )),
+                last_poke_completed_at: Arc::new(unix_now().into()),
             },
             TrafficCopQueues {
                 system_high,
@@ -243,39 +337,94 @@ impl TrafficCop {
     ) -> Result<PokeResult, NockAppError> {
         let (result_tx, result_rx) = oneshot::channel();
         let queued_at = Instant::now();
-        let action = |wire| TrafficCopPoke {
-            queued_at,
-            wire,
-            cause,
-            timing,
-            observer,
-            enable,
-            result: result_tx,
-        };
+        let slab_bytes = cause.allocated_bytes() as usize;
         let (peer_id, lane) = match wire {
             HighPriorityWire::Peer(wire) => {
                 // One serial flush worker can have one leased block queued.
                 // Keep room for it so a full response lane cannot repeatedly
                 // restore and immediately rearm the same deferred batch.
-                let (peer, queue, lane, reserve) = match wire {
-                    Libp2pWire::Response(peer) => (peer, &self.responses, "response", 1),
-                    Libp2pWire::Gossip(peer) => (peer, &self.gossip, "gossip", 0),
+                let (peer, queue, budget, lane, reserve) = match wire {
+                    Libp2pWire::Response(peer) => {
+                        (peer, &self.responses, &self.response_budget, "response", 1)
+                    }
+                    Libp2pWire::Gossip(peer) => {
+                        (peer, &self.gossip, &self.gossip_budget, "gossip", 0)
+                    }
+                };
+                let wire_repr = wire.to_wire();
+                let Some(byte_lease) = budget.try_reserve(Some(peer), slab_bytes) else {
+                    return Err(NockAppError::MPSCFullError(IOAction::Poke {
+                        wire: wire_repr,
+                        poke: cause,
+                        ack_channel: oneshot::channel().0,
+                        timeout: None,
+                        observer: None,
+                    }));
                 };
                 queue
-                    .send_reserving(peer, action(wire.to_wire()), reserve)
+                    .send_reserving(
+                        peer,
+                        TrafficCopPoke {
+                            queued_at,
+                            wire: wire_repr,
+                            cause,
+                            _byte_lease: Some(byte_lease),
+                            timing,
+                            observer,
+                            enable,
+                            result: result_tx,
+                        },
+                        reserve,
+                    )
                     .map_err(peer_poke_error)?;
                 (Some(peer), lane)
             }
             HighPriorityWire::DeferredBlock(peer) => {
-                let wire = Libp2pWire::Response(peer).to_wire();
+                let wire_repr = Libp2pWire::Response(peer).to_wire();
+                let Some(byte_lease) = self
+                    .deferred_block_budget
+                    .try_reserve(Some(peer), slab_bytes)
+                else {
+                    return Err(NockAppError::MPSCFullError(IOAction::Poke {
+                        wire: wire_repr,
+                        poke: cause,
+                        ack_channel: oneshot::channel().0,
+                        timeout: None,
+                        observer: None,
+                    }));
+                };
                 self.responses
-                    .send(peer, action(wire))
+                    .send(
+                        peer,
+                        TrafficCopPoke {
+                            queued_at,
+                            wire: wire_repr,
+                            cause,
+                            _byte_lease: Some(byte_lease),
+                            timing,
+                            observer,
+                            enable,
+                            result: result_tx,
+                        },
+                    )
                     .map_err(peer_poke_error)?;
                 (Some(peer), "deferred")
             }
-            HighPriorityWire::System(wire) => {
+            HighPriorityWire::System(wire_repr) => {
                 self.system_high_priority_pokes
-                    .send((), action(wire))
+                    .send(
+                        (),
+                        TrafficCopPoke {
+                            queued_at,
+                            wire: wire_repr,
+                            cause,
+                            _byte_lease: None,
+                            timing,
+                            observer,
+                            enable,
+                            result: result_tx,
+                        },
+                    )
                     .map_err(key_fair_queue_error_to_nockapp)?;
                 (None, "system")
             }
@@ -303,10 +452,24 @@ impl TrafficCop {
     ) -> Result<PokeResult, NockAppError> {
         let (result_tx, result_rx) = oneshot::channel();
         let queued_at = Instant::now();
+        let byte_lease = match peer_id {
+            Some(peer) => {
+                let slab_bytes = cause.allocated_bytes() as usize;
+                let Some(lease) = self.low_priority_budget.try_reserve(Some(peer), slab_bytes)
+                else {
+                    return Err(NockAppError::OtherError(String::from(
+                        "traffic cop byte budget is full",
+                    )));
+                };
+                Some(lease)
+            }
+            None => None,
+        };
         let action = TrafficCopAction::Poke(TrafficCopPoke {
             queued_at,
             wire,
             cause,
+            _byte_lease: byte_lease,
             timing,
             observer: None,
             enable,
@@ -332,9 +495,23 @@ impl TrafficCop {
         path: NounSlab,
     ) -> Result<Option<NounSlab>, NockAppError> {
         let (result_tx, result_rx) = oneshot::channel();
+        let byte_lease = match peer_id {
+            Some(peer) => {
+                let slab_bytes = path.allocated_bytes() as usize;
+                let Some(lease) = self.low_priority_budget.try_reserve(Some(peer), slab_bytes)
+                else {
+                    return Err(NockAppError::OtherError(String::from(
+                        "traffic cop byte budget is full",
+                    )));
+                };
+                Some(lease)
+            }
+            None => None,
+        };
         let action = TrafficCopAction::Peek {
             path,
             queued_at: Instant::now(),
+            _byte_lease: byte_lease,
             result: result_tx,
         };
         self.low_priority
@@ -514,6 +691,7 @@ async fn process_poke(
         observer,
         enable,
         result,
+        _byte_lease,
     }: TrafficCopPoke,
     dispatch: DispatchContext,
     last_poke_completed_at: &Arc<AtomicU64>,
@@ -598,6 +776,7 @@ async fn process_low_priority_action(
             path,
             queued_at,
             result,
+            _byte_lease,
         } => {
             let started_at = Instant::now();
             debug!(
@@ -668,6 +847,7 @@ mod tests {
                 observer: None,
                 enable: Box::pin(async { true }),
                 result,
+                _byte_lease: None,
             },
             receiver,
         )
@@ -808,6 +988,7 @@ mod tests {
                         path: slab(0),
                         queued_at: Instant::now(),
                         result: peek_result,
+                        _byte_lease: None,
                     },
                 )
                 .expect("peek should queue");
@@ -889,5 +1070,39 @@ mod tests {
     #[tokio::test]
     async fn queued_low_poke_is_served_after_eight_peer_pokes_despite_system_pokes() {
         queued_low_work_survives_interleaved_system_work(false).await;
+    }
+
+    #[test]
+    fn queue_byte_budget_enforces_per_peer_and_total_caps_and_releases_on_drop() {
+        let budget = Arc::new(QueueByteBudget::new(4096, 2048));
+        let peer_a = PeerId::random();
+        let peer_b = PeerId::random();
+        let peer_c = PeerId::random();
+
+        let lease_a1 = budget
+            .try_reserve(Some(peer_a), 1536)
+            .expect("peer_a under cap should reserve");
+        assert!(
+            budget.try_reserve(Some(peer_a), 1024).is_none(),
+            "peer_a exceeding per-peer cap must be rejected"
+        );
+        let lease_b1 = budget
+            .try_reserve(Some(peer_b), 2048)
+            .expect("peer_b under both caps should reserve");
+        assert!(
+            budget.try_reserve(Some(peer_c), 1024).is_none(),
+            "peer_c exceeding global cap must be rejected"
+        );
+
+        drop(lease_a1);
+        let lease_a2 = budget
+            .try_reserve(Some(peer_a), 1536)
+            .expect("released peer_a bytes must be reusable");
+        drop(lease_a2);
+        drop(lease_b1);
+
+        let usage = budget.usage.lock().expect("lock usage");
+        assert_eq!(usage.total_bytes, 0);
+        assert!(usage.per_peer_bytes.is_empty());
     }
 }

@@ -45,60 +45,6 @@ pub(super) async fn handle_inbound_request(
     req_res_limits: ReqResRuntimeLimits,
     peer_exclusions: PeerExclusions,
 ) -> Result<(), NockAppError> {
-    if let NockchainRequest::BatchRequest { items, .. } = &request {
-        metrics.gen2_batch_requests_received.increment();
-        metrics.gen2_batch_items_received.fetch_add(items.len());
-        debug!(
-            peer = %peer,
-            item_count = items.len(),
-            "Nous req-res inbound gen2 batch received"
-        );
-        if let Err(err) = validate_batch_request_items(items) {
-            record_batch_rejection(&metrics, BatchRejectReason::Malformed);
-            warn!(
-                peer = %peer,
-                reject_reason = "malformed",
-                error = %err,
-                "Rejecting malformed batch request"
-            );
-            return Ok(());
-        }
-        if let Err(violation) = validate_batch_request_top_level_limits(items, req_res_limits) {
-            match violation {
-                BatchTopLevelLimitViolation::TooManyItems {
-                    item_count,
-                    max_items,
-                } => {
-                    record_batch_rejection(&metrics, BatchRejectReason::TooManyItems);
-                    warn!(
-                        peer = %peer,
-                        generation = "gen2",
-                        reject_reason = "too_many_items",
-                        item_count,
-                        configured_cap = max_items,
-                        "Rejecting over-limit batch request before execution"
-                    );
-                }
-                BatchTopLevelLimitViolation::TooManyBytes {
-                    payload_bytes,
-                    max_bytes,
-                } => {
-                    record_batch_rejection(&metrics, BatchRejectReason::TooManyBytes);
-                    warn!(
-                        peer = %peer,
-                        generation = "gen2",
-                        reject_reason = "too_many_bytes",
-                        item_count = items.len(),
-                        observed_bytes = payload_bytes,
-                        configured_cap = max_bytes,
-                        "Rejecting over-limit batch request before execution"
-                    );
-                }
-            }
-            return Ok(());
-        }
-    }
-
     match &request {
         NockchainRequest::BatchRequest { .. } => {
             let admission = driver_state.lock().await.admit_request_from_connection(
@@ -154,6 +100,89 @@ pub(super) async fn handle_inbound_request(
                 IpBucketAdmission::Admitted { .. } => {}
             }
         }
+        NockchainRequest::AuthenticatedGossip { .. } => {}
+    }
+
+    if let NockchainRequest::BatchRequest { items, .. } = &request {
+        metrics.gen2_batch_requests_received.increment();
+        metrics.gen2_batch_items_received.fetch_add(items.len());
+        debug!(
+            peer = %peer,
+            item_count = items.len(),
+            "Nous req-res inbound gen2 batch received"
+        );
+        if let Err(err) = validate_batch_request_items(items) {
+            record_batch_rejection(&metrics, BatchRejectReason::Malformed);
+            warn!(
+                peer = %peer,
+                reject_reason = "malformed",
+                error = %err,
+                "Rejecting malformed batch request"
+            );
+            record_local_peer_abuse(
+                &swarm_tx,
+                &driver_state,
+                &metrics,
+                &peer_exclusions,
+                peer,
+                LocalPeerAbuseAddress::Connection(connection_id),
+                LocalPeerAbuseKind::InboundAdmissionRejected,
+                LocalPeerAbuseSeverity::Weak,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Err(violation) = validate_batch_request_top_level_limits(items, req_res_limits) {
+            match violation {
+                BatchTopLevelLimitViolation::TooManyItems {
+                    item_count,
+                    max_items,
+                } => {
+                    record_batch_rejection(&metrics, BatchRejectReason::TooManyItems);
+                    warn!(
+                        peer = %peer,
+                        generation = "gen2",
+                        reject_reason = "too_many_items",
+                        item_count,
+                        configured_cap = max_items,
+                        "Rejecting over-limit batch request before execution"
+                    );
+                }
+                BatchTopLevelLimitViolation::TooManyBytes {
+                    payload_bytes,
+                    max_bytes,
+                } => {
+                    record_batch_rejection(&metrics, BatchRejectReason::TooManyBytes);
+                    warn!(
+                        peer = %peer,
+                        generation = "gen2",
+                        reject_reason = "too_many_bytes",
+                        item_count = items.len(),
+                        observed_bytes = payload_bytes,
+                        configured_cap = max_bytes,
+                        "Rejecting over-limit batch request before execution"
+                    );
+                }
+            }
+            record_local_peer_abuse(
+                &swarm_tx,
+                &driver_state,
+                &metrics,
+                &peer_exclusions,
+                peer,
+                LocalPeerAbuseAddress::Connection(connection_id),
+                LocalPeerAbuseKind::InboundAdmissionRejected,
+                LocalPeerAbuseSeverity::Weak,
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    match &request {
+        NockchainRequest::BatchRequest { .. } => {}
         NockchainRequest::AuthenticatedGossip { .. } => {
             let admission = driver_state.lock().await.admit_gossip_from_connection(
                 connection_id, req_res_limits.gossip_bucket_capacity,

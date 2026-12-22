@@ -29,7 +29,7 @@ const HEARD_ELDERS_MAX_IDS: usize = 24;
 /// arena, stack, and back-reference representation. This cap bounds that
 /// amplification before the decoder allocates an attacker-selected number of
 /// nodes.
-pub(crate) const NETWORK_CUE_MAX_NODES: usize = 1_000_000;
+pub(crate) const NETWORK_CUE_MAX_NODES: usize = 4_000_000;
 // Depth is measured after resolving shared subtrees, before a kernel poke.
 // Sized well above valid consensus blocks and transactions (including deep
 // witness.hax preimages and 2,048-leaf note-data) so transport cueing cannot
