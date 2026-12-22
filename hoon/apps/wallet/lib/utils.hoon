@@ -121,10 +121,19 @@
   ==
 ::
 ++  output-metadata-matches
-  |=  [meta=lock-metadata:wt root=hash:transact nd=note-data:v1:transact]
+  |=  [meta=lock-metadata:wt root=hash:transact out=tx-output]
   ^-  ?
   =?  meta  ?=(^ -.meta)  [%1 %lock meta]
   ?>  ?=(@ -.meta)
+  =/  nd=note-data:v1:transact  data.out
+  =/  normalized=seeds:v1:transact
+    %-  z-silt:zo
+    (turn seds.out |=(sed=seed:v1:transact sed(output-source ~)))
+  =/  expected-source=source:transact  [(hash:seeds:v1:transact normalized) %.n]
+  ?.  %+  levy  seds.out
+      |=  sed=seed:v1:transact
+      ?~(output-source.sed %.y =(u.output-source.sed expected-source))
+    %.n
   =/  lok  (~(get z-by:zo nd) %lock)
   =/  dep  (~(get z-by:zo nd) %bridge)
   =/  wit  (~(get z-by:zo nd) %bridge-w)
@@ -146,12 +155,22 @@
         =(~ wit)
         (lth evm-addr.meta (bex 160))
         =(dep [~ %0 %base (evm-address-to-based:bridge evm-addr.meta)])
+        %+  levy  seds.out
+        |=  sed=seed:v1:transact
+        ?&  =((~(get z-by:zo note-data.sed) %bridge) dep)
+            =(output-source.sed [~ expected-source])
+        ==
     ==
       %bridge-withdrawal
     ?&  =(root root.meta)
         =(~ lok)
         =(~ dep)
         =(wit [~ %0 beid.meta base-hash.meta root.meta base-batch-end.meta])
+        %+  levy  seds.out
+        |=  sed=seed:v1:transact
+        ?&  =((~(get z-by:zo note-data.sed) %bridge-w) wit)
+            =(output-source.sed [~ expected-source])
+        ==
     ==
   ==
 ::
@@ -163,7 +182,7 @@
   |=  [root=hash:transact out=tx-output]
   =/  meta  (~(get z-by:zo metadata) (first:nname:transact root))
   ?~  meta  %.n
-  (output-metadata-matches u.meta root data.out)
+  (output-metadata-matches u.meta root out)
 ::
 ++  tx-output-notes
   |=  [groups=tx-outputs height=page-number:transact]
@@ -232,11 +251,21 @@
     ?~  sg  %.n
     =/  lok=sig:v0:transact  u.ml
     ?.  (based:sig:v0:transact lok)  %.n
+    =/  seeds-list=(list seed:v1:transact)  ~(tap z-in:zo seeds.+.sp)
+    ?~  seeds-list  %.n
+    =/  expected-parent=hash:transact  parent-hash.i.seeds-list
+    ?.  %+  levy  t.seeds-list
+        |=(s=seed:v1:transact =(parent-hash.s expected-parent))
+      %.n
     =/  known=(unit nnote:transact)  (mole |.((get-note nn)))
     =/  matches=?
       ?~  known  %.y
       ?.  ?=(^ -.u.known)  %.n
-      =(sig.u.known lok)
+      ?&  =(nn name.u.known)
+          =(sig.u.known lok)
+          =(expected-parent (hash:nnote:v0:transact u.known))
+          (check-gifts-and-fee:spend:v1:transact sp u.known)
+      ==
     ?&  matches
         ?|  =(-.nn (first:new:nname:v0:t lok %.n))
             =(-.nn (first:new:nname:v0:t lok %.y))
@@ -271,6 +300,22 @@
     =/  sc=(unit spend-condition:transact)  (committed-condition lmp -.nn)
     ?~  sc  %.n
     ?.  =(u.meta u.sc)  %.n
+    =/  seeds-list=(list seed:v1:transact)  ~(tap z-in:zo seeds.+.sp)
+    ?~  seeds-list  %.n
+    =/  expected-parent=hash:transact  parent-hash.i.seeds-list
+    ?.  %+  levy  t.seeds-list
+        |=(s=seed:v1:transact =(parent-hash.s expected-parent))
+      %.n
+    =/  known=(unit nnote:transact)  (mole |.((get-note nn)))
+    =/  note-matches=?
+      ?~  known  %.y
+      ?.  ?=(@ -.u.known)  %.n
+      ?.  =(%1 version.u.known)  %.n
+      ?&  =(nn name.u.known)
+          (verify-parent-hashes:spend-1:v1:transact +.sp u.known)
+          (check-gifts-and-fee:spend:v1:transact sp u.known)
+      ==
+    ?.  note-matches  %.n
     ?:  =(~ pkh.u.wit)  %.y
     =/  keys=(z-set:zo hash:transact)  ~(key z-by:zo pkh.u.wit)
     ?&  (lien u.sc |=(lp=lock-primitive:transact ?=(%pkh -.lp)))
@@ -1308,7 +1353,7 @@
             ?~  m-note
               %+  rap  3
               :~  '\0a- '  (name:v1:display nname)
-                  ': input note not in synced balance (already spent or not owned)'
+                  ': [UNVERIFIED] input note not in synced balance (amount and parent hash not checked)'
               ==
             =/  note=nnote:transact  u.m-note
             ?@  -.note
@@ -1322,7 +1367,7 @@
           ?~  m-note
             %+  rap  3
             :~  '\0a- '  (name:v1:display name)
-                ': input note not in synced balance (already spent or not owned)'
+                ': [UNVERIFIED] input note not in synced balance (amount and parent hash not checked)'
             ==
           =/  out-note=nnote:transact  u.m-note
           ?^  -.out-note

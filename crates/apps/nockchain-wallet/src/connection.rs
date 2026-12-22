@@ -3,7 +3,7 @@ use http::Uri;
 use nockapp::noun::slab::NounSlab;
 use nockapp::NockAppError;
 use nockapp_grpc::{private_nockapp, public_nockchain};
-use tracing::info;
+use tracing::{info, warn};
 use wallet_tx_builder::adapter::NormalizedSnapshot;
 
 use crate::command::ClientType;
@@ -161,6 +161,31 @@ pub(crate) struct BalanceSyncResult {
     pub normalized_snapshot: Option<NormalizedSnapshot>,
 }
 
+fn warn_if_plaintext_remote_endpoint(kind: &str, endpoint: &str) {
+    let Ok(uri) = endpoint.parse::<Uri>() else {
+        return;
+    };
+    if uri.scheme_str() != Some("http") {
+        return;
+    }
+    let Some(host) = uri.host() else {
+        return;
+    };
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        warn!(
+            target: "nockchain_wallet::connection",
+            kind,
+            endpoint = %endpoint,
+            "Connecting to non-loopback gRPC server over plaintext HTTP; use https:// or a local node for transport integrity"
+        );
+    }
+}
+
 pub(crate) async fn sync_wallet_balance(
     wallet: &mut Wallet,
     target: &GrpcTarget,
@@ -169,6 +194,7 @@ pub(crate) async fn sync_wallet_balance(
 ) -> Result<BalanceSyncResult, NockAppError> {
     match target {
         GrpcTarget::Private { endpoint } => {
+            warn_if_plaintext_remote_endpoint(target.label(), endpoint);
             let mut client = private_nockapp::PrivateNockAppGrpcClient::connect(endpoint.clone())
                 .await
                 .map_err(|err| connection_error(target.label(), endpoint, err))?;
@@ -183,6 +209,7 @@ pub(crate) async fn sync_wallet_balance(
             Wallet::update_balance_grpc_private(&mut client, pubkeys, tracked_names).await
         }
         GrpcTarget::Public { endpoint } => {
+            warn_if_plaintext_remote_endpoint(target.label(), endpoint);
             let mut client = public_nockchain::PublicNockchainGrpcClient::connect(endpoint.clone())
                 .await
                 .map_err(|err| connection_error(target.label(), endpoint, err))?;

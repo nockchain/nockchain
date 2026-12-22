@@ -30,9 +30,10 @@ use wallet_tx_builder::types::{
 use super::*;
 use crate::command::WalletWire;
 use crate::create_tx::{
-    decode_fund_spend_policy, ensure_manual_planner_parity, fund_candidate_height,
-    ActiveSignerEntryNoun, FundSpendPolicyNoun, MigrateV0NotesSummary, MigrateV0SignerSummary,
-    PlannerBlockchainConstantsNoun, PlannerNoteDataConstantsNoun, SigningKeyLockMatcher,
+    checked_block_height, decode_fund_spend_policy, ensure_manual_planner_parity,
+    fund_candidate_height, ActiveSignerEntryNoun, FundSpendPolicyNoun, MigrateV0NotesSummary,
+    MigrateV0SignerSummary, PlannerBlockchainConstantsNoun, PlannerNoteDataConstantsNoun,
+    SigningKeyLockMatcher,
 };
 use crate::recipient::{planner_recipient_outputs, RecipientSpec, BRIDGE_LOCK_ROOT_DEFAULT_B58};
 
@@ -292,6 +293,46 @@ fn note_v1_with_lock(name: Name, origin_page: u64, assets: u64, lock: Lock) -> v
         note_data,
         Nicks(assets as usize),
     ))
+}
+
+fn unlocked_v0_note_hash(note: &v0::NoteV0) -> Hash {
+    use nockchain_math::zoon::zset::ZSet;
+    use nockchain_types::tx_engine::v1::hashable::{hash_leaf_atom, hash_leaf_null, hash_pair};
+
+    let nil = hash_leaf_null();
+    let timelock_hash = nil.clone();
+    let head_hash = hash_pair(
+        &hash_leaf_atom(0).expect("v0 version"),
+        &hash_pair(
+            &hash_leaf_atom(note.head.origin_page.0.as_u64()).expect("origin_page"),
+            &timelock_hash,
+        ),
+    );
+    let name_hash = hash_pair(
+        &note.tail.name.first,
+        &hash_pair(&note.tail.name.last, &nil),
+    );
+    let keys = ZSet::try_from_items(note.tail.lock.pubkeys.clone()).expect("v0 lock keys");
+    let pubkeys = keys.fold_tree(nil.clone(), |key, left, right| {
+        hash_pair(
+            &key.pkh_hash().expect("v0 pubkey hash"),
+            &hash_pair(&left, &right),
+        )
+    });
+    let sig_hash = hash_pair(
+        &hash_leaf_atom(note.tail.lock.keys_required).expect("threshold"),
+        &pubkeys,
+    );
+    let source_hash = hash_pair(
+        &note.tail.source.hash,
+        &hash_leaf_atom(if note.tail.source.is_coinbase { 0 } else { 1 }).expect("is_coinbase"),
+    );
+    let assets_hash = hash_leaf_atom(note.tail.assets.0 as u64).expect("assets");
+    let tail_hash = hash_pair(
+        &name_hash,
+        &hash_pair(&sig_hash, &hash_pair(&source_hash, &assets_hash)),
+    );
+    hash_pair(&head_hash, &tail_hash)
 }
 
 fn note_v0_with_lock(name: Name, origin_page: u64, assets: u64, lock: v0::Lock) -> v1::Note {
@@ -885,6 +926,54 @@ fn timelock_cli_allows_fully_open_interval() {
     assert!(range.absolute().min.is_none() && range.absolute().max.is_none());
     assert!(range.relative().min.is_none() && range.relative().max.is_none());
     assert!(!range.has_upper_bound());
+}
+
+#[test]
+fn timelock_cli_rejects_non_based_bounds() {
+    let prime = nockchain_math::belt::PRIME;
+    let valid_max = format!("{}..{}", prime - 2, prime - 1);
+    assert!(valid_max.parse::<TimelockRangeCli>().is_ok());
+
+    for bad in [prime, u64::MAX] {
+        assert!(TimelockRangeCli::from_bounds(Some(bad), None).is_err());
+        assert!(TimelockRangeCli::from_bounds(None, Some(bad)).is_err());
+        assert!(format!("{bad}..").parse::<TimelockRangeCli>().is_err());
+        assert!(format!("..{bad}").parse::<TimelockRangeCli>().is_err());
+        assert!(format!("relative=..{bad}")
+            .parse::<crate::command::TimelockIntentCli>()
+            .is_err());
+    }
+}
+
+#[test]
+fn checked_block_height_and_planner_constants_reject_non_based_heights() {
+    let prime = nockchain_math::belt::PRIME;
+    assert_eq!(
+        checked_block_height(prime - 1, "bythos_phase").expect("PRIME - 1 fits"),
+        BlockHeight(Belt::try_from(prime - 1).expect("valid height"))
+    );
+    assert!(checked_block_height(prime, "bythos_phase").is_err());
+    assert!(checked_block_height(u64::MAX, "bythos_phase").is_err());
+
+    let bad_constants = PlannerBlockchainConstantsNoun {
+        _v1_phase: 40_000,
+        bythos_phase: prime,
+        data: PlannerNoteDataConstantsNoun {
+            _max_size: 2_048,
+            min_fee: 256,
+        },
+        base_fee: 128,
+        input_fee_divisor: 4,
+        coinbase_timelock_min: 99,
+    };
+    let wrapped = Some(Some(bad_constants));
+    let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let noun = wrapped.to_noun(&mut slab);
+    let space = slab.noun_space();
+    assert!(
+        Option::<Option<PlannerBlockchainConstantsNoun>>::from_noun(&noun, &space).is_err(),
+        "non-based bythos_phase in blockchain constants must be rejected"
+    );
 }
 
 #[test]
@@ -3924,13 +4013,18 @@ mod security_regressions {
         };
         let input = unlocked_v0_name(&lock, 24);
         let note = note_v0_with_lock(input.clone(), 1, 3_000, lock.clone());
+        let expected_parent_hash = match &note {
+            v1::Note::V0(v0_note) => unlocked_v0_note_hash(v0_note),
+            v1::Note::V1(_) => unreachable!("expected v0 note"),
+        };
         apply_balance_update(
             &mut wallet,
             balance_page(1, 25, vec![(input.clone(), note)]),
         )
         .await?;
 
-        let (seed, output) = lock_output(simple_pkh_lock(hash(34)));
+        let (mut seed, output) = lock_output(simple_pkh_lock(hash(34)));
+        seed.parent_hash = expected_parent_hash;
         let (_, Spend::Witness(mut signing_payload), _) =
             make_v1_spend(&make_spend_condition(1, vec![hash(35)]))
         else {
@@ -3951,12 +4045,12 @@ mod security_regressions {
             input.clone(),
             Spend::Legacy(Spend0 {
                 signature: Signature(Vec::new()),
-                seeds: signing_payload.seeds,
-                fee: signing_payload.fee,
+                seeds: signing_payload.seeds.clone(),
+                fee: signing_payload.fee.clone(),
             }),
         )])
         .to_noun(&mut slab);
-        let locks = ZMap::try_from_entries(vec![(input.clone(), lock)])
+        let locks = ZMap::try_from_entries(vec![(input.clone(), lock.clone())])
             .expect("legacy lock map")
             .to_noun(&mut slab);
         let inputs = T(&mut slab, &[D(0), locks]);
@@ -3970,10 +4064,10 @@ mod security_regressions {
             ),
             _ => unreachable!("expected lock metadata"),
         };
-        let outputs = OutputLockMap(vec![output]).to_noun(&mut slab);
+        let outputs = OutputLockMap(vec![output.clone()]).to_noun(&mut slab);
         let metadata = T(&mut slab, &[inputs, outputs]);
         let witness = WitnessData::Signatures(SignatureMap(vec![(
-            input,
+            input.clone(),
             Signature(vec![(master.pubkey.clone(), signature)]),
         )]))
         .to_noun(&mut slab);
@@ -3986,6 +4080,40 @@ mod security_regressions {
         let shown = wallet.app.poke(SystemWire.to_wire(), show).await?;
         assert_eq!(effect_exit_code(&shown), Some(0));
         assert!(markdown_in(&shown, "Number of Signers on Every Input: 1"));
+
+        // Tampering parent_hash on a synced v0 note must be rejected by show-tx.
+        let mut tampered_payload = signing_payload.clone();
+        tampered_payload.seeds.0[0].parent_hash = hash(999);
+        let mut bad_slab: NounSlab = NounSlab::new();
+        let bad_spends = Spends(vec![(
+            input.clone(),
+            Spend::Legacy(Spend0 {
+                signature: Signature(Vec::new()),
+                seeds: tampered_payload.seeds,
+                fee: tampered_payload.fee,
+            }),
+        )])
+        .to_noun(&mut bad_slab);
+        let bad_locks = ZMap::try_from_entries(vec![(input.clone(), lock)])
+            .expect("legacy lock map")
+            .to_noun(&mut bad_slab);
+        let bad_inputs = T(&mut bad_slab, &[D(0), bad_locks]);
+        let bad_outputs = OutputLockMap(vec![output]).to_noun(&mut bad_slab);
+        let bad_metadata = T(&mut bad_slab, &[bad_inputs, bad_outputs]);
+        let bad_witness =
+            WitnessData::Signatures(SignatureMap(vec![(input, Signature(Vec::new()))]))
+                .to_noun(&mut bad_slab);
+        let bad_name = make_tas(&mut bad_slab, "legacy-bad-parent").as_noun();
+        let bad_noun = T(
+            &mut bad_slab,
+            &[D(1), bad_name, bad_spends, bad_metadata, bad_witness],
+        );
+        bad_slab.set_root(bad_noun);
+        let bad_path = dir.path().join("legacy-bad-parent.tx");
+        fs::write(&bad_path, bad_slab.jam()).map_err(NockAppError::IoError)?;
+        let (bad_show, _) = Wallet::show_tx(bad_path.to_str().expect("UTF-8 temp path"))?;
+        let bad_shown = wallet.app.poke(SystemWire.to_wire(), bad_show).await?;
+        assert_eq!(effect_exit_code(&bad_shown), Some(1));
         Ok(())
     }
 
@@ -4193,5 +4321,206 @@ mod security_regressions {
     fn validate_balance_height_handles_zero_and_u64_max_boundaries() {
         assert!(crate::create_tx::validate_balance_height_for_fee_regime(0, 54_000).is_err());
         assert!(crate::create_tx::validate_balance_height_for_fee_regime(u64::MAX, 54_000).is_ok());
+    }
+
+    #[test]
+    fn tx_file_rejects_mismatched_seed_parent_hashes_within_one_spend() {
+        let dir = TempDir::new().expect("tempdir");
+        let multisig_sc = make_spend_condition(2, vec![hash(1), hash(2)]);
+        let (note_name, Spend::Witness(mut spend), witness) = make_v1_spend(&multisig_sc) else {
+            unreachable!("expected v1 spend");
+        };
+        let (mut seed_a, recipient_a) = lock_output(simple_pkh_lock(hash(555)));
+        let (mut seed_b, recipient_b) = lock_output(simple_pkh_lock(hash(556)));
+        seed_a.parent_hash = hash(10);
+        seed_b.parent_hash = hash(11);
+        spend.seeds = Seeds(vec![seed_a, seed_b]);
+
+        let tx = Transaction::V1(TransactionV1 {
+            name: "mixed-parent-hash".to_string(),
+            spends: Spends(vec![(note_name.clone(), Spend::Witness(spend))]),
+            metadata: TransactionMetadata {
+                inputs: InputMetadata::SpendConditions(SpendConditionMap(vec![(
+                    note_name.clone(),
+                    multisig_sc,
+                )])),
+                outputs: OutputLockMap(vec![recipient_a, recipient_b]),
+            },
+            witness_data: WitnessData::Witnesses(WitnessMap(vec![(note_name, witness)])),
+        });
+        let path = write_tx_file(&dir, "mixed-parent.tx", &tx);
+
+        assert!(Wallet::show_tx(&path).is_err());
+        assert!(Wallet::sign_multisig_tx(&path, Some("0:false")).is_err());
+    }
+
+    #[test]
+    fn sign_key_index_enforces_2_to_31_limit() {
+        assert!(Wallet::parse_sign_key_components(&((1u64 << 31) - 1).to_string(), None).is_ok());
+        assert!(Wallet::parse_sign_key_components(&(1u64 << 31).to_string(), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn wallet_cosign_refuses_unsynced_or_parent_hash_swapped_input_and_recovers_lower_height_balance(
+    ) -> Result<(), NockAppError> {
+        init_tracing();
+        let (mut wallet, dir) = boot_test_wallet().await?;
+        let phrase = "route run sing warrior light swamp clog flower agent ugly wasp fresh tube snow motion salt salon village raccoon chair demise neutral school confirm";
+        import_seed_phrase(&mut wallet, phrase, 1).await?;
+        wallet.set_fakenet().await?;
+        let master = peek_master_signing_key(&mut wallet).await?;
+        let child = Hash::from_base58(&derive_child_address(&mut wallet, 0, false).await?)
+            .expect("v1 child address");
+        let sc = make_spend_condition(2, vec![master, child]);
+        let input_name = Name::new(
+            sc.first_name().expect("input first-name").into_hash(),
+            hash(280),
+        );
+        let note = note_v1_with_lock(
+            input_name.clone(),
+            1,
+            250_000,
+            Lock::SpendCondition(sc.clone()),
+        );
+        // Simulate a stale/high balance height followed by a lower-height post-Bythos recovery update.
+        apply_balance_update(&mut wallet, balance_page(999_999, 900, Vec::new())).await?;
+        // Rollback to height 0 must be ignored; on fakenet (bythos-phase = 1),
+        // heights 50 and 55_000 are both valid post-Bythos updates.
+        apply_balance_update(
+            &mut wallet,
+            balance_page(0, 923, vec![(input_name.clone(), note.clone())]),
+        )
+        .await?;
+        apply_balance_update(
+            &mut wallet,
+            balance_page(50, 924, vec![(input_name.clone(), note.clone())]),
+        )
+        .await?;
+        // Recovery to a valid post-Bythos height succeeds.
+        apply_balance_update(
+            &mut wallet,
+            balance_page(55_000, 925, vec![(input_name.clone(), note)]),
+        )
+        .await?;
+
+        let (create, _) = Wallet::create_tx_command_for_tests(
+            format_note_names(&[input_name.clone()]),
+            vec![RecipientSpec::P2pkh {
+                address: hash(101),
+                amount: 100_000,
+            }],
+            30_000,
+            false,
+            None,
+            Vec::new(),
+            false,
+            false,
+            NoteSelectionStrategyCli::Ascending,
+        )?;
+        let effects = wallet.app.poke(SystemWire.to_wire(), create).await?;
+        let bytes = written_file(&effects, ".tx")?;
+
+        // Tamper parent_hash inside the spend's seeds to point at a different note
+        // (and clear prior signature so only parent-hash binding is exercised).
+        let mut slab: NounSlab = NounSlab::new();
+        let noun = slab.cue_into(bytes.clone())?;
+        let Transaction::V1(mut swapped) = Transaction::from_noun(&noun, &slab.noun_space())?;
+        for (_, spend) in &mut swapped.spends.0 {
+            if let Spend::Witness(ref mut sp) = spend {
+                sp.witness.pkh_signature.0.clear();
+                for seed in &mut sp.seeds.0 {
+                    seed.parent_hash = hash(999);
+                }
+            }
+        }
+        if let WitnessData::Witnesses(ref mut wmap) = swapped.witness_data {
+            for (_, w) in &mut wmap.0 {
+                w.pkh_signature.0.clear();
+            }
+        }
+        let swapped_path = write_tx_file(&dir, "swapped-parent.tx", &Transaction::V1(swapped));
+        let (sign_swapped, _) = Wallet::sign_multisig_tx(&swapped_path, Some("0:false"))?;
+        let swapped_effects = wallet.app.poke(SystemWire.to_wire(), sign_swapped).await?;
+        assert_eq!(effect_exit_code(&swapped_effects), Some(1));
+
+        // Now clear balance so the original tx's input note is missing from synced state.
+        apply_balance_update(&mut wallet, balance_page(55_001, 926, Vec::new())).await?;
+        let orig_path = dir.path().join("orig.tx");
+        fs::write(&orig_path, &bytes).map_err(NockAppError::IoError)?;
+        let (sign_unsynced, _) =
+            Wallet::sign_multisig_tx(orig_path.to_str().expect("utf8 path"), Some("0:false"))?;
+        let unsynced_effects = wallet.app.poke(SystemWire.to_wire(), sign_unsynced).await?;
+        assert_eq!(effect_exit_code(&unsynced_effects), Some(1));
+        assert!(markdown_in(
+            &unsynced_effects, "all input notes must be present in synced wallet balance"
+        ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mainnet_wallet_ignores_rollback_to_zero_or_pre_bythos_height(
+    ) -> Result<(), NockAppError> {
+        init_tracing();
+        let (mut wallet, _dir) = boot_test_wallet().await?;
+        let note_name = name(1, 77);
+        let note = note_v1(1, 77, 60_000, 100_000);
+        // Mainnet default bythos-phase is 54_000.
+        apply_balance_update(
+            &mut wallet,
+            balance_page(60_000, 100, vec![(note_name.clone(), note.clone())]),
+        )
+        .await?;
+        // Attempted rollbacks to height 0 and pre-Bythos height 50_000 must be ignored.
+        apply_balance_update(&mut wallet, balance_page(0, 101, Vec::new())).await?;
+        apply_balance_update(&mut wallet, balance_page(50_000, 102, Vec::new())).await?;
+        let after_blocked = peek_balance_state(&mut wallet).await?;
+        assert_eq!(after_blocked.height.0.as_u64(), 60_000);
+        assert_eq!(after_blocked.notes.0.len(), 1);
+
+        // Legitimate post-Bythos lower-height recovery (55_000 >= 54_000) is accepted.
+        apply_balance_update(
+            &mut wallet,
+            balance_page(55_000, 103, vec![(note_name, note)]),
+        )
+        .await?;
+        let after_recovery = peek_balance_state(&mut wallet).await?;
+        assert_eq!(after_recovery.height.0.as_u64(), 55_000);
+        Ok(())
+    }
+
+    #[test]
+    fn balance_sync_filter_admits_v0_notes_by_watched_first_name() {
+        let watched_first = hash(401);
+        let unwatched_first = hash(402);
+        let watched_name = Name::new(watched_first.clone(), hash(411));
+        let unwatched_name = Name::new(unwatched_first, hash(412));
+        let mismatched_outer = Name::new(watched_first.clone(), hash(413));
+        let lock = v0::Lock {
+            keys_required: 1,
+            pubkeys: Vec::new(),
+        };
+        let watched_note = note_v0_with_lock(watched_name.clone(), 100, 50_000, lock.clone());
+        let unwatched_note = note_v0_with_lock(unwatched_name.clone(), 100, 50_000, lock.clone());
+        let mismatched_note = note_v0_with_lock(
+            Name::new(watched_first.clone(), hash(414)),
+            100,
+            50_000,
+            lock,
+        );
+
+        let page = balance_page(
+            55_000,
+            200,
+            vec![
+                (watched_name.clone(), watched_note),
+                (unwatched_name, unwatched_note),
+                (mismatched_outer, mismatched_note),
+            ],
+        );
+
+        let filtered = Wallet::filter_untracked_v1_notes_for_tests(page, vec![watched_first]);
+        assert_eq!(filtered.notes.0.len(), 1);
+        assert_eq!(filtered.notes.0[0].0, watched_name);
     }
 }

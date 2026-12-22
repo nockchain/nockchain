@@ -7,37 +7,53 @@ use nockapp::driver::Operation;
 use nockapp::kernel::boot::Cli as BootCli;
 use nockapp::wire::{Wire, WireRepr};
 use nockapp::NockAppError;
-use nockchain_math::belt::Belt;
+use nockchain_math::belt::{based_check, Belt, PRIME};
 use nockchain_types::tx_engine::v0;
 
 use crate::connection::ConnectionCli;
 use crate::recipient::{parse_recipient_arg, RecipientSpecToken};
 
+fn parse_based_u64(raw: &str) -> Result<u64, String> {
+    let value = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| format!("invalid field element '{}': {}", raw.trim(), err))?;
+    if !based_check(value) {
+        return Err(format!(
+            "value {} is not a valid base-field element (must be < {})",
+            value, PRIME
+        ));
+    }
+    Ok(value)
+}
+
+fn based_belt(value: u64, context: &str) -> Result<Belt, String> {
+    Belt::try_from(value).map_err(|_| {
+        format!(
+            "{} {} is not a valid base-field element (must be < {})",
+            context, value, PRIME
+        )
+    })
+}
+
 /// CLI helper that captures optional lower and upper bounds for timelocks.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TimelockRangeCli {
-    min: Option<u64>,
-    max: Option<u64>,
+    min: Option<Belt>,
+    max: Option<Belt>,
 }
 
 #[allow(dead_code)]
 impl TimelockRangeCli {
     pub fn absolute(&self) -> v0::TimelockRangeAbsolute {
-        v0::TimelockRangeAbsolute::new(
-            self.min
-                .map(|value| v0::BlockHeight(Belt::try_from(value).expect("based"))),
-            self.max
-                .map(|value| v0::BlockHeight(Belt::try_from(value).expect("based"))),
-        )
+        v0::TimelockRangeAbsolute::new(self.min.map(v0::BlockHeight), self.max.map(v0::BlockHeight))
     }
 
     pub fn relative(&self) -> v0::TimelockRangeRelative {
         v0::TimelockRangeRelative::new(
-            self.min
-                .map(|value| v0::BlockHeightDelta(Belt::try_from(value).expect("based"))),
-            self.max
-                .map(|value| v0::BlockHeightDelta(Belt::try_from(value).expect("based"))),
+            self.min.map(v0::BlockHeightDelta),
+            self.max.map(v0::BlockHeightDelta),
         )
     }
 
@@ -46,16 +62,27 @@ impl TimelockRangeCli {
     }
 
     pub fn from_bounds(min: Option<u64>, max: Option<u64>) -> Result<Self, String> {
-        if let (Some(lo), Some(hi)) = (min, max) {
-            if lo > hi {
+        let min_belt = min
+            .map(|value| based_belt(value, "timelock min bound"))
+            .transpose()?;
+        let max_belt = max
+            .map(|value| based_belt(value, "timelock max bound"))
+            .transpose()?;
+
+        if let (Some(lo), Some(hi)) = (min_belt, max_belt) {
+            if lo.as_u64() > hi.as_u64() {
                 return Err(format!(
                     "timelock range must have min <= max, got {}..{}",
-                    lo, hi
+                    lo.as_u64(),
+                    hi.as_u64()
                 ));
             }
         }
 
-        Ok(Self { min, max })
+        Ok(Self {
+            min: min_belt,
+            max: max_belt,
+        })
     }
 
     fn parse_bound(component: &str) -> Result<Option<u64>, String> {
@@ -202,10 +229,10 @@ pub struct WalletCli {
     #[arg(long, default_value = "false")]
     pub fakenet: bool,
 
-    #[arg(long, requires = "fakenet")]
+    #[arg(long, requires = "fakenet", value_parser = parse_based_u64)]
     pub fakenet_v1_phase: Option<u64>,
 
-    #[arg(long, requires = "fakenet")]
+    #[arg(long, requires = "fakenet", value_parser = parse_based_u64)]
     pub fakenet_bythos_phase: Option<u64>,
 
     #[command(flatten)]
@@ -320,7 +347,7 @@ pub enum Commands {
     /// Derive child key (pub, private or both) from the current master key
     DeriveChild {
         /// Index of the child key to derive, should be in range [0, 2^31)
-        #[arg(value_parser = clap::value_parser!(u64).range(0..2 << 31))]
+        #[arg(value_parser = clap::value_parser!(u64).range(0..1u64 << 31))]
         index: u64,
 
         /// Hardened or unhardened child key
@@ -581,7 +608,7 @@ When --names is omitted, the planner selects spendable v1 notes. Manual selectio
         #[arg(long = "refund-pkh", value_name = "REFUND_PKH")]
         refund_pkh: Option<String>,
         /// Optional key index to use for signing [0, 2^31), if not provided, we use the master key
-        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..2 << 31))]
+        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..1u64 << 31))]
         index: Option<u64>,
         /// Hardened or unhardened child key
         #[arg(long, default_value = "false")]
@@ -703,7 +730,7 @@ Advanced --recipient forms remain available for multisig outputs, explicit raw-n
         #[arg(long = "refund-pkh", value_name = "REFUND_PKH")]
         refund_pkh: Option<String>,
         /// Optional key index to use for the initial signature [0, 2^31), if not provided, we use the master key
-        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..2 << 31))]
+        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..1u64 << 31))]
         index: Option<u64>,
         /// Hardened or unhardened child key
         #[arg(long, default_value = "false")]
@@ -820,7 +847,7 @@ Advanced --recipient forms remain available for multisig outputs, explicit raw-n
         message_pos: Option<String>,
 
         /// Optional key index to use for signing [0, 2^31)
-        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..2 << 31))]
+        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..1u64 << 31))]
         index: Option<u64>,
         /// Hardened or unhardened child key
         #[arg(long, default_value = "false")]
@@ -834,7 +861,7 @@ Advanced --recipient forms remain available for multisig outputs, explicit raw-n
         hash_b58: String,
 
         /// Optional key index to use for signing [0, 2^31)
-        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..2 << 31))]
+        #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..1u64 << 31))]
         index: Option<u64>,
         /// Hardened or unhardened child key
         #[arg(long, default_value = "false")]
@@ -1250,6 +1277,38 @@ mod tests {
                 ])
                 .is_err(),
                 "version {invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn fakenet_phase_flags_reject_non_based_values() {
+        let ok = WalletCli::try_parse_from([
+            "nockchain-wallet",
+            "--fakenet",
+            "--fakenet-v1-phase",
+            &(PRIME - 1).to_string(),
+            "--fakenet-bythos-phase",
+            &(PRIME - 1).to_string(),
+            "keygen",
+        ]);
+        assert!(ok.is_ok(), "PRIME - 1 must be accepted");
+
+        for bad in [PRIME, u64::MAX] {
+            let bad_str = bad.to_string();
+            assert!(
+                WalletCli::try_parse_from([
+                    "nockchain-wallet", "--fakenet", "--fakenet-v1-phase", &bad_str, "keygen",
+                ])
+                .is_err(),
+                "--fakenet-v1-phase {bad} must be rejected"
+            );
+            assert!(
+                WalletCli::try_parse_from([
+                    "nockchain-wallet", "--fakenet", "--fakenet-bythos-phase", &bad_str, "keygen",
+                ])
+                .is_err(),
+                "--fakenet-bythos-phase {bad} must be rejected"
             );
         }
     }
