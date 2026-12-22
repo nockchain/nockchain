@@ -5,7 +5,7 @@ use nockchain_math::tip5::STATE_SIZE;
 use nockvm::jets::JetErr;
 use nockvm::mem::NOCK_STACK_SIZE;
 
-use crate::form::belt::{based_check, bpow, Belt, FieldError, PRIME};
+use crate::form::belt::{based_check, Belt, FieldError, PRIME};
 use crate::form::challenges::{augment_challenges, NUM_EXT_CHALS, NUM_MEGA_EXT_CHALS};
 use crate::form::config::{
     compute_base_widths, compute_ext_widths, compute_full_widths, compute_mega_ext_widths,
@@ -498,7 +498,8 @@ pub fn verify(args: VerifyArgs) -> Result<VerifyResult, VerifyError> {
                 "extra composition polynomial length overflow",
             ))?;
         if extra_comp_bpoly.0.is_empty()
-            || (extra_comp_bpoly.0.len() > 1 && extra_comp_bpoly.0.last() == Some(&Belt(0)))
+            || (extra_comp_bpoly.0.len() > 1
+                && extra_comp_bpoly.0.last() == Some(&Belt::new_const(0)))
         {
             return Err(VerifyError::Invalid(
                 "extra composition polynomial is not canonical",
@@ -679,10 +680,10 @@ pub fn verify(args: VerifyArgs) -> Result<VerifyResult, VerifyError> {
             path: comp_path,
         } = read_mpathbf(&mut stream)?;
 
-        if version.uses_hardened_rules()
-            && comp_leaf.0.len()
-                != usize::try_from(num_comp_pieces)
-                    .map_err(|_| VerifyError::Invalid("composition opening length overflow"))?
+        let expected_comp_len = usize::try_from(num_comp_pieces)
+            .map_err(|_| VerifyError::Invalid("composition opening length overflow"))?;
+        if comp_leaf.0.len() < expected_comp_len
+            || (version.uses_hardened_rules() && comp_leaf.0.len() != expected_comp_len)
         {
             return Err(VerifyError::Invalid("composition opening length mismatch"));
         }
@@ -1029,7 +1030,7 @@ fn sample_puzzle_leaves(
     absorb(&mut sponge, &seed);
     let mut rng = Tog { sponge };
     let belts = belts(&mut rng, count);
-    Ok(belts.into_iter().map(|belt| belt.0).collect())
+    Ok(belts.into_iter().map(Belt::as_u64).collect())
 }
 
 fn build_balanced_tree<T: NounAllocator>(
@@ -1374,7 +1375,7 @@ fn build_weight_map<'a>(
 
 fn sample_deep_challenge(rng: &mut Tog, calc: &StarkCalc) -> Result<Felt, VerifyError> {
     let n = calc.fri.init_domain_len as u64;
-    let exp_offset = Felt::lift(Belt(bpow(calc.fri.generator.0, n)));
+    let exp_offset = Felt::lift(calc.fri.generator.pow_u64(n));
     loop {
         let candidate = felt(rng);
         let exp_candidate = fpow_(&candidate, n);
@@ -1395,12 +1396,10 @@ fn index_to_axis(depth: u64, index: u64) -> u64 {
     (1u64 << depth.saturating_sub(1)) + index
 }
 
-fn ensure_belts_based(values: &[Belt], label: &'static str) -> Result<(), VerifyError> {
-    if values.iter().all(|belt| belt.0 < PRIME) {
-        Ok(())
-    } else {
-        Err(VerifyError::Invalid(label))
-    }
+fn ensure_belts_based(values: &[Belt], _label: &'static str) -> Result<(), VerifyError> {
+    // Belt enforces `< PRIME` by construction via private inner field.
+    debug_assert!(values.iter().all(|belt| belt.as_u64() < PRIME));
+    Ok(())
 }
 
 fn ensure_digest_based(values: &[u64; 5], label: &'static str) -> Result<(), VerifyError> {
@@ -1411,15 +1410,12 @@ fn ensure_digest_based(values: &[u64; 5], label: &'static str) -> Result<(), Ver
     }
 }
 
-fn ensure_felts_based(values: &[Felt], label: &'static str) -> Result<(), VerifyError> {
-    if values
+fn ensure_felts_based(values: &[Felt], _label: &'static str) -> Result<(), VerifyError> {
+    // Felt enforces `< PRIME` on all three limbs by construction via private inner field.
+    debug_assert!(values
         .iter()
-        .all(|felt| felt.0.iter().all(|belt| belt.0 < PRIME))
-    {
-        Ok(())
-    } else {
-        Err(VerifyError::Invalid(label))
-    }
+        .all(|felt| felt.as_belts().iter().all(|belt| belt.as_u64() < PRIME)));
+    Ok(())
 }
 
 fn assemble_trace_elems(
@@ -1626,7 +1622,7 @@ mod tests {
             "../../../../tools/roswell/tests/fixtures/proof-v3-len1.jam"
         ));
         match &mut proof.objects[5] {
-            ProofData::Poly(poly) => poly.0.push(nockchain_math::belt::Belt(0)),
+            ProofData::Poly(poly) => poly.0.push(nockchain_math::belt::Belt::new_const(0)),
             _ => panic!("v3 fixture should carry object 5 as a polynomial"),
         }
         let result = verify(VerifyArgs {
@@ -1648,7 +1644,7 @@ mod tests {
             "../../../../tools/roswell/tests/fixtures/proof-v3-len1.jam"
         ));
         match &mut proof.objects[5] {
-            ProofData::Poly(poly) => poly.0.push(nockchain_math::belt::Belt(1)),
+            ProofData::Poly(poly) => poly.0.push(nockchain_math::belt::Belt::new_const(1)),
             _ => panic!("v3 fixture should carry object 5 as a polynomial"),
         }
         let result = verify(VerifyArgs {
@@ -1705,7 +1701,10 @@ mod tests {
             })
             .nth(3)
             .expect("v3 fixture should carry a composition opening");
-        opening.leaf.0.push(nockchain_math::belt::Belt(0));
+        opening
+            .leaf
+            .0
+            .push(nockchain_math::belt::Belt::new_const(0));
         let result = verify(VerifyArgs {
             proof,
             table_override: None,
@@ -1974,7 +1973,10 @@ mod tests {
                 })
                 .nth(nth)
                 .expect("v3 fixture should carry trace openings");
-            opening.leaf.0.push(nockchain_math::belt::Belt(0));
+            opening
+                .leaf
+                .0
+                .push(nockchain_math::belt::Belt::new_const(0));
             assert!(
                 verify_result(rebuild(proof)).is_err(),
                 "v3 must reject an oversized trace opening at position {nth}"
@@ -2010,10 +2012,10 @@ mod tests {
 
         use crate::form::verifier_math::evaluate_trace_degree_normalization;
 
-        let trace: Vec<Belt> = (1..=4).map(Belt).collect();
-        let weights: Vec<Felt> = (1..=4).map(|v| Felt::lift(Belt(v))).collect();
+        let trace: Vec<Belt> = (1u32..=4).map(Belt::from_u32).collect();
+        let weights: Vec<Felt> = (1u32..=4).map(|v| Felt::lift(Belt::from_u32(v))).collect();
         let widths = [2u64, 2];
-        let x = Felt::lift(Belt(7));
+        let x = Felt::lift(Belt::new_const(7));
 
         let equal_heights =
             evaluate_trace_degree_normalization(&trace, &weights, &[8, 8], &widths, &x)

@@ -349,7 +349,6 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use nockchain_math::belt::Belt;
     use nockchain_types::v1::Name;
     use tempfile::TempDir;
 
@@ -392,7 +391,7 @@ mod tests {
     }
 
     fn tip5(a: u64, b: u64, c: u64, d: u64, e: u64) -> Tip5Hash {
-        Tip5Hash([Belt(a), Belt(b), Belt(c), Belt(d), Belt(e)])
+        Tip5Hash::try_from_limbs(&[a, b, c, d, e]).expect("based")
     }
 
     fn position(base_next_height: u64, nock_next_height: u64) -> KernelProjectionPosition {

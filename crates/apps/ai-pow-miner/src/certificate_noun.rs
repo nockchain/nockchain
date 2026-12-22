@@ -52,7 +52,6 @@ use ai_pow_zk::canonical::StripIndexSchedule;
 use ai_pow_zk::proof_rules::{ProofRules, VerificationRules};
 use ai_pow_zk::{CompositePublicInputs, ZkParams};
 use nockapp::noun::slab::{CueError, NounSlab};
-use nockapp::Bytes;
 use nockvm::jets::bits::util::met;
 use nockvm::noun::{Noun, NounAllocator, NounSpace, D, T};
 use nockvm_macros::tas;
@@ -1700,8 +1699,11 @@ fn cue_reference_artifact_jam(
     preflight_ai_pow_artifact_jam(jammed, limits)?;
 
     let mut slab: NounSlab = NounSlab::new();
+    let mut remaining_nodes = limits.max_total_nodes;
     let root = catch_unwind(AssertUnwindSafe(|| {
-        slab.cue_into(Bytes::copy_from_slice(jammed))
+        slab.cue_into_with_node_and_logical_budget(
+            jammed, &mut remaining_nodes, limits.max_depth, limits.max_total_nodes,
+        )
     }))
     .map_err(|_| CertificateNounError::CuePanic)??;
     slab.set_root(root);

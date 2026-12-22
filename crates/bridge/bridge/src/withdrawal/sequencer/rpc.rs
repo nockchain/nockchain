@@ -826,7 +826,7 @@ impl WithdrawalSequencer for WithdrawalSequencerRpcService {
             as_of: zero_tip5_hash(),
             base_event_id,
         };
-        let recipient = Tip5Hash::from_be_limb_bytes(&inner.recipient)
+        let recipient = Tip5Hash::try_from_be_limb_bytes(&inner.recipient)
             .map_err(|err| Status::invalid_argument(format!("invalid recipient: {err}")))?;
         let tracked = TrackedWithdrawalRequest {
             id,
@@ -1780,9 +1780,27 @@ mod tests {
 
     fn sample_node_pkhs() -> Vec<Tip5Hash> {
         vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
-            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
+                Belt::new_const(15),
+            ]),
+            Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25),
+            ]),
         ]
     }
 
@@ -1858,10 +1876,22 @@ mod tests {
     fn sample_request() -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(0xaa),
-            recipient: Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
+            recipient: Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
             amount: 123_456,
             base_batch_end: 777,
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         }
     }
 
@@ -1892,7 +1922,13 @@ mod tests {
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 42 + epoch,
-                block_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -2498,8 +2534,20 @@ mod tests {
             open_rpc_service().await;
         let mut proposal = sample_proposal(7);
         proposal.selected_inputs = vec![Name::new(
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
-            Tip5Hash([Belt(911), Belt(912), Belt(913), Belt(914), Belt(915)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
+            Tip5Hash([
+                Belt::new_const(911),
+                Belt::new_const(912),
+                Belt::new_const(913),
+                Belt::new_const(914),
+                Belt::new_const(915),
+            ]),
         )];
 
         let registered = rpc
@@ -2543,8 +2591,20 @@ mod tests {
         let proposal = sample_proposal(90);
         let withdrawal_nonce = 1;
         let wrong_input = Name::new(
-            Tip5Hash([Belt(991), Belt(992), Belt(993), Belt(994), Belt(995)]),
-            Tip5Hash([Belt(996), Belt(997), Belt(998), Belt(999), Belt(1_000)]),
+            Tip5Hash([
+                Belt::new_const(991),
+                Belt::new_const(992),
+                Belt::new_const(993),
+                Belt::new_const(994),
+                Belt::new_const(995),
+            ]),
+            Tip5Hash([
+                Belt::new_const(996),
+                Belt::new_const(997),
+                Belt::new_const(998),
+                Belt::new_const(999),
+                Belt::new_const(1_000),
+            ]),
         );
 
         register_proposal_ordering(&withdrawal_state_store, &proposal, withdrawal_nonce).await;
@@ -2648,7 +2708,13 @@ mod tests {
             open_rpc_service().await;
         let proposal = sample_proposal(0);
         let mut registered = proposal.clone();
-        registered.id.as_of = Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]);
+        registered.id.as_of = Tip5Hash([
+            Belt::new_const(901),
+            Belt::new_const(902),
+            Belt::new_const(903),
+            Belt::new_const(904),
+            Belt::new_const(905),
+        ]);
         let withdrawal_nonce = 1;
         base_height_tracker.record_confirmed_base_height(1_000);
 

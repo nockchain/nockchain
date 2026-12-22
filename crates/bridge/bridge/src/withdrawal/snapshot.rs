@@ -55,7 +55,7 @@ pub struct ConfirmedBridgeNoteSnapshot {
 
 impl ConfirmedBridgeNoteSnapshot {
     pub fn height(&self) -> u64 {
-        self.normalized.metadata.height.0 .0
+        self.normalized.metadata.height.0.as_u64()
     }
 
     pub fn block_id(&self) -> &Tip5Hash {
@@ -431,14 +431,17 @@ pub fn filter_spendable_inputs(
         .iter()
         .map(note_name_key)
         .collect::<BTreeSet<_>>();
-    let safe_tip = (snapshot.metadata.height.0)
+    let safe_tip = snapshot
+        .metadata
+        .height
         .0
+        .as_u64()
         .saturating_sub(nockchain_confirmation_depth);
 
     let candidates = snapshot
         .candidates
         .iter()
-        .filter(|candidate| (candidate.identity().origin_page.0).0 <= safe_tip)
+        .filter(|candidate| candidate.identity().origin_page.0.as_u64() <= safe_tip)
         .filter(|candidate| !reserved.contains(&note_name_key(&candidate.identity().name)))
         .cloned()
         .collect();
@@ -454,7 +457,7 @@ fn validate_selected_inputs_safe_in_snapshot(
     selected_inputs: &[Name],
     nockchain_confirmation_depth: u64,
 ) -> Result<(), SpendableInputValidationError> {
-    let snapshot_height = (snapshot.metadata.height.0).0;
+    let snapshot_height = snapshot.metadata.height.0.as_u64();
     let safe_tip = snapshot_height.saturating_sub(nockchain_confirmation_depth);
     let candidates = snapshot
         .candidates
@@ -475,7 +478,7 @@ fn validate_selected_inputs_safe_in_snapshot(
                 snapshot_height,
             });
         };
-        let origin_page = (origin_page.0).0;
+        let origin_page = origin_page.0.as_u64();
         if origin_page > safe_tip {
             return Err(SpendableInputValidationError::InputNotSafe {
                 name: input,
@@ -654,7 +657,7 @@ mod tests {
     }
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("based")
     }
 
     fn name(v: u64) -> Name {
@@ -667,7 +670,7 @@ mod tests {
             OwnedBasedNoun::try_atom(value).expect("fixture raw note-data value must be based"),
         )]);
         Note::V1(NoteV1::new(
-            BlockHeight(Belt(origin_page)),
+            BlockHeight(Belt::try_from(origin_page).expect("based")),
             name,
             note_data,
             Nicks(assets as usize),
@@ -676,7 +679,7 @@ mod tests {
 
     fn page(height: u64, block_id: u64, notes: Vec<(Name, Note)>) -> BalanceUpdate {
         BalanceUpdate {
-            height: BlockHeight(Belt(height)),
+            height: BlockHeight(Belt::try_from(height).expect("based")),
             block_id: hash(block_id),
             notes: Balance(notes),
         }
@@ -1019,7 +1022,7 @@ mod tests {
             .spendable_snapshot(std::slice::from_ref(&note_a))
             .expect("spendable snapshot");
 
-        assert_eq!(spendable.metadata.height, BlockHeight(Belt(40)));
+        assert_eq!(spendable.metadata.height, BlockHeight(Belt::new_const(40)));
         assert_eq!(spendable.metadata.block_id, hash(399));
         assert_eq!(spendable.candidates.len(), 1);
         assert!(matches!(

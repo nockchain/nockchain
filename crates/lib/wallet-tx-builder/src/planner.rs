@@ -359,9 +359,9 @@ fn admit_selectable_v1_candidate<M: LockMatcher>(
     };
     if let Some(maturity) = resolution.fund_maturity {
         if let Some(minimum) = maturity.minimum {
-            if !height_value(&candidate.identity().origin_page)
+            if height_value(&candidate.identity().origin_page)
                 .checked_add(minimum)
-                .is_some_and(|required| required <= maturity.candidate_height)
+                .is_none_or(|required| required > maturity.candidate_height)
             {
                 context.debug_trace.push(format!(
                     "skipped note {first}/{last}: fund maturity not satisfied at candidate height={}",
@@ -965,8 +965,8 @@ impl<M: LockMatcher> PlanningScenario for WithdrawalScenario<'_, M> {
             return Ok(CandidateSelection::Skipped);
         };
 
-        let effective_base_fee = if (self.request.chain_context.height.0).0
-            < (self.request.chain_context.bythos_phase.0).0
+        let effective_base_fee = if self.request.chain_context.height.0.as_u64()
+            < self.request.chain_context.bythos_phase.0.as_u64()
         {
             u128::from(self.request.chain_context.base_fee).saturating_mul(2)
         } else {
@@ -1222,12 +1222,12 @@ fn v0_timelock_satisfied(
     let since = height_value(note_origin_page);
     let rel_min_ok = timelock.relative.min.as_ref().is_none_or(|min| {
         since
-            .checked_add((min.0).0)
+            .checked_add(min.0.as_u64())
             .is_some_and(|required| now >= required)
     });
     let rel_max_ok = timelock.relative.max.as_ref().is_none_or(|max| {
         since
-            .checked_add((max.0).0)
+            .checked_add(max.0.as_u64())
             .is_some_and(|required| now <= required)
     });
     let abs_min_ok = timelock
@@ -1286,7 +1286,7 @@ impl ConservationCheck {
 
 /// Extracts raw numeric block height from the tx-engine wrapper type.
 fn height_value(height: &BlockHeight) -> u64 {
-    (height.0).0
+    height.0.as_u64()
 }
 
 /// Returns true when every timelock primitive in the spend condition is
@@ -1315,12 +1315,12 @@ fn timelock_primitive_satisfied(
     let since = height_value(note_origin_page);
     let rel_min_ok = tim.rel.min.as_ref().is_none_or(|min| {
         since
-            .checked_add((min.0).0)
+            .checked_add(min.0.as_u64())
             .is_some_and(|required| now >= required)
     });
     let rel_max_ok = tim.rel.max.as_ref().is_none_or(|max| {
         since
-            .checked_add((max.0).0)
+            .checked_add(max.0.as_u64())
             .is_some_and(|required| now <= required)
     });
     let abs_min_ok = tim
@@ -1365,11 +1365,13 @@ mod tests {
 
     /// Constructs a deterministic hash value from a single test limb.
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn beid(start: u64) -> Vec<Belt> {
-        (start..start + 32).map(Belt).collect()
+        (start..start + 32)
+            .map(|v| Belt::try_from(v).expect("valid test belt"))
+            .collect()
     }
 
     /// Builds a deterministic note name pair for tests.
@@ -1382,7 +1384,7 @@ mod tests {
         CandidateNote::V1(CandidateV1Note {
             identity: CandidateIdentity {
                 name: name(v),
-                origin_page: BlockHeight(Belt(10)),
+                origin_page: BlockHeight(Belt::new_const(10)),
             },
             assets: Nicks(assets as usize),
             raw_note_data: Vec::<RawNoteDataEntry>::new(),
@@ -1399,7 +1401,7 @@ mod tests {
         CandidateNote::V1(CandidateV1Note {
             identity: CandidateIdentity {
                 name: name(v),
-                origin_page: BlockHeight(Belt(10)),
+                origin_page: BlockHeight(Belt::new_const(10)),
             },
             assets: Nicks(assets as usize),
             raw_note_data: Vec::<RawNoteDataEntry>::new(),
@@ -1421,7 +1423,7 @@ mod tests {
         CandidateNote::V0(CandidateV0Note {
             identity: CandidateIdentity {
                 name: name(v),
-                origin_page: BlockHeight(Belt(10)),
+                origin_page: BlockHeight(Belt::new_const(10)),
             },
             assets: Nicks(assets as usize),
             lock: V0Lock {
@@ -1441,7 +1443,7 @@ mod tests {
         CandidateNote::V0(CandidateV0Note {
             identity: CandidateIdentity {
                 name: name(v),
-                origin_page: BlockHeight(Belt(10)),
+                origin_page: BlockHeight(Belt::new_const(10)),
             },
             assets: Nicks(assets as usize),
             lock,
@@ -1481,7 +1483,10 @@ mod tests {
     fn v0_timelock_relative_min(min: u64) -> Option<V0TimelockIntent> {
         Some(V0TimelockIntent {
             absolute: TimelockRangeAbsolute::none(),
-            relative: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt(min))), None),
+            relative: TimelockRangeRelative::new(
+                Some(BlockHeightDelta(Belt::try_from(min).expect("valid delta"))),
+                None,
+            ),
         })
     }
 
@@ -1495,7 +1500,12 @@ mod tests {
         SpendCondition::new(vec![
             LockPrimitive::Pkh(Pkh::new(1, vec![pkh])),
             LockPrimitive::Tim(LockTim {
-                rel: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt(relative_min))), None),
+                rel: TimelockRangeRelative::new(
+                    Some(BlockHeightDelta(
+                        Belt::try_from(relative_min).expect("valid delta"),
+                    )),
+                    None,
+                ),
                 abs: TimelockRangeAbsolute::none(),
             }),
         ])
@@ -1509,8 +1519,8 @@ mod tests {
             order_direction: SelectionOrder::Ascending,
             include_data: true,
             chain_context: ChainContext {
-                height: BlockHeight(Belt(10)),
-                bythos_phase: BlockHeight(Belt(10)),
+                height: BlockHeight(Belt::new_const(10)),
+                bythos_phase: BlockHeight(Belt::new_const(10)),
                 base_fee: 0,
                 input_fee_divisor: 4,
                 min_fee: 0,
@@ -1528,8 +1538,8 @@ mod tests {
     fn base_withdrawal_request() -> WithdrawalPlanRequest {
         WithdrawalPlanRequest {
             chain_context: ChainContext {
-                height: BlockHeight(Belt(10)),
-                bythos_phase: BlockHeight(Belt(10)),
+                height: BlockHeight(Belt::new_const(10)),
+                bythos_phase: BlockHeight(Belt::new_const(10)),
                 base_fee: 0,
                 input_fee_divisor: 4,
                 min_fee: 1,
@@ -1607,14 +1617,16 @@ mod tests {
             .with_spend_condition(multisig.clone())
             .with_fund_notes(&root, &historical_first_name, maturity);
         let mut request = base_request();
-        request.chain_context.height =
-            BlockHeight(Belt(maturity.candidate_height.saturating_sub(1)));
+        request.chain_context.height = BlockHeight(
+            Belt::try_from(maturity.candidate_height.saturating_sub(1)).expect("valid height"),
+        );
         request.chain_context.base_fee = 1;
         request.chain_context.min_fee = 1;
         request.signer_pkh = None;
         request.candidates = vec![candidate(1, 100_000)];
         request.candidates[0].identity_mut().name.first = historical_first_name;
-        request.candidates[0].identity_mut().origin_page = BlockHeight(Belt(origin));
+        request.candidates[0].identity_mut().origin_page =
+            BlockHeight(Belt::try_from(origin).expect("valid origin height"));
         (request, matcher, multisig)
     }
 
@@ -1629,7 +1641,18 @@ mod tests {
             (200, Some(2), 197, true),
             (200, Some(0), 200, true),
             (200, Some(0), 201, false),
-            (u64::MAX, Some(2), u64::MAX - 1, false),
+            (
+                nockchain_math::belt::PRIME - 1,
+                Some(2),
+                nockchain_math::belt::PRIME - 2,
+                false,
+            ),
+            (
+                nockchain_math::belt::PRIME - 1,
+                Some(u64::MAX),
+                nockchain_math::belt::PRIME - 2,
+                false,
+            ),
             (200, None, 201, true),
         ] {
             let (request, matcher, _) = fund_request(
@@ -1694,7 +1717,7 @@ mod tests {
         let immature_name = request.candidates[0].identity().name.clone();
         let mut mature = candidate(2, 200_000);
         mature.identity_mut().name.first = immature_name.first.clone();
-        mature.identity_mut().origin_page = BlockHeight(Belt(100));
+        mature.identity_mut().origin_page = BlockHeight(Belt::new_const(100));
         let mature_identity = mature.identity().clone();
         request.candidates.push(mature);
         let plan = plan_create_tx(&request, &matcher).expect("mature fallback");
@@ -1734,7 +1757,7 @@ mod tests {
                 candidate(1, 100_000)
             }];
             request.candidates[0].identity_mut().name.first = direct_first_name.clone();
-            request.candidates[0].identity_mut().origin_page = BlockHeight(Belt(201));
+            request.candidates[0].identity_mut().origin_page = BlockHeight(Belt::new_const(201));
             let plan = plan_create_tx(&request, &matcher).expect("ordinary direct note");
             assert_eq!(
                 plan.selected,
@@ -1816,7 +1839,7 @@ mod tests {
         request.candidates = fund.candidates;
         let mut mature = candidate(2, 200_000);
         mature.identity_mut().name.first = request.candidates[0].identity().name.first.clone();
-        mature.identity_mut().origin_page = BlockHeight(Belt(198));
+        mature.identity_mut().origin_page = BlockHeight(Belt::new_const(198));
         let mature_identity = mature.identity().clone();
         request.candidates.push(mature);
         let result = plan_withdrawal_tx(&request, &matcher).expect("mature withdrawal note");
@@ -1854,7 +1877,7 @@ mod tests {
                 ..
             })
         ));
-        request.chain_context.height = BlockHeight(Belt(201));
+        request.chain_context.height = BlockHeight(Belt::new_const(201));
         let plan = plan_create_tx(&request, &matcher).expect("ordinary boundary at tip");
         assert_eq!(
             plan.selected,
@@ -2372,8 +2395,8 @@ mod tests {
         request.candidates[1].identity_mut().name.first =
             spendable.first_name().expect("first-name").into_hash();
         let expected_selected_name = request.candidates[1].identity().name.clone();
-        request.candidates[0].identity_mut().origin_page = BlockHeight(Belt(8));
-        request.candidates[1].identity_mut().origin_page = BlockHeight(Belt(2));
+        request.candidates[0].identity_mut().origin_page = BlockHeight(Belt::new_const(8));
+        request.candidates[1].identity_mut().origin_page = BlockHeight(Belt::new_const(2));
         request.recipient_outputs = vec![output(42, 8)];
         request.signer_pkh = None;
         request.coinbase_relative_min = None;
@@ -2407,8 +2430,8 @@ mod tests {
                 .map(|candidate| candidate.identity().name.clone())
                 .collect(),
         };
-        request.candidates[0].identity_mut().origin_page = BlockHeight(Belt(8));
-        request.candidates[1].identity_mut().origin_page = BlockHeight(Belt(2));
+        request.candidates[0].identity_mut().origin_page = BlockHeight(Belt::new_const(8));
+        request.candidates[1].identity_mut().origin_page = BlockHeight(Belt::new_const(2));
         request.recipient_outputs = vec![output(42, 8)];
         request.signer_pkh = None;
         request.coinbase_relative_min = None;
@@ -2424,32 +2447,32 @@ mod tests {
     fn timelock_relative_bounds_apply_at_edges() {
         let tim = LockTim {
             rel: TimelockRangeRelative::new(
-                Some(BlockHeightDelta(Belt(5))),
-                Some(BlockHeightDelta(Belt(7))),
+                Some(BlockHeightDelta(Belt::new_const(5))),
+                Some(BlockHeightDelta(Belt::new_const(7))),
             ),
             abs: TimelockRangeAbsolute::none(),
         };
-        let origin = BlockHeight(Belt(100));
+        let origin = BlockHeight(Belt::new_const(100));
 
         assert!(!timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(104))
+            &BlockHeight(Belt::new_const(104))
         ));
         assert!(timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(105))
+            &BlockHeight(Belt::new_const(105))
         ));
         assert!(timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(107))
+            &BlockHeight(Belt::new_const(107))
         ));
         assert!(!timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(108))
+            &BlockHeight(Belt::new_const(108))
         ));
     }
 
@@ -2460,31 +2483,31 @@ mod tests {
         let tim = LockTim {
             rel: TimelockRangeRelative::none(),
             abs: TimelockRangeAbsolute::new(
-                Some(BlockHeight(Belt(200))),
-                Some(BlockHeight(Belt(202))),
+                Some(BlockHeight(Belt::new_const(200))),
+                Some(BlockHeight(Belt::new_const(202))),
             ),
         };
-        let origin = BlockHeight(Belt(0));
+        let origin = BlockHeight(Belt::new_const(0));
 
         assert!(!timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(199))
+            &BlockHeight(Belt::new_const(199))
         ));
         assert!(timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(200))
+            &BlockHeight(Belt::new_const(200))
         ));
         assert!(timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(202))
+            &BlockHeight(Belt::new_const(202))
         ));
         assert!(!timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(203))
+            &BlockHeight(Belt::new_const(203))
         ));
     }
 
@@ -2493,14 +2516,19 @@ mod tests {
     /// unsatisfied rather than wrapping.
     fn timelock_relative_overflow_is_unsatisfied() {
         let tim = LockTim {
-            rel: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt(10))), None),
+            rel: TimelockRangeRelative::new(
+                Some(BlockHeightDelta(Belt::new_const(
+                    nockchain_math::belt::PRIME - 1,
+                ))),
+                None,
+            ),
             abs: TimelockRangeAbsolute::none(),
         };
-        let origin = BlockHeight(Belt(u64::MAX - 1));
+        let origin = BlockHeight(Belt::new_const(nockchain_math::belt::PRIME - 2));
         assert!(!timelock_primitive_satisfied(
             &tim,
             &origin,
-            &BlockHeight(Belt(u64::MAX))
+            &BlockHeight(Belt::new_const(nockchain_math::belt::PRIME - 1))
         ));
     }
 

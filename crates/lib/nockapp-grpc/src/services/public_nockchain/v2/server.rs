@@ -721,7 +721,7 @@ impl PublicNockchainGrpcServer {
             Some((height, block_id)) => {
                 tracing::debug!("refreshed heaviest chain");
                 let mut guard = self.heaviest_chain.write().await;
-                let new_height_value = height.0 .0;
+                let new_height_value = height.0.as_u64();
                 tracing::Span::current()
                     .record("new_height", &tracing::field::display(new_height_value));
                 // The peek reports the tip, and a reorg onto a chain with more
@@ -729,10 +729,10 @@ impl PublicNockchainGrpcServer {
                 // follow it down: it keys the balance cache, so pinning it to a
                 // height the chain no longer holds misses on every lookup.
                 if let Some(current) = guard.as_ref() {
-                    if new_height_value < current.height.0 .0 {
+                    if new_height_value < current.height.0.as_u64() {
                         warn!(
                             new_height = new_height_value,
-                            cached_height = current.height.0 .0,
+                            cached_height = current.height.0.as_u64(),
                             "Heaviest chain tip moved down: reorg onto a shorter heavier chain"
                         );
                     }
@@ -1168,7 +1168,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                         Some((height, block_id)) => {
                             let cache_key = PageKeyAddress::new(
                                 address.key.clone(),
-                                height.0 .0,
+                                height.0.as_u64(),
                                 block_id.clone(),
                             );
                             cached = self.cache_by_address.get(&cache_key);
@@ -1195,7 +1195,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                     if let Some((height, block_id)) = self.cached_heaviest_chain().await {
                         cached = self.cache_by_address.get(&PageKeyAddress::new(
                             address.key.clone(),
-                            height.0 .0,
+                            height.0.as_u64(),
                             block_id,
                         ));
                     }
@@ -1421,7 +1421,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                         Some((height, block_id)) => {
                             let cache_key = PageKeyFirstName::new(
                                 first_name.clone(),
-                                height.0 .0,
+                                height.0.as_u64(),
                                 block_id.clone(),
                             );
                             cached = self.cache_by_first_name.get(&cache_key);
@@ -1446,7 +1446,7 @@ impl NockchainService for PublicNockchainGrpcServer {
                     if let Some((height, block_id)) = self.cached_heaviest_chain().await {
                         cached = self.cache_by_first_name.get(&PageKeyFirstName::new(
                             first_name.clone(),
-                            height.0 .0,
+                            height.0.as_u64(),
                             block_id,
                         ));
                     }
@@ -1996,37 +1996,37 @@ impl NockchainBlockService for NockchainBlockServer {
             .map(|b| BlockEntry {
                 block_id: Some(pb_common::Hash {
                     belt_1: Some(pb_common::Belt {
-                        value: b.block_id.0[0].0,
+                        value: b.block_id.0[0].as_u64(),
                     }),
                     belt_2: Some(pb_common::Belt {
-                        value: b.block_id.0[1].0,
+                        value: b.block_id.0[1].as_u64(),
                     }),
                     belt_3: Some(pb_common::Belt {
-                        value: b.block_id.0[2].0,
+                        value: b.block_id.0[2].as_u64(),
                     }),
                     belt_4: Some(pb_common::Belt {
-                        value: b.block_id.0[3].0,
+                        value: b.block_id.0[3].as_u64(),
                     }),
                     belt_5: Some(pb_common::Belt {
-                        value: b.block_id.0[4].0,
+                        value: b.block_id.0[4].as_u64(),
                     }),
                 }),
                 height: b.height,
                 parent: Some(pb_common::Hash {
                     belt_1: Some(pb_common::Belt {
-                        value: b.parent_id.0[0].0,
+                        value: b.parent_id.0[0].as_u64(),
                     }),
                     belt_2: Some(pb_common::Belt {
-                        value: b.parent_id.0[1].0,
+                        value: b.parent_id.0[1].as_u64(),
                     }),
                     belt_3: Some(pb_common::Belt {
-                        value: b.parent_id.0[2].0,
+                        value: b.parent_id.0[2].as_u64(),
                     }),
                     belt_4: Some(pb_common::Belt {
-                        value: b.parent_id.0[3].0,
+                        value: b.parent_id.0[3].as_u64(),
                     }),
                     belt_5: Some(pb_common::Belt {
-                        value: b.parent_id.0[4].0,
+                        value: b.parent_id.0[4].as_u64(),
                     }),
                 }),
                 timestamp: b.timestamp,
@@ -2253,37 +2253,37 @@ impl NockchainBlockService for NockchainBlockServer {
                         TransactionBlockData {
                             block_id: Some(pb_common::Hash {
                                 belt_1: Some(pb_common::Belt {
-                                    value: block.block_id.0[0].0,
+                                    value: block.block_id.0[0].as_u64(),
                                 }),
                                 belt_2: Some(pb_common::Belt {
-                                    value: block.block_id.0[1].0,
+                                    value: block.block_id.0[1].as_u64(),
                                 }),
                                 belt_3: Some(pb_common::Belt {
-                                    value: block.block_id.0[2].0,
+                                    value: block.block_id.0[2].as_u64(),
                                 }),
                                 belt_4: Some(pb_common::Belt {
-                                    value: block.block_id.0[3].0,
+                                    value: block.block_id.0[3].as_u64(),
                                 }),
                                 belt_5: Some(pb_common::Belt {
-                                    value: block.block_id.0[4].0,
+                                    value: block.block_id.0[4].as_u64(),
                                 }),
                             }),
                             height: block.height,
                             parent: Some(pb_common::Hash {
                                 belt_1: Some(pb_common::Belt {
-                                    value: block.parent_id.0[0].0,
+                                    value: block.parent_id.0[0].as_u64(),
                                 }),
                                 belt_2: Some(pb_common::Belt {
-                                    value: block.parent_id.0[1].0,
+                                    value: block.parent_id.0[1].as_u64(),
                                 }),
                                 belt_3: Some(pb_common::Belt {
-                                    value: block.parent_id.0[2].0,
+                                    value: block.parent_id.0[2].as_u64(),
                                 }),
                                 belt_4: Some(pb_common::Belt {
-                                    value: block.parent_id.0[3].0,
+                                    value: block.parent_id.0[3].as_u64(),
                                 }),
                                 belt_5: Some(pb_common::Belt {
-                                    value: block.parent_id.0[4].0,
+                                    value: block.parent_id.0[4].as_u64(),
                                 }),
                             }),
                             timestamp: block.timestamp,
@@ -3943,7 +3943,7 @@ mod tests {
     }
 
     fn wallet_send_request(spends: Vec<(v1::Name, v1::Spend)>) -> WalletSendTransactionRequest {
-        let tx_id = v1::Hash::from_limbs(&[11, 22, 33, 44, 55]);
+        let tx_id = v1::Hash::try_from_limbs(&[11, 22, 33, 44, 55]).expect("based");
         let raw_tx = v1::RawTx {
             version: v1::Version::V1,
             id: tx_id.clone(),
@@ -4351,7 +4351,7 @@ mod tests {
     async fn wallet_send_transaction_keys_cooldown_by_canonical_body() {
         let (server, mut pokes) = wallet_send_test_server();
         let spend = |seed, axis| {
-            let hash = v1::Hash::from_limbs(&[seed, 2, 3, 4, 5]);
+            let hash = v1::Hash::try_from_limbs(&[seed, 2, 3, 4, 5]).expect("based");
             (
                 v1::Name::new(hash.clone(), hash.clone()),
                 v1::Spend::Witness(v1::Spend1 {

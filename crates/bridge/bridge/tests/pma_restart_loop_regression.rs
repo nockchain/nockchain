@@ -236,7 +236,7 @@ fn test_node_config() -> NodeConfig {
         )
         .expect("bridge lock root"),
         my_eth_key: AtomBytes(vec![0xf0; 32]),
-        my_nock_key: SchnorrSecretKey([Belt(1); 8]),
+        my_nock_key: SchnorrSecretKey([Belt::new_const(1); 8]),
     }
 }
 

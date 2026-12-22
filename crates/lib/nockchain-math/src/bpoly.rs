@@ -1,6 +1,6 @@
 use std::vec;
 
-use crate::belt::{bpow, Belt, FieldError};
+use crate::belt::{Belt, FieldError};
 use crate::felt::Felt;
 use crate::poly::*;
 
@@ -97,11 +97,11 @@ pub fn bpsub_(left: &[Belt], right: &[Belt]) -> Vec<Belt> {
 #[inline(always)]
 pub fn bpmul(a: &[Belt], b: &[Belt], res: &mut [Belt]) {
     if a.is_zero() || b.is_zero() {
-        res.fill(Belt(0));
+        res.fill(Belt::new_const(0));
         return;
     }
 
-    res.fill(Belt(0));
+    res.fill(Belt::new_const(0));
 
     let a_len = a.len();
     let b_len = b.len();
@@ -133,7 +133,7 @@ pub fn bpscal(scalar: Belt, b: &[Belt], res: &mut [Belt]) {
 
 #[inline(always)]
 pub fn bpscal_(scalar: Belt, b: &[Belt]) -> Vec<Belt> {
-    let mut res = vec![Belt(0); b.len()];
+    let mut res = vec![Belt::new_const(0); b.len()];
     bpscal(scalar, b, res.as_mut_slice());
     res
 }
@@ -164,7 +164,7 @@ pub fn bp_hadamard_(a: &[Belt], b: &[Belt]) -> Vec<Belt> {
         a.len(),
         b.len()
     );
-    let mut res = vec![Belt(0); a.len()];
+    let mut res = vec![Belt::new_const(0); a.len()];
     res.iter_mut()
         .zip(a.iter())
         .zip(b.iter())
@@ -183,7 +183,7 @@ pub fn bpneg(b: &[Belt], res: &mut [Belt]) {
 
 #[inline(always)]
 pub fn bppow(a: &[Belt], mut n: usize) -> Vec<Belt> {
-    let mut q = vec![Belt(1)];
+    let mut q = vec![Belt::new_const(1)];
     let mut p = a.to_vec();
     while n != 0 {
         if n & 1 == 1 {
@@ -208,19 +208,19 @@ pub fn bitreverse(mut n: u32, l: u32) -> u32 {
 
 #[inline(always)]
 pub fn bp_fft(bp: &[Belt]) -> Result<Vec<Belt>, FieldError> {
-    let order: Belt = Belt(bp.len() as u64);
+    let order = Belt::try_from(bp.len() as u64).map_err(|_| FieldError::OrderedRootError)?;
     let root = order.ordered_root()?;
     Ok(bp_ntt(bp, &root))
 }
 
 #[inline(always)]
 pub fn bp_ifft(bp: &[Belt]) -> Result<Vec<Belt>, FieldError> {
-    let order = Belt(bp.len() as u64);
+    let order = Belt::try_from(bp.len() as u64).map_err(|_| FieldError::OrderedRootError)?;
     let root = order.ordered_root()?.inv();
     let scale_factor = order.inv();
 
     let ntt_result = bp_ntt(bp, &root);
-    let mut res = vec![Belt(0); order.0 as usize];
+    let mut res = vec![Belt::zero(); order.as_u64() as usize];
 
     bpscal(scale_factor, ntt_result.as_slice(), res.as_mut_slice());
     Ok(res)
@@ -237,7 +237,7 @@ pub fn bp_ntt(bp: &[Belt], root: &Belt) -> Vec<Belt> {
 
     let log_2_of_n = n.ilog2();
 
-    let mut x: Vec<Belt> = vec![Belt(0); n as usize];
+    let mut x: Vec<Belt> = vec![Belt::new_const(0); n as usize];
     x.copy_from_slice(bp);
 
     for k in 0..n {
@@ -249,11 +249,11 @@ pub fn bp_ntt(bp: &[Belt], root: &Belt) -> Vec<Belt> {
 
     let mut m = 1;
     for _ in 0..log_2_of_n {
-        let w_m: Belt = bpow(root.0, (n / (2 * m)) as u64).into();
+        let w_m = root.pow_u64((n / (2 * m)) as u64);
 
         let mut k = 0;
         while k < n {
-            let mut w = Belt(1);
+            let mut w = Belt::new_const(1);
 
             for j in 0..m {
                 let u: Belt = x[(k + j) as usize];
@@ -273,7 +273,7 @@ pub fn bp_ntt(bp: &[Belt], root: &Belt) -> Vec<Belt> {
 
 #[inline(always)]
 pub fn bp_shift(poly_a: &[Belt], belt_b: &Belt, poly_res: &mut [Belt]) {
-    let mut belt_power: Belt = Belt(1);
+    let mut belt_power: Belt = Belt::new_const(1);
 
     for i in 0..poly_a.len() {
         poly_res[i] = poly_a[i] * belt_power;
@@ -344,14 +344,14 @@ pub fn bpdiv(a: &[Belt], b: &[Belt]) -> Vec<Belt> {
     let b_deg = b.degree() as usize;
 
     if a_deg < b_deg {
-        return vec![Belt(0)];
+        return vec![Belt::new_const(0)];
     }
 
     let q_deg = a_deg.saturating_sub(b_deg);
-    let mut q = vec![Belt(0); q_deg + 1];
+    let mut q = vec![Belt::new_const(0); q_deg + 1];
 
     // Remainder is intentionally discarded by this quotient-only helper.
-    let mut r = vec![Belt(0); b_deg + 1];
+    let mut r = vec![Belt::new_const(0); b_deg + 1];
 
     bpdvr(a, b, &mut q, &mut r);
     q
@@ -360,15 +360,15 @@ pub fn bpdiv(a: &[Belt], b: &[Belt]) -> Vec<Belt> {
 #[inline(always)]
 pub fn bpdvr(a: &[Belt], b: &[Belt], q: &mut [Belt], res: &mut [Belt]) {
     if a.is_zero() {
-        q.fill(Belt(0));
-        res.fill(Belt(0));
+        q.fill(Belt::new_const(0));
+        res.fill(Belt::new_const(0));
         return;
     } else if b.is_zero() {
         panic!("divide by zero\r");
     };
 
-    q.fill(Belt(0));
-    res.fill(Belt(0));
+    q.fill(Belt::new_const(0));
+    res.fill(Belt::new_const(0));
 
     let a_end = a.degree() as usize;
     let mut r = a[0..(a_end + 1)].to_vec();
@@ -404,15 +404,15 @@ pub fn bpdvr(a: &[Belt], b: &[Belt], q: &mut [Belt], res: &mut [Belt]) {
 #[inline(always)]
 pub fn bpdvr_small(a: &[Belt], b: &[Belt], q: &mut [Belt], res: &mut [Belt]) {
     if a.is_zero() {
-        q.fill(Belt(0));
-        res.fill(Belt(0));
+        q.fill(Belt::new_const(0));
+        res.fill(Belt::new_const(0));
         return;
     } else if b.is_zero() {
         panic!("divide by zero\r");
     };
 
-    q.fill(Belt(0));
-    res.fill(Belt(0));
+    q.fill(Belt::new_const(0));
+    res.fill(Belt::new_const(0));
 
     let a_len = a.len();
     let mut r: smallvec::SmallVec<[Belt; 3]> = smallvec::SmallVec::from_slice(a);
@@ -448,14 +448,14 @@ pub fn bpdvr_small(a: &[Belt], b: &[Belt], q: &mut [Belt], res: &mut [Belt]) {
 /// Extended Euclidean Algorithm, GCD
 #[inline(always)]
 pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [Belt]) {
-    let mut m1_u = vec![Belt(0)];
-    let mut m2_u = vec![Belt(1)];
-    let mut m1_v = vec![Belt(1)];
-    let mut m2_v = vec![Belt(0)];
+    let mut m1_u = vec![Belt::new_const(0)];
+    let mut m2_u = vec![Belt::new_const(1)];
+    let mut m1_v = vec![Belt::new_const(1)];
+    let mut m2_v = vec![Belt::new_const(0)];
 
-    d.fill(Belt(0));
-    u.fill(Belt(0));
-    v.fill(Belt(0));
+    d.fill(Belt::new_const(0));
+    u.fill(Belt::new_const(0));
+    v.fill(Belt::new_const(0));
 
     let mut a = a.to_vec();
     let mut b = b.to_vec();
@@ -467,8 +467,8 @@ pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [B
         let len_q = deg_q + 1;
         let len_r = deg_b + 1;
 
-        let mut q = vec![Belt(0); len_q as usize];
-        let mut r = vec![Belt(0); len_r as usize];
+        let mut q = vec![Belt::new_const(0); len_q as usize];
+        let mut r = vec![Belt::new_const(0); len_r as usize];
 
         bpdvr(
             a.as_slice(),
@@ -477,6 +477,10 @@ pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [B
             r.as_mut_slice(),
         );
 
+        if !r.is_zero() && r.degree() >= deg_b {
+            break;
+        }
+
         a = b;
         b = r;
 
@@ -484,13 +488,13 @@ pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [B
         let m1_u_len = m1_u.len();
 
         let mut res1_len = q_len + m1_u_len - 1;
-        let mut res1 = vec![Belt(0); res1_len];
+        let mut res1 = vec![Belt::new_const(0); res1_len];
         bpmul(q.as_slice(), m1_u.as_slice(), res1.as_mut_slice());
 
         let m2_u_len = m2_u.len();
 
         let len_res2 = std::cmp::max(m2_u_len, res1_len);
-        let mut res2 = vec![Belt(0); len_res2];
+        let mut res2 = vec![Belt::new_const(0); len_res2];
         bpsub(m2_u.as_slice(), res1.as_slice(), res2.as_mut_slice());
 
         m2_u = m1_u;
@@ -498,7 +502,7 @@ pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [B
 
         let m1_v_len = m1_v.len();
 
-        res1.fill(Belt(0));
+        res1.fill(Belt::new_const(0));
         res1_len = q_len + m1_v_len - 1;
 
         bpmul(q.as_slice(), m1_v.as_slice(), res1.as_mut_slice());
@@ -506,7 +510,7 @@ pub fn bpegcd(a: &[Belt], b: &[Belt], d: &mut [Belt], u: &mut [Belt], v: &mut [B
         let m2_v_len = m2_v.len();
 
         let len_res3 = std::cmp::max(m2_v_len, res1_len);
-        let mut res3 = vec![Belt(0); len_res3];
+        let mut res3 = vec![Belt::new_const(0); len_res3];
 
         bpsub(m2_v.as_slice(), res1.as_slice(), res3.as_mut_slice());
 
@@ -531,7 +535,7 @@ pub fn normalize_bpoly(a: &mut Vec<Belt>) {
         return;
     }
     if a.is_zero() {
-        *a = vec![Belt(0)];
+        *a = vec![Belt::new_const(0)];
         return;
     }
     for i in (0..a.len()).rev() {
@@ -549,25 +553,28 @@ mod tests {
 
     #[test]
     fn bp_intercosate_rejects_order_mismatch_without_panicking() {
-        let values = [Belt(1), Belt(2)];
+        let values = [Belt::new_const(1), Belt::new_const(2)];
         assert!(matches!(
-            bp_intercosate(&Belt(1), 4, &values),
+            bp_intercosate(&Belt::new_const(1), 4, &values),
             Err(FieldError::OrderedRootError)
         ));
     }
 
     #[test]
     fn bpdiv_returns_quotient_and_discards_remainder() {
-        let dividend = [Belt(1), Belt(3), Belt(2)];
-        let divisor = [Belt(1), Belt(1)];
+        let dividend = [Belt::new_const(1), Belt::new_const(3), Belt::new_const(2)];
+        let divisor = [Belt::new_const(1), Belt::new_const(1)];
 
-        assert_eq!(bpdiv(&dividend, &divisor), vec![Belt(1), Belt(2)]);
+        assert_eq!(
+            bpdiv(&dividend, &divisor),
+            vec![Belt::new_const(1), Belt::new_const(2)]
+        );
     }
 
     #[test]
     fn bpdvr_small_matches_regular_division() {
-        let dividend = [Belt(5), Belt(7), Belt(9)];
-        let divisor = [Belt(2), Belt(3)];
+        let dividend = [Belt::new_const(5), Belt::new_const(7), Belt::new_const(9)];
+        let divisor = [Belt::new_const(2), Belt::new_const(3)];
         let mut q = [Belt::zero(); 2];
         let mut r = [Belt::zero(); 2];
         let mut small_q = [Belt::zero(); 2];

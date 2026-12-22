@@ -1,7 +1,6 @@
 use nockapp::noun::slab::{NockJammer, NounSlab};
 use nockapp::noun::NounEncodeJamExt;
 use nockapp::NounAllocator;
-use nockchain_math::belt::Belt;
 use nockchain_math::owned_based_noun::OwnedBasedNoun;
 use nockchain_math::zoon::zset::ZSet;
 use nockchain_types::tx_engine::common::Name;
@@ -112,9 +111,9 @@ impl TryFrom<PbNote> for Note {
             note::NoteVersion::Legacy(legacy) => Ok(Note::V0(legacy.try_into()?)),
             note::NoteVersion::V1(v1) => Ok(Note::V1(NoteV1 {
                 version: v1::Version::V1,
-                origin_page: v1::BlockHeight(Belt(
-                    v1.origin_page.required("NoteV1", "origin_page")?.value,
-                )),
+                origin_page: v1::BlockHeight::try_from(
+                    v1.origin_page.required("NoteV1", "origin_page")?,
+                )?,
                 name: v0::Name::try_from(v1.name.required("NoteV1", "name")?)?,
                 note_data: NoteData::try_from(v1.note_data.required("NoteV1", "note_data")?)?,
                 assets: v1.assets.required("NoteV1", "assets")?.into(),
@@ -137,7 +136,7 @@ impl TryFrom<PbBalance> for BalanceUpdate {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(BalanceUpdate {
-            height: v1::BlockHeight(Belt(update.height.required("Balance", "height")?.value)),
+            height: v1::BlockHeight::try_from(update.height.required("Balance", "height")?)?,
             block_id: v1::Hash::try_from(update.block_id.required("Balance", "block_id")?)?,
             notes: v1::Balance(notes),
         })
@@ -430,8 +429,8 @@ impl TryFrom<PbLockPrimitive> for LockPrimitive {
                 }))
             }
             lock_primitive::Primitive::Tim(tim) => Ok(LockPrimitive::Tim(LockTim {
-                rel: tim.rel.required("LockTim", "rel")?.into(),
-                abs: tim.abs.required("LockTim", "abs")?.into(),
+                rel: tim.rel.required("LockTim", "rel")?.try_into()?,
+                abs: tim.abs.required("LockTim", "abs")?.try_into()?,
             })),
             lock_primitive::Primitive::Hax(hax) => {
                 let hashes = hax
@@ -1037,8 +1036,10 @@ mod tests {
 
     #[test]
     fn public_tx_budget_counts_note_and_preimage_blobs_together() {
-        let value =
-            OwnedBasedNoun::cell(OwnedBasedNoun::atom(Belt(1)), OwnedBasedNoun::atom(Belt(2)));
+        let value = OwnedBasedNoun::cell(
+            OwnedBasedNoun::atom(Belt::new_const(1)),
+            OwnedBasedNoun::atom(Belt::new_const(2)),
+        );
         let blob_bytes = value.jam_bytes().len();
         let hash = sample_hash(10);
         let expected = V1RawTx {

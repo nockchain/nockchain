@@ -1,5 +1,5 @@
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::noun::{IndirectAtom, Noun, T};
 use tracing::error;
@@ -16,10 +16,10 @@ pub fn build_tree_data_jet(context: &mut Context, subject: Noun) -> Result<Noun,
     let alf_noun = slot(sam, 3, &space)?;
     let Ok(alf) = alf_noun.as_felt(&space) else {
         error!("alf not a felt");
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     };
 
-    let tree_data: TreeData = build_tree_data(t, alf, &space)?;
+    let tree_data: TreeData = build_tree_data(t, alf, &space).map_err(|_| JetErr::Punt)?;
 
     let (leaf_atom, leaf_res): (IndirectAtom, &mut Felt) = new_handle_mut_felt(&mut context.stack);
     let (dyck_atom, dyck_res): (IndirectAtom, &mut Felt) = new_handle_mut_felt(&mut context.stack);

@@ -218,16 +218,16 @@ impl PublicNockchainGrpcServer {
             Some((height, block_id)) => {
                 tracing::debug!("refreshed heaviest chain");
                 let mut guard = self.heaviest_chain.write().await;
-                let new_height_value = height.0 .0;
+                let new_height_value = height.0.as_u64();
                 // The peek reports the tip, and a reorg onto a chain with more
                 // accumulated work in fewer blocks lowers it. The snapshot must
                 // follow it down: it keys the balance cache, so pinning it to a
                 // height the chain no longer holds misses on every lookup.
                 if let Some(current) = guard.as_ref() {
-                    if new_height_value < current.height.0 .0 {
+                    if new_height_value < current.height.0.as_u64() {
                         warn!(
                             new_height = new_height_value,
-                            cached_height = current.height.0 .0,
+                            cached_height = current.height.0.as_u64(),
                             "Heaviest chain tip moved down: reorg onto a shorter heavier chain"
                         );
                     }
@@ -386,7 +386,8 @@ impl NockchainService for PublicNockchainGrpcServer {
         } else {
             match self.cached_heaviest_chain().await {
                 Some((height, block_id)) => {
-                    let cache_key = PageKey::new(address.clone(), height.0 .0, block_id.clone());
+                    let cache_key =
+                        PageKey::new(address.clone(), height.0.as_u64(), block_id.clone());
                     cached = self.cache.get(&cache_key);
                 }
                 None => {

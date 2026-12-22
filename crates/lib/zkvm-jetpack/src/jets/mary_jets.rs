@@ -2,7 +2,7 @@ use nockvm::interpreter::Context;
 use nockvm::jets::bits::util::{lsh, rip};
 use nockvm::jets::list::util::{lent, reap, snip};
 use nockvm::jets::math::util::add;
-use nockvm::jets::util::{bite_to_word, chop, slot, BAIL_EXIT, BAIL_FAIL};
+use nockvm::jets::util::{bite_to_word, chop, slot, BAIL_EXIT};
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, NO, T, YES};
@@ -10,13 +10,12 @@ use tracing::{debug, error};
 
 use crate::form::belt::*;
 use crate::form::handle::{
-    finalize_mary, finalize_poly, new_handle_mut_mary, new_handle_mut_slice,
-    try_new_handle_mut_mary, try_new_handle_mut_slice,
+    finalize_mary, finalize_poly, try_new_handle_mut_mary, try_new_handle_mut_slice,
 };
 use crate::form::mary::*;
-use crate::form::merk::{bp_build_merk_heap, merk_heap_size};
+use crate::form::merk::{bp_build_merk_heap_validated, merk_heap_size};
 use crate::form::noun_ext::{AtomMathExt, NounMathExt};
-use crate::form::structs::HoonList;
+use crate::form::structs::collect_proper_list;
 use crate::form::tip5::DIGEST_LENGTH;
 use crate::jets::base_jets::{levy_based, rip_correct};
 use crate::jets::bp_jets::init_bpoly;
@@ -28,14 +27,30 @@ pub fn mary_swag_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetEr
     let door = slot(subject, 7, &space)?;
     let ma = slot(door, 6, &space)?;
     let sam = slot(subject, 6, &space)?;
-    let sam_cell = sam.in_space(&space).as_cell()?;
-    let i = sam_cell.head().noun().as_direct()?.data() as usize;
-    let j = sam_cell.tail().noun().as_direct()?.data() as usize;
+    let sam_cell = sam.in_space(&space).as_cell().map_err(|_| JetErr::Punt)?;
+    let i = sam_cell
+        .head()
+        .noun()
+        .as_direct()
+        .map_err(|_| JetErr::Punt)?
+        .data() as usize;
+    let j = sam_cell
+        .tail()
+        .noun()
+        .as_direct()
+        .map_err(|_| JetErr::Punt)?
+        .data() as usize;
 
     let Ok(mary) = MarySlice::try_from(ma, &space) else {
         debug!("cannot convert mary arg to mary");
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     };
+    // Hoon `++swag` delegates `j == 0` to `~(zero-mary mary-utils step.ma)`
+    // (which returns `[1 [1 0]]` for step=1, `[step [1 1<<(64*step)]]` for step>1,
+    // and crashes on step=0) rather than `[step [0 1]]`. Punt to Hoon for exact parity.
+    if j == 0 {
+        return Err(JetErr::Punt);
+    }
     // `i` and `j` are attacker-controlled row indices; bound the swag
     // window to the decoded mary before slicing `dat` and sizing the
     // result allocation.
@@ -44,11 +59,12 @@ pub fn mary_swag_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetEr
             "swag window [{i}, {i}+{j}) exceeds mary length {}",
             mary.len
         );
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     };
 
     let (res, res_poly): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, mary.step as usize, j);
+        try_new_handle_mut_mary(&mut context.stack, mary.step as usize, j)
+            .map_err(|_| JetErr::Punt)?;
     let step = mary.step as usize;
 
     res_poly
@@ -65,37 +81,24 @@ pub fn mary_weld_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetEr
     let ma = slot(door, 6, &space)?;
     let ma2 = slot(subject, 6, &space)?;
 
-    let step = ma
-        .in_space(&space)
-        .as_cell()?
-        .head()
-        .noun()
-        .as_direct()?
-        .data() as u32;
-    let step2 = ma2
-        .in_space(&space)
-        .as_cell()?
-        .head()
-        .noun()
-        .as_direct()?
-        .data() as u32;
-    if step != step2 {
-        debug!("can only weld marys of same step");
-        return Err(BAIL_FAIL);
-    }
-
     let (Ok(mary1), Ok(mary2)) = (
-        MarySlice::try_from(ma, &space),
-        MarySlice::try_from(ma2, &space),
+        BeltMarySlice::try_from(ma, &space),
+        BeltMarySlice::try_from(ma2, &space),
     ) else {
-        debug!("mary1 or mary2 is not an fpoly");
-        return Err(BAIL_FAIL);
+        debug!("mary1 or mary2 is not a valid BeltMarySlice");
+        return Err(JetErr::Punt);
     };
-    let res_len = mary1.len.checked_add(mary2.len).ok_or(BAIL_FAIL)?;
+    if mary1.step() != mary2.step() {
+        debug!("can only weld marys of same step");
+        return Err(JetErr::Punt);
+    }
+    let step = mary1.step();
+    let res_len = mary1.len().checked_add(mary2.len()).ok_or(JetErr::Punt)?;
     let (res, res_poly): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, step as usize, res_len as usize);
+        try_new_handle_mut_mary(&mut context.stack, step as usize, res_len as usize)
+            .map_err(|_| JetErr::Punt)?;
 
-    mary_weld(mary1, mary2, res_poly);
+    mary_weld(mary1.as_mary(), mary2.as_mary(), res_poly);
     let res_cell = finalize_mary(&mut context.stack, step as usize, res_len as usize, res);
     Ok(res_cell)
 }
@@ -107,23 +110,24 @@ pub fn mary_weld_step_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
     let ma2 = slot(subject, 6, &space)?;
 
     let (Ok(mary1), Ok(mary2)) = (
-        MarySlice::try_from(ma, &space),
-        MarySlice::try_from(ma2, &space),
+        BeltMarySlice::try_from(ma, &space),
+        BeltMarySlice::try_from(ma2, &space),
     ) else {
-        debug!("mary1 or mary2 is not a mary");
-        return Err(BAIL_FAIL);
+        debug!("mary1 or mary2 is not a valid BeltMarySlice");
+        return Err(JetErr::Punt);
     };
-    if mary1.len != mary2.len {
+    if mary1.len() != mary2.len() {
         debug!("can only weld-step marys of same len");
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
-    let res_step = mary1.step.checked_add(mary2.step).ok_or(BAIL_FAIL)?;
-    let res_len = mary1.len;
+    let res_step = mary1.step().checked_add(mary2.step()).ok_or(JetErr::Punt)?;
+    let res_len = mary1.len();
     let (res, res_poly): (IndirectAtom, MarySliceMut) =
-        new_handle_mut_mary(&mut context.stack, res_step as usize, res_len as usize);
+        try_new_handle_mut_mary(&mut context.stack, res_step as usize, res_len as usize)
+            .map_err(|_| JetErr::Punt)?;
 
-    mary_weld_step(mary1, mary2, res_poly);
+    mary_weld_step(mary1.as_mary(), mary2.as_mary(), res_poly);
     let res_cell = finalize_mary(&mut context.stack, res_step as usize, res_len as usize, res);
     Ok(res_cell)
 }
@@ -139,11 +143,12 @@ pub fn mary_zero_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun
         n.in_space(&space).as_atom(),
     ) else {
         debug!("ma is not a mary or n is not an atom");
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     };
 
-    let n_32 = u32::try_from(n_atom.as_u64()?).map_err(|_| BAIL_EXIT)?;
-    let res_len = mary.len.checked_add(n_32).ok_or(BAIL_EXIT)?;
+    let n_32 =
+        u32::try_from(n_atom.as_u64().map_err(|_| JetErr::Punt)?).map_err(|_| JetErr::Punt)?;
+    let res_len = mary.len.checked_add(n_32).ok_or(JetErr::Punt)?;
     let (res, res_poly): (IndirectAtom, MarySliceMut) =
         try_new_handle_mut_mary(&mut context.stack, mary.step as usize, res_len as usize)
             .map_err(|_| JetErr::Punt)?;
@@ -162,17 +167,21 @@ pub fn mary_transpose_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
     let ma = slot(door, 6, &space)?;
     let offset = slot(subject, 6, &space)?;
 
-    let (Ok(mary), Ok(offset)) = (
+    let (Ok(mary), Ok(offset_atom)) = (
         MarySlice::try_from(ma, &space),
-        offset.in_space(&space).as_atom()?.as_u64(),
+        offset.in_space(&space).as_atom(),
     ) else {
-        debug!("fp is not an fpoly or n is not an atom");
-        return Err(BAIL_FAIL);
+        debug!("fp is not a mary or offset is not an atom");
+        return Err(JetErr::Punt);
     };
+    let offset = offset_atom.as_u64().map_err(|_| JetErr::Punt)?;
 
     let offset = usize::try_from(offset).map_err(|_| JetErr::Punt)?;
     if offset == 0 {
         return Err(BAIL_EXIT);
+    }
+    if !(mary.step as usize).is_multiple_of(offset) {
+        return Err(JetErr::Punt);
     }
     let new_step = (mary.len as usize)
         .checked_mul(offset)
@@ -216,12 +225,13 @@ pub fn lift_elt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr
         }
         let reap_res = reap(stack, step - 1, D(0))?;
         let init_bpoly_arg = T(stack, &[a, reap_res]);
-        let init_bpoly_arg_list = HoonList::try_from(init_bpoly_arg, &space)?;
+        let init_bpoly_arg_list =
+            collect_proper_list(init_bpoly_arg, &space).map_err(|_| JetErr::Punt)?;
 
-        let count = init_bpoly_arg_list.count();
+        let count = init_bpoly_arg_list.len();
         let (res, res_poly): (IndirectAtom, &mut [Belt]) =
             try_new_handle_mut_slice(stack, Some(count)).map_err(|_| JetErr::Punt)?;
-        init_bpoly(init_bpoly_arg_list, res_poly, &space)?;
+        init_bpoly(&init_bpoly_arg_list, res_poly, &space)?;
 
         let res_cell = finalize_poly(stack, Some(res_poly.len()), res);
         Ok(res_cell.in_space(&space).as_cell()?.tail().noun())
@@ -234,9 +244,13 @@ pub fn fet_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let door = slot(subject, 7, &space)?;
     let step = slot(door, 6, &space)?
         .in_space(&space)
-        .as_atom()?
-        .as_u64()?;
-    let a = slot(subject, 6, &space)?.as_atom()?;
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
+        .as_u64()
+        .map_err(|_| JetErr::Punt)?;
+    let a = slot(subject, 6, &space)?
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?;
 
     let v = rip_correct(stack, 6, 1, a, &space)?;
 
@@ -254,18 +268,22 @@ pub fn fet_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
 pub fn transpose_bpolys_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
-    let bpolys = MarySlice::try_from(sam, &space).map_err(|_| BAIL_FAIL)?;
+    let bpolys = MarySlice::try_from(sam, &space).map_err(|_| JetErr::Punt)?;
+    if bpolys.step == 0 {
+        return Err(JetErr::Punt);
+    }
     transpose_bpolys(context, bpolys)
 }
 
 fn transpose_bpolys(context: &mut Context, bpolys: MarySlice) -> Result<Noun, JetErr> {
     let offset = 1;
 
-    let (res, mut res_poly): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
+    let (res, mut res_poly): (IndirectAtom, MarySliceMut) = try_new_handle_mut_mary(
         &mut context.stack,
         bpolys.len as usize * offset,
         bpolys.step as usize / offset,
-    );
+    )
+    .map_err(|_| JetErr::Punt)?;
 
     mary_transpose(bpolys, offset, &mut res_poly);
 
@@ -281,7 +299,10 @@ pub fn snag_one_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr
     let stack = &mut context.stack;
     let door = slot(subject, 7, &space)?;
     let mary_noun = slot(door, 6, &space)?;
-    let i = slot(subject, 6, &space)?.as_direct()?.data() as usize;
+    let i = slot(subject, 6, &space)?
+        .as_direct()
+        .map_err(|_| JetErr::Punt)?
+        .data() as usize;
 
     snag_one(stack, mary_noun, i, &space)
 }
@@ -293,18 +314,30 @@ pub fn snag_one(
     i: usize,
     space: &NounSpace,
 ) -> Result<Noun, JetErr> {
-    let mary_cell = mary_noun.in_space(space).as_cell()?;
-    let ma_step = mary_cell.head().as_atom()?.atom().as_u32()?;
-    let ma_len = mary_cell
-        .tail()
-        .as_cell()?
+    let mary_cell = mary_noun
+        .in_space(space)
+        .as_cell()
+        .map_err(|_| JetErr::Punt)?;
+    let ma_step = mary_cell
         .head()
-        .as_atom()?
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
         .atom()
-        .as_u32()?;
-    let ma_dat: Atom = mary_cell.tail().as_cell()?.tail().as_atom()?.atom();
+        .as_u32()
+        .map_err(|_| JetErr::Punt)?;
+    let arr_cell = mary_cell.tail().as_cell().map_err(|_| JetErr::Punt)?;
+    let ma_len = arr_cell
+        .head()
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
+        .atom()
+        .as_u32()
+        .map_err(|_| JetErr::Punt)?;
+    let ma_dat: Atom = arr_cell.tail().as_atom().map_err(|_| JetErr::Punt)?.atom();
 
-    assert!(i < ma_len as usize);
+    if i >= ma_len as usize {
+        return Err(JetErr::Punt);
+    }
     snag_one_fields(stack, i, ma_step, ma_dat, space)
 }
 
@@ -372,7 +405,10 @@ pub fn snag_as_bpoly_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     let stack = &mut context.stack;
     let door = slot(subject, 7, &space)?;
     let mary_noun = slot(door, 6, &space)?;
-    let i = slot(subject, 6, &space)?.as_direct()?.data() as usize;
+    let i = slot(subject, 6, &space)?
+        .as_direct()
+        .map_err(|_| JetErr::Punt)?
+        .data() as usize;
 
     snag_as_bpoly(stack, mary_noun, i, &space)
 }
@@ -383,17 +419,23 @@ pub fn snag_as_bpoly_pair_jet(context: &mut Context, subject: Noun) -> Result<No
     let ma = slot(sam, 2, &space)?;
     let i = slot(sam, 3, &space)?;
 
-    let (Ok(mary), Ok(i)) = (
-        MarySlice::try_from(ma, &space),
-        i.in_space(&space).as_atom()?.as_u64(),
-    ) else {
-        debug!("mary arg is not a mary or i is not an atom");
-        return Err(BAIL_FAIL);
+    let Ok(mary) = BeltMarySlice::try_from(ma, &space) else {
+        debug!("mary arg is not a valid BeltMarySlice");
+        return Err(JetErr::Punt);
     };
+    let idx = usize::try_from(
+        i.in_space(&space)
+            .as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_u64()
+            .map_err(|_| JetErr::Punt)?,
+    )
+    .map_err(|_| JetErr::Punt)?;
+    let row = mary.snag_as_bpoly(idx).ok_or(JetErr::Punt)?;
 
     let (res, res_poly): (IndirectAtom, &mut [Belt]) =
-        new_handle_mut_slice(&mut context.stack, Some(mary.step as usize));
-    res_poly.copy_from_slice(crate::form::mary::snag_as_bpoly(mary, i as usize));
+        try_new_handle_mut_slice(&mut context.stack, Some(row.len())).map_err(|_| JetErr::Punt)?;
+    res_poly.copy_from_slice(row);
 
     Ok(finalize_poly(&mut context.stack, Some(res_poly.len()), res))
 }
@@ -472,26 +514,26 @@ pub fn bp_build_merk_heap_jet(context: &mut Context, subject: Noun) -> Result<No
     let space = context.stack.noun_space();
     let mary_noun = slot(subject, 6, &space)?;
 
-    let Ok(mary) = MarySlice::try_from(mary_noun, &space) else {
-        debug!("ma not a mary");
-        return Err(BAIL_EXIT);
+    let Ok(mary) = BeltMarySlice::try_from(mary_noun, &space) else {
+        debug!("ma not a valid BeltMarySlice");
+        return Err(JetErr::Punt);
     };
-    if mary.step == 0 || !mary.dat.iter().copied().all(based_check) {
-        return Err(BAIL_EXIT);
+    if mary.step() == 0 {
+        return Err(JetErr::Punt);
     }
-    let total_size = merk_heap_size(mary.len).map_err(|_| BAIL_EXIT)?;
+    let total_size = merk_heap_size(mary.len()).map_err(|_| JetErr::Punt)?;
 
     let (res, mut res_mary): (IndirectAtom, MarySliceMut) =
         try_new_handle_mut_mary(&mut context.stack, DIGEST_LENGTH, total_size as usize)
             .map_err(|_| JetErr::Punt)?;
-    bp_build_merk_heap(&mary, &mut res_mary).map_err(|_| BAIL_EXIT)?;
+    bp_build_merk_heap_validated(&mary, &mut res_mary).map_err(|_| JetErr::Punt)?;
 
     let root_digest: [u64; DIGEST_LENGTH] = res_mary.dat[0..DIGEST_LENGTH]
         .try_into()
-        .map_err(|_| BAIL_EXIT)?;
+        .map_err(|_| JetErr::Punt)?;
     let heap_mary = finalize_mary(&mut context.stack, DIGEST_LENGTH, total_size as usize, res);
     let root_hash = digest_to_noundigest(&mut context.stack, root_digest);
-    let depth = mary.len.ilog2() + 1;
+    let depth = mary.len().ilog2() + 1;
 
     let res = T(&mut context.stack, &[D(depth as u64), root_hash, heap_mary]);
     Ok(res)
@@ -510,7 +552,15 @@ pub fn snag_as_digest_jet(context: &mut Context, subject: Noun) -> Result<Noun, 
     let m_noun = slot(sam, 2, &space)?;
     let i_noun = slot(sam, 3, &space)?;
 
-    let i = i_noun.in_space(&space).as_atom()?.as_u64()? as usize;
+    let i = usize::try_from(
+        i_noun
+            .in_space(&space)
+            .as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_u64()
+            .map_err(|_| JetErr::Punt)?,
+    )
+    .map_err(|_| JetErr::Punt)?;
     snag_as_digest(stack, m_noun, i, &space)
 }
 
@@ -520,6 +570,11 @@ fn snag_as_digest(
     i: usize,
     space: &NounSpace,
 ) -> Result<Noun, JetErr> {
+    // Match Hoon `snag-as-digest`: require `step == 5` before slicing 5 digest limbs.
+    let (ma_step, _, _) = get_mary_fields(m_noun, space).map_err(|_| JetErr::Punt)?;
+    if ma_step.in_space(space).as_u64().map_err(|_| JetErr::Punt)? != DIGEST_LENGTH as u64 {
+        return Err(JetErr::Punt);
+    }
     let buf = snag_one(stack, m_noun, i, space)?.as_atom()?;
 
     let mut digest = [0u64; DIGEST_LENGTH];
@@ -572,7 +627,7 @@ pub fn mary_to_list_fields(
     ma_step: usize,
     space: &NounSpace,
 ) -> Result<Noun, JetErr> {
-    if ma_array_len.in_space(space).as_u64()? == 0 {
+    if ma_array_len.in_space(space).as_u64() == Ok(0) {
         return Ok(D(0));
     }
 
@@ -580,7 +635,7 @@ pub fn mary_to_list_fields(
     let res_snip = snip(stack, res_rip)?;
 
     let mut res_turn: Vec<Noun> = Vec::new();
-    for elem in HoonList::try_from(res_snip, space)?.into_iter() {
+    for elem in collect_proper_list(res_snip, space).map_err(|_| JetErr::Punt)? {
         //%+  add  elem
         //let x = elem +
         let res_wutcol = if ma_step == 1 {
@@ -604,6 +659,7 @@ mod tests {
     use noun_serde::NounEncode;
 
     use super::*;
+    use crate::form::handle::{new_handle_mut_mary, new_handle_mut_slice};
     use crate::form::mary::Mary;
     use crate::utils::u128_as_noun;
 
@@ -634,7 +690,7 @@ mod tests {
 
         let (res, res_poly): (IndirectAtom, &mut [Belt]) =
             new_handle_mut_slice(&mut context.stack, Some(3));
-        res_poly.copy_from_slice(&[Belt(20), Belt(21), Belt(22)]);
+        res_poly.copy_from_slice(&[Belt::new_const(20), Belt::new_const(21), Belt::new_const(22)]);
         let expected = finalize_poly(&mut context.stack, Some(3), res);
 
         assert_noun_eq(&mut context.stack, got, expected);
@@ -859,7 +915,153 @@ mod tests {
         let merk_subj = T(&mut context.stack, &[D(0), nb_ma, D(0)]);
         assert!(matches!(
             bp_build_merk_heap_jet(&mut context, merk_subj),
-            Err(JetErr::Fail(Error::Deterministic(Mote::Exit, _)))
+            Err(JetErr::Punt)
         ));
+    }
+
+    #[test]
+    fn mary_jets_punt_on_swag_clamp_snag_oob_non_pot2_and_non_based_inputs() {
+        let mut context = init_context();
+        let mary_len1 = Mary {
+            step: 1,
+            len: 1,
+            dat: vec![42],
+        }
+        .to_noun(&mut context.stack);
+        let swag_door = T(&mut context.stack, &[D(0), mary_len1, D(0)]);
+        for (i, j) in [(0, 0), (1, 1), (0, 2), (2, 0)] {
+            let sam = T(&mut context.stack, &[D(i), D(j)]);
+            let subj = T(&mut context.stack, &[D(0), sam, swag_door]);
+            assert!(matches!(
+                mary_swag_jet(&mut context, subj),
+                Err(JetErr::Punt)
+            ));
+        }
+
+        // mary_weld_step_jet punts on non-based limbs (matching Hoon `stow`/`fet`).
+        let non_based_step1 = Mary {
+            step: 1,
+            len: 1,
+            dat: vec![PRIME],
+        }
+        .to_noun(&mut context.stack);
+        let weld_step_door = T(&mut context.stack, &[D(0), non_based_step1, D(0)]);
+        let weld_step_subj = T(&mut context.stack, &[D(0), mary_len1, weld_step_door]);
+        assert!(matches!(
+            mary_weld_step_jet(&mut context, weld_step_subj),
+            Err(JetErr::Punt)
+        ));
+
+        // snag_as_digest_jet punts when step != 5.
+        let step3_mary = Mary {
+            step: 3,
+            len: 1,
+            dat: vec![1, 2, 3],
+        }
+        .to_noun(&mut context.stack);
+        let digest_sam = T(&mut context.stack, &[step3_mary, D(0)]);
+        let digest_subj = T(&mut context.stack, &[D(0), digest_sam, D(0)]);
+        assert!(matches!(
+            snag_as_digest_jet(&mut context, digest_subj),
+            Err(JetErr::Punt)
+        ));
+
+        // fet_jet punts on step >= 2^64 rather than crashing with BAIL_EXIT.
+        let two_64 = unsafe { IndirectAtom::new_raw(&mut context.stack, 2, [0u64, 1u64].as_ptr()) }
+            .as_noun();
+        let wide_step_door = T(&mut context.stack, &[D(0), two_64, D(0)]);
+        let wide_step_subj = T(&mut context.stack, &[D(0), D(0), wide_step_door]);
+        assert!(matches!(
+            fet_jet(&mut context, wide_step_subj),
+            Err(JetErr::Punt)
+        ));
+
+        let snag_door = T(&mut context.stack, &[D(0), mary_len1, D(0)]);
+        let snag_oob = T(&mut context.stack, &[D(0), D(1), snag_door]);
+        assert!(matches!(
+            snag_one_jet(&mut context, snag_oob),
+            Err(JetErr::Punt)
+        ));
+
+        let non_based_mary = Mary {
+            step: 2,
+            len: 2,
+            dat: vec![1, PRIME, 3, 4],
+        }
+        .to_noun(&mut context.stack);
+        let pair_nb_sam = T(&mut context.stack, &[non_based_mary, D(0)]);
+        let pair_nb = T(&mut context.stack, &[D(0), pair_nb_sam, D(0)]);
+        assert!(matches!(
+            snag_as_bpoly_pair_jet(&mut context, pair_nb),
+            Err(JetErr::Punt)
+        ));
+
+        let valid_mary = Mary {
+            step: 2,
+            len: 2,
+            dat: vec![1, 2, 3, 4],
+        }
+        .to_noun(&mut context.stack);
+        let pair_oob_sam = T(&mut context.stack, &[valid_mary, D(2)]);
+        let pair_oob = T(&mut context.stack, &[D(0), pair_oob_sam, D(0)]);
+        assert!(matches!(
+            snag_as_bpoly_pair_jet(&mut context, pair_oob),
+            Err(JetErr::Punt)
+        ));
+
+        // bp_build_merk_heap_jet punts on non-PoT2 len=3, len=0, step=0, and u64::MAX word.
+        let non_pot2 = Mary {
+            step: 1,
+            len: 3,
+            dat: vec![1, 2, 3],
+        }
+        .to_noun(&mut context.stack);
+        let empty = Mary {
+            step: 1,
+            len: 0,
+            dat: vec![],
+        }
+        .to_noun(&mut context.stack);
+        let zero_step = Mary {
+            step: 0,
+            len: 2,
+            dat: vec![],
+        }
+        .to_noun(&mut context.stack);
+        let max_word = Mary {
+            step: 1,
+            len: 1,
+            dat: vec![u64::MAX],
+        }
+        .to_noun(&mut context.stack);
+        for bad in [non_pot2, empty, zero_step, max_word] {
+            let subj = T(&mut context.stack, &[D(0), bad, D(0)]);
+            assert!(matches!(
+                bp_build_merk_heap_jet(&mut context, subj),
+                Err(JetErr::Punt)
+            ));
+        }
+    }
+
+    #[test]
+    fn mary_to_list_fields_accepts_len_above_u64_max() {
+        let mut context = init_context();
+        let space = context.stack.noun_space();
+        let huge_len = u128_as_noun(&mut context.stack, 1u128 << 64)
+            .as_atom()
+            .expect("huge len atom");
+        let mary_dat = Mary {
+            step: 1,
+            len: 2,
+            dat: vec![10, 20],
+        }
+        .to_noun(&mut context.stack);
+        let [_step, array_cell] = mary_dat.uncell(&space).expect("mary cell");
+        let [_len, dat_noun] = array_cell.uncell(&space).expect("array cell");
+
+        let result = mary_to_list_fields(&mut context.stack, huge_len, dat_noun, 1, &space)
+            .expect("mary_to_list_fields must ignore non-zero len > u64::MAX like Hoon");
+        let expected = vecnoun_to_hoon_list(&mut context.stack, &[D(10), D(20)], &space);
+        assert_noun_eq(&mut context.stack, result, expected);
     }
 }

@@ -5,7 +5,7 @@ use std::cmp::{max, min};
  */
 use crate::interpreter::Context;
 use crate::jets::util::*;
-use crate::jets::Result;
+use crate::jets::{JetErr, Result};
 use crate::mem::NockStack;
 use crate::noun::{IndirectAtom, Noun, NounSpace, D};
 
@@ -239,7 +239,7 @@ pub fn jet_rev(context: &mut Context, subject: Noun) -> Result {
     let boz = slot(arg, 2, &space)?.as_atom()?.as_direct()?.data();
 
     if boz >= 64 {
-        return Err(BAIL_EXIT);
+        return Err(JetErr::Punt);
     }
 
     let boz = boz as usize;
@@ -941,6 +941,15 @@ mod tests {
         let sam = T(&mut c.stack, &[D(63), D(2), D(2)]);
 
         assert_jet_err(c, jet_rev, sam, BAIL_FAIL);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_rev_punts_on_large_bloq() {
+        let c = &mut init_context();
+        let sam = T(&mut c.stack, &[D(64), D(1), D(2)]);
+
+        assert_jet_err(c, jet_rev, sam, JetErr::Punt);
     }
 
     #[test]

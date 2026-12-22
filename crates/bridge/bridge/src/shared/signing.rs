@@ -154,7 +154,7 @@ impl EthereumSigner {
         // Concatenate five u64 limbs big-endian and take the last 32 bytes (drop top 8 bytes)
         let mut bytes = [0u8; 40];
         for (i, limb) in digest.0.iter().enumerate() {
-            let be = limb.0.to_be_bytes();
+            let be = limb.as_u64().to_be_bytes();
             bytes[i * 8..(i + 1) * 8].copy_from_slice(&be);
         }
         let mut out = [0u8; 32];

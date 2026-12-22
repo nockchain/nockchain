@@ -185,7 +185,8 @@ impl WithdrawalAssemblyPlannerConfig {
         ChainContext {
             height,
             bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                nockchain_math::belt::Belt(self.bythos_phase),
+                nockchain_math::belt::Belt::try_from(self.bythos_phase)
+                    .expect("configured bythos_phase must be based"),
             ),
             base_fee: self.base_fee,
             input_fee_divisor: self.input_fee_divisor,
@@ -960,7 +961,7 @@ pub async fn withdrawal_assembly_tick_once<K: WithdrawalKernelPort>(
                         withdrawal_id = ?request_id,
                         selected_total,
                         required,
-                        snapshot_height = (snapshot.metadata.height.0).0,
+                        snapshot_height = snapshot.metadata.height.0.as_u64(),
                         "waiting for enough safe bridge-owned notes to assemble withdrawal",
                     );
                     return Ok(WithdrawalAssemblyTickOutcome::Idle);
@@ -982,7 +983,7 @@ pub async fn withdrawal_assembly_tick_once<K: WithdrawalKernelPort>(
                 base_batch_end: request.base_batch_end,
                 epoch,
                 snapshot: WithdrawalSnapshot {
-                    height: (snapshot.metadata.height.0).0,
+                    height: snapshot.metadata.height.0.as_u64(),
                     block_id: snapshot.metadata.block_id.clone(),
                 },
                 fee: build.fee,
@@ -2257,7 +2258,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10)],
             transaction,
@@ -2331,10 +2338,10 @@ mod tests {
         assert_eq!(
             sample_base_event_id(1).to_belt_digits(),
             vec![
-                Belt(578_437_696_156_539_417),
-                Belt(10_923_933_468_832_943_055),
-                Belt(14_755_409_445_788_166_057),
-                Belt(2_314_601_845_482_878_064),
+                Belt::new_const(578_437_696_156_539_417),
+                Belt::new_const(10_923_933_468_832_943_055),
+                Belt::new_const(14_755_409_445_788_166_057),
+                Belt::new_const(2_314_601_845_482_878_064),
             ]
         );
     }
@@ -2342,10 +2349,22 @@ mod tests {
     fn sample_withdrawal_request() -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(1),
-            recipient: Tip5Hash([Belt(71), Belt(72), Belt(73), Belt(74), Belt(75)]),
+            recipient: Tip5Hash([
+                Belt::new_const(71),
+                Belt::new_const(72),
+                Belt::new_const(73),
+                Belt::new_const(74),
+                Belt::new_const(75),
+            ]),
             amount: 11,
             base_batch_end: 57_600,
-            as_of: Tip5Hash([Belt(81), Belt(82), Belt(83), Belt(84), Belt(85)]),
+            as_of: Tip5Hash([
+                Belt::new_const(81),
+                Belt::new_const(82),
+                Belt::new_const(83),
+                Belt::new_const(84),
+                Belt::new_const(85),
+            ]),
         }
     }
 
@@ -2353,7 +2372,13 @@ mod tests {
         withdrawals: Vec<NockWithdrawalRequestKernelData>,
     ) -> PendingBaseBlockCommit {
         PendingBaseBlockCommit {
-            blocks_hash: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(91),
+                Belt::new_const(92),
+                Belt::new_const(93),
+                Belt::new_const(94),
+                Belt::new_const(95),
+            ]),
             first_height: 57_501,
             last_height: 57_600,
             withdrawals,
@@ -2363,22 +2388,24 @@ mod tests {
     fn sample_withdrawal_request_with_seed(seed: u8) -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(seed),
-            recipient: Tip5Hash([
-                Belt(70 + u64::from(seed)),
-                Belt(71 + u64::from(seed)),
-                Belt(72 + u64::from(seed)),
-                Belt(73 + u64::from(seed)),
-                Belt(74 + u64::from(seed)),
-            ]),
+            recipient: Tip5Hash::try_from_limbs(&[
+                70 + u64::from(seed),
+                71 + u64::from(seed),
+                72 + u64::from(seed),
+                73 + u64::from(seed),
+                74 + u64::from(seed),
+            ])
+            .expect("based"),
             amount: 11,
             base_batch_end: 57_600 + u64::from(seed),
-            as_of: Tip5Hash([
-                Belt(80 + u64::from(seed)),
-                Belt(81 + u64::from(seed)),
-                Belt(82 + u64::from(seed)),
-                Belt(83 + u64::from(seed)),
-                Belt(84 + u64::from(seed)),
-            ]),
+            as_of: Tip5Hash::try_from_limbs(&[
+                80 + u64::from(seed),
+                81 + u64::from(seed),
+                82 + u64::from(seed),
+                83 + u64::from(seed),
+                84 + u64::from(seed),
+            ])
+            .expect("based"),
         }
     }
 
@@ -2426,20 +2453,10 @@ mod tests {
 
     fn sample_name(seed: u64) -> Name {
         Name::new(
-            Tip5Hash([
-                Belt(seed + 1),
-                Belt(seed + 2),
-                Belt(seed + 3),
-                Belt(seed + 4),
-                Belt(seed + 5),
-            ]),
-            Tip5Hash([
-                Belt(seed + 101),
-                Belt(seed + 102),
-                Belt(seed + 103),
-                Belt(seed + 104),
-                Belt(seed + 105),
-            ]),
+            Tip5Hash::try_from_limbs(&[seed + 1, seed + 2, seed + 3, seed + 4, seed + 5])
+                .expect("based"),
+            Tip5Hash::try_from_limbs(&[seed + 101, seed + 102, seed + 103, seed + 104, seed + 105])
+                .expect("based"),
         )
     }
 
@@ -2450,7 +2467,7 @@ mod tests {
     fn note_for_lock_at_origin(lock: &Lock, name: Name, assets: u64, origin_page: u64) -> Note {
         let note_data = NoteData::new(vec![NoteDataEntry::lock(lock.clone())]);
         Note::V1(NoteV1::new(
-            BlockHeight(Belt(origin_page)),
+            BlockHeight(Belt::try_from(origin_page).expect("based")),
             name,
             note_data,
             Nicks(assets as usize),
@@ -2463,8 +2480,14 @@ mod tests {
 
     fn single_page_snapshot_at_height(height: u64, notes: Vec<(Name, Note)>) -> Vec<BalanceUpdate> {
         vec![BalanceUpdate {
-            height: BlockHeight(Belt(height)),
-            block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+            height: BlockHeight(Belt::try_from(height).expect("based")),
+            block_id: Tip5Hash([
+                Belt::new_const(91),
+                Belt::new_const(92),
+                Belt::new_const(93),
+                Belt::new_const(94),
+                Belt::new_const(95),
+            ]),
             notes: Balance(notes),
         }]
     }
@@ -2533,11 +2556,11 @@ mod tests {
         WithdrawalAssemblyPlannerConfig {
             spend_authority_lock_root: lock_root.clone(),
             spend_authority_spend_condition: SpendCondition::simple_pkh(Tip5Hash([
-                Belt(0),
-                Belt(1),
-                Belt(2),
-                Belt(3),
-                Belt(4),
+                Belt::new_const(0),
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
             ])),
             refund_lock_root: lock_root,
             refund_note_data: Vec::new(),
@@ -2576,10 +2599,22 @@ mod tests {
             sequencer,
             proposal_registry: registry,
             bridge_status: bridge_status.clone(),
-            planner: planner_config(Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])),
+            planner: planner_config(Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let err = withdrawal_assembly_tick_once(&context)
@@ -2637,10 +2672,22 @@ mod tests {
             sequencer: sequencer.clone(),
             proposal_registry: registry,
             bridge_status: sample_bridge_status(1),
-            planner: planner_config(Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])),
+            planner: planner_config(Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -3245,11 +3292,23 @@ mod tests {
         let (_dir, registry) = open_services().await;
         let existing = sample_withdrawal_request();
         let same_batch_later = NockWithdrawalRequestKernelData {
-            as_of: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+            as_of: Tip5Hash([
+                Belt::new_const(31),
+                Belt::new_const(32),
+                Belt::new_const(33),
+                Belt::new_const(34),
+                Belt::new_const(35),
+            ]),
             base_event_id: crate::shared::types::BaseEventId(
                 (0..32).map(|offset| offset + 9).collect(),
             ),
-            recipient: Tip5Hash([Belt(111), Belt(112), Belt(113), Belt(114), Belt(115)]),
+            recipient: Tip5Hash([
+                Belt::new_const(111),
+                Belt::new_const(112),
+                Belt::new_const(113),
+                Belt::new_const(114),
+                Belt::new_const(115),
+            ]),
             amount: existing.amount.saturating_add(1),
             base_batch_end: existing.base_batch_end,
         };
@@ -3290,11 +3349,23 @@ mod tests {
         let (_restore_dir, restored_validator) = open_services().await;
         let existing = sample_withdrawal_request();
         let same_batch_later = NockWithdrawalRequestKernelData {
-            as_of: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+            as_of: Tip5Hash([
+                Belt::new_const(31),
+                Belt::new_const(32),
+                Belt::new_const(33),
+                Belt::new_const(34),
+                Belt::new_const(35),
+            ]),
             base_event_id: crate::shared::types::BaseEventId(
                 (0..32).map(|offset| offset + 9).collect(),
             ),
-            recipient: Tip5Hash([Belt(111), Belt(112), Belt(113), Belt(114), Belt(115)]),
+            recipient: Tip5Hash([
+                Belt::new_const(111),
+                Belt::new_const(112),
+                Belt::new_const(113),
+                Belt::new_const(114),
+                Belt::new_const(115),
+            ]),
             amount: existing.amount.saturating_add(1),
             base_batch_end: existing.base_batch_end,
         };
@@ -3345,11 +3416,23 @@ mod tests {
         let (_dir, registry) = open_services().await;
         let existing = sample_withdrawal_request();
         let same_batch_later = NockWithdrawalRequestKernelData {
-            as_of: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+            as_of: Tip5Hash([
+                Belt::new_const(31),
+                Belt::new_const(32),
+                Belt::new_const(33),
+                Belt::new_const(34),
+                Belt::new_const(35),
+            ]),
             base_event_id: crate::shared::types::BaseEventId(
                 (0..32).map(|offset| offset + 9).collect(),
             ),
-            recipient: Tip5Hash([Belt(111), Belt(112), Belt(113), Belt(114), Belt(115)]),
+            recipient: Tip5Hash([
+                Belt::new_const(111),
+                Belt::new_const(112),
+                Belt::new_const(113),
+                Belt::new_const(114),
+                Belt::new_const(115),
+            ]),
             amount: existing.amount.saturating_add(1),
             base_batch_end: existing.base_batch_end,
         };
@@ -3381,7 +3464,13 @@ mod tests {
             planner: planner_config(zero_tip5_hash()),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let live_stageable = next_stageable_withdrawal_request(&live_context)
@@ -3420,7 +3509,13 @@ mod tests {
             planner: planner_config(zero_tip5_hash()),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let restored_stageable = next_stageable_withdrawal_request(&restored_context)
@@ -3454,7 +3549,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10)],
             transaction: sample_transaction(),
@@ -3472,7 +3573,13 @@ mod tests {
             .mark_proposal_confirmed(
                 &proposal,
                 123,
-                Tip5Hash([Belt(801), Belt(802), Belt(803), Belt(804), Belt(805)]),
+                Tip5Hash([
+                    Belt::new_const(801),
+                    Belt::new_const(802),
+                    Belt::new_const(803),
+                    Belt::new_const(804),
+                    Belt::new_const(805),
+                ]),
             )
             .await
             .expect("mark confirmed");
@@ -3511,11 +3618,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -3524,14 +3631,26 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(601), Belt(602), Belt(603), Belt(604), Belt(605)]),
+            Tip5Hash([
+                Belt::new_const(601),
+                Belt::new_const(602),
+                Belt::new_const(603),
+                Belt::new_const(604),
+                Belt::new_const(605),
+            ]),
         );
         let spendable_name = Name::new(
             spend_condition
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![
             (
@@ -3573,7 +3692,13 @@ mod tests {
             planner,
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -3625,11 +3750,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -3638,7 +3763,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
         );
         let pages = single_page_snapshot_at_height(
             SNAPSHOT_HEIGHT,
@@ -3684,7 +3815,13 @@ mod tests {
             planner,
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -3717,11 +3854,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -3730,7 +3867,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(801), Belt(802), Belt(803), Belt(804), Belt(805)]),
+            Tip5Hash([
+                Belt::new_const(801),
+                Belt::new_const(802),
+                Belt::new_const(803),
+                Belt::new_const(804),
+                Belt::new_const(805),
+            ]),
         );
         // The note is otherwise usable: it has enough value and the default
         // note origin is older than the snapshot. The first tick idles only
@@ -3768,7 +3911,13 @@ mod tests {
             planner,
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -3830,11 +3979,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -3843,7 +3992,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -3872,7 +4027,13 @@ mod tests {
             planner,
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -3915,8 +4076,20 @@ mod tests {
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 1,
             node_pkhs: vec![
-                Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-                Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+                Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
+                Tip5Hash([
+                    Belt::new_const(6),
+                    Belt::new_const(7),
+                    Belt::new_const(8),
+                    Belt::new_const(9),
+                    Belt::new_const(10),
+                ]),
             ],
         };
 
@@ -3977,7 +4150,13 @@ mod tests {
             planner: planner_config(zero_tip5_hash()),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -4042,7 +4221,13 @@ mod tests {
             planner: planner_config(zero_tip5_hash()),
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let outcome = withdrawal_assembly_tick_once(&context)
@@ -4069,11 +4254,11 @@ mod tests {
             .expect("track later request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4082,7 +4267,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4098,8 +4289,20 @@ mod tests {
         snapshot_service.refresh().await.expect("refresh snapshot");
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let local_node_id =
             scheduled_assembler_node_id(&later.withdrawal_id(), 0, &node_pkhs).expect("assembler");
@@ -4168,11 +4371,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4181,7 +4384,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4197,8 +4406,20 @@ mod tests {
         snapshot_service.refresh().await.expect("refresh snapshot");
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let first_owner = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("initial epoch owner");
@@ -4289,11 +4510,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4302,7 +4523,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4326,7 +4553,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![spendable_name.clone()],
             transaction: sample_transaction(),
@@ -4353,8 +4586,20 @@ mod tests {
         assert_eq!(stale_live.turn_started_base_height, Some(1));
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let stale_owner = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("initial sequencer epoch assembler");
@@ -4449,11 +4694,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4462,7 +4707,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4486,7 +4737,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![spendable_name.clone()],
             transaction: sample_transaction(),
@@ -4515,8 +4772,20 @@ mod tests {
             .is_none());
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let local_node_id = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("scheduled sequencer epoch assembler");
@@ -4574,11 +4843,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4587,7 +4856,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4611,7 +4886,13 @@ mod tests {
             epoch: 1,
             snapshot: WithdrawalSnapshot {
                 height: 901,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(96)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(96),
+                ]),
             },
             selected_inputs: vec![spendable_name.clone()],
             transaction: sample_transaction(),
@@ -4634,8 +4915,20 @@ mod tests {
         assert_eq!(drifted_live.current_epoch, 1);
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let local_node_id = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("scheduled sequencer epoch assembler");
@@ -4710,11 +5003,11 @@ mod tests {
         );
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4723,7 +5016,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4739,8 +5038,20 @@ mod tests {
         snapshot_service.refresh().await.expect("refresh snapshot");
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let local_node_id = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("scheduled sequencer epoch assembler");
@@ -4790,11 +5101,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4803,7 +5114,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4819,8 +5136,20 @@ mod tests {
         snapshot_service.refresh().await.expect("refresh snapshot");
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let local_node_id = scheduled_assembler_node_id(&request.withdrawal_id(), 0, &node_pkhs)
             .expect("scheduled epoch 0 assembler");
@@ -4869,11 +5198,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4882,7 +5211,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4915,7 +5250,13 @@ mod tests {
             planner,
             fallback_policy: WithdrawalFallbackPolicy::default(),
             local_node_id: 0,
-            node_pkhs: vec![Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)])],
+            node_pkhs: vec![Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ])],
         };
 
         let err = withdrawal_assembly_tick_once(&context)
@@ -4945,11 +5286,11 @@ mod tests {
             .expect("track request");
 
         let spend_condition = SpendCondition::simple_pkh(Tip5Hash([
-            Belt(500),
-            Belt(501),
-            Belt(502),
-            Belt(503),
-            Belt(504),
+            Belt::new_const(500),
+            Belt::new_const(501),
+            Belt::new_const(502),
+            Belt::new_const(503),
+            Belt::new_const(504),
         ]));
         let bridge_lock = Lock::SpendCondition(spend_condition.clone());
         let bridge_lock_root = bridge_lock.hash().expect("bridge lock root");
@@ -4958,7 +5299,13 @@ mod tests {
                 .first_name()
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(701), Belt(702), Belt(703), Belt(704), Belt(705)]),
+            Tip5Hash([
+                Belt::new_const(701),
+                Belt::new_const(702),
+                Belt::new_const(703),
+                Belt::new_const(704),
+                Belt::new_const(705),
+            ]),
         );
         let pages = single_page_snapshot(vec![(
             spendable_name.clone(),
@@ -4982,7 +5329,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![spendable_name],
             transaction: sample_transaction(),
@@ -5001,8 +5354,20 @@ mod tests {
             .expect("mark canonical");
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let kernel = Arc::new(RecordingKernelPort::default());
         let mut planner = planner_config(bridge_lock_root);
@@ -5052,7 +5417,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10)],
             transaction,
@@ -5150,7 +5521,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10)],
             transaction,
@@ -5343,7 +5720,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10)],
             transaction,
@@ -5560,7 +5943,13 @@ mod tests {
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 900,
-                block_id: Tip5Hash([Belt(91), Belt(92), Belt(93), Belt(94), Belt(95)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(91),
+                    Belt::new_const(92),
+                    Belt::new_const(93),
+                    Belt::new_const(94),
+                    Belt::new_const(95),
+                ]),
             },
             selected_inputs: vec![sample_name(10), sample_name(20)],
             transaction: sample_transaction(),

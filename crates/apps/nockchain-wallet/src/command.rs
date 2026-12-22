@@ -25,15 +25,19 @@ pub struct TimelockRangeCli {
 impl TimelockRangeCli {
     pub fn absolute(&self) -> v0::TimelockRangeAbsolute {
         v0::TimelockRangeAbsolute::new(
-            self.min.map(|value| v0::BlockHeight(Belt(value))),
-            self.max.map(|value| v0::BlockHeight(Belt(value))),
+            self.min
+                .map(|value| v0::BlockHeight(Belt::try_from(value).expect("based"))),
+            self.max
+                .map(|value| v0::BlockHeight(Belt::try_from(value).expect("based"))),
         )
     }
 
     pub fn relative(&self) -> v0::TimelockRangeRelative {
         v0::TimelockRangeRelative::new(
-            self.min.map(|value| v0::BlockHeightDelta(Belt(value))),
-            self.max.map(|value| v0::BlockHeightDelta(Belt(value))),
+            self.min
+                .map(|value| v0::BlockHeightDelta(Belt::try_from(value).expect("based"))),
+            self.max
+                .map(|value| v0::BlockHeightDelta(Belt::try_from(value).expect("based"))),
         )
     }
 

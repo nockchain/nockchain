@@ -3,7 +3,7 @@ use nockchain_math::crypto::argon2::Byts;
 use nockvm::ext::AtomExt;
 use nockvm::interpreter::Context;
 use nockvm::jets::cold::Nounable;
-use nockvm::jets::util::{slot, BAIL_EXIT};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, Noun};
 
@@ -15,14 +15,19 @@ pub fn argon2_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> 
     let params = slot(parent_core, 6, &space)?;
 
     // prepare parameters
-    let args = Argon2Args::from_noun(&mut context.stack, &params, &space)?;
+    let args =
+        Argon2Args::from_noun(&mut context.stack, &params, &space).map_err(|_| JetErr::Punt)?;
 
     let sam = slot(subject, 6, &space)?;
-    let msg: Byts = Byts::from_noun(&mut context.stack, &slot(sam, 2, &space)?, &space)?;
-    let sat: Byts = Byts::from_noun(&mut context.stack, &slot(sam, 3, &space)?, &space)?;
+    let msg: Byts = Byts::from_noun(&mut context.stack, &slot(sam, 2, &space)?, &space)
+        .map_err(|_| JetErr::Punt)?;
+    let sat: Byts = Byts::from_noun(&mut context.stack, &slot(sam, 3, &space)?, &space)
+        .map_err(|_| JetErr::Punt)?;
 
-    let mut res = vec![0; args.out];
-    argon2_hook(args, &msg.0, &sat.0, &mut res).map_err(|_| BAIL_EXIT)?;
+    let mut res = Vec::new();
+    res.try_reserve_exact(args.out).map_err(|_| JetErr::Punt)?;
+    res.resize(args.out, 0);
+    argon2_hook(args, &msg.0, &sat.0, &mut res).map_err(|_| JetErr::Punt)?;
 
     // create Bytes type from res
     let res_bytes = Bytes::from(res);

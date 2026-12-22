@@ -1,5 +1,5 @@
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_EXIT, BAIL_FAIL};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, T};
 use nockvm_macros::tas;
@@ -8,9 +8,9 @@ use tracing::debug;
 use crate::form::belt::*;
 use crate::form::felt::*;
 use crate::form::gen_trace::{build_tree_data, TreeData};
-use crate::form::handle::{finalize_mary, new_handle_mut_mary};
+use crate::form::handle::{finalize_mary, try_new_handle_mut_mary};
 use crate::form::mary::*;
-use crate::form::structs::HoonList;
+use crate::form::structs::collect_proper_list;
 use crate::jets::table_utils::*;
 
 pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
@@ -26,14 +26,20 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
     let z_inv: Felt = finv_(&chals.z);
 
     let table_noun = slot(table_mary, 3, &space)?;
-    let Ok(table) = MarySlice::try_from(table_noun, &space) else {
-        debug!("cannot convert mary arg to mary");
-        return Err(BAIL_FAIL);
+    let Ok(table) = BeltMarySlice::try_from(table_noun, &space) else {
+        debug!("cannot convert mary arg to BeltMarySlice");
+        return Err(JetErr::Punt);
     };
+    if table.is_empty() || (table.step() as usize) < F_TTT_DYCK_IDX + 3 {
+        return Err(JetErr::Punt);
+    }
 
-    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
-        &mut context.stack, NUM_MEGA_EXT_COLS as usize, table.len as usize,
-    );
+    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = try_new_handle_mut_mary(
+        &mut context.stack,
+        NUM_MEGA_EXT_COLS as usize,
+        table.len() as usize,
+    )
+    .map_err(|_| JetErr::Punt)?;
 
     let mut state: StateData = StateData::new();
 
@@ -62,9 +68,9 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
     );
 
     let mut row_count = 0;
-    for i in 0..table.len {
+    for i in 0..table.len() {
         row_count = i;
-        let row: &[u64] = get_row(&table, i);
+        let row: &[Belt] = get_row(&table, i);
         if grab_belt(row, PAD_IDX) == 1 {
             break;
         }
@@ -99,7 +105,7 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
                 };
                 let axis: Belt = f_t.leaf[0];
                 let new_decoder: Felt = update_decoder(&chals, &state.decode_mset, &f, &f_h, &f_t);
-                let new_op0_mset: Felt = if axis.0 == 1 {
+                let new_op0_mset: Felt = if axis.is_one() {
                     // for axis=1 don't use memory table
                     state.op0_mset
                 } else {
@@ -219,7 +225,7 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
             }
             _ => {
                 debug!("invalid opcode");
-                return Err(BAIL_EXIT);
+                return Err(JetErr::Punt);
             }
         };
         state.sfcons_inv = compute_sfcons_inv(&state, row, &chals)?;
@@ -235,15 +241,15 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
     }
 
     // write a final pad row with the final line number
-    if row_count < table.len {
+    if row_count < table.len() {
         let last_row = get_row(&table, row_count);
         state.sfcons_inv = compute_sfcons_inv(&state, last_row, &chals)?;
         write_mega_ext_row_data(&mut res_mary, &Row(row_count as usize), &state);
     }
 
     // decrement the line number during padding but keep the kvs and msets the same
-    for i in (row_count + 1)..table.len {
-        let row: &[u64] = get_row(&table, i);
+    for i in (row_count + 1)..table.len() {
+        let row: &[Belt] = get_row(&table, i);
 
         state.ln = fmul_(&state.ln, &z_inv);
         state.sfcons_inv = compute_sfcons_inv(&state, row, &chals)?;
@@ -251,7 +257,10 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
     }
 
     let res_cell = finalize_mary(
-        &mut context.stack, NUM_MEGA_EXT_COLS as usize, table.len as usize, res,
+        &mut context.stack,
+        NUM_MEGA_EXT_COLS as usize,
+        table.len() as usize,
+        res,
     );
     let header = header(context);
     Ok(T(&mut context.stack, &[header, res_cell]))
@@ -259,10 +268,10 @@ pub fn compute_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Resul
 
 fn compute_sfcons_inv(
     state: &StateData,
-    row: &[u64],
+    row: &[Belt],
     chals: &MegaExtChals,
 ) -> Result<Felt, JetErr> {
-    if grab_belt(row, PAD_IDX).0 == 1 {
+    if grab_belt(row, PAD_IDX).is_one() {
         Ok(finv_(&fsub_(&chals.z, &state.ln)))
     } else {
         match get_opcode(row)? {
@@ -321,7 +330,7 @@ fn make_invs(f: &Felt) -> Felt {
 
 fn update_stack(
     state: &StateData,
-    row: &[u64],
+    row: &[Belt],
     chals: &MegaExtChals,
     z2: Felt,
     z3: Felt,
@@ -424,29 +433,29 @@ fn update_stack(
     ]))
 }
 
-fn get_opcode(row: &[u64]) -> Result<u64, JetErr> {
-    if grab_belt(row, OP0_IDX).0 == 1 {
+fn get_opcode(row: &[Belt]) -> Result<u64, JetErr> {
+    if grab_belt(row, OP0_IDX).is_one() {
         Ok(0)
-    } else if grab_belt(row, OP1_IDX).0 == 1 {
+    } else if grab_belt(row, OP1_IDX).is_one() {
         Ok(1)
-    } else if grab_belt(row, OP2_IDX).0 == 1 {
+    } else if grab_belt(row, OP2_IDX).is_one() {
         Ok(2)
-    } else if grab_belt(row, OP3_IDX).0 == 1 {
+    } else if grab_belt(row, OP3_IDX).is_one() {
         Ok(3)
-    } else if grab_belt(row, OP4_IDX).0 == 1 {
+    } else if grab_belt(row, OP4_IDX).is_one() {
         Ok(4)
-    } else if grab_belt(row, OP5_IDX).0 == 1 {
+    } else if grab_belt(row, OP5_IDX).is_one() {
         Ok(5)
-    } else if grab_belt(row, OP6_IDX).0 == 1 {
+    } else if grab_belt(row, OP6_IDX).is_one() {
         Ok(6)
-    } else if grab_belt(row, OP7_IDX).0 == 1 {
+    } else if grab_belt(row, OP7_IDX).is_one() {
         Ok(7)
-    } else if grab_belt(row, OP8_IDX).0 == 1 {
+    } else if grab_belt(row, OP8_IDX).is_one() {
         Ok(8)
-    } else if grab_belt(row, OP9_IDX).0 == 1 {
+    } else if grab_belt(row, OP9_IDX).is_one() {
         Ok(9)
     } else {
-        Err(BAIL_EXIT)
+        Err(JetErr::Punt)
     }
 }
 
@@ -497,6 +506,12 @@ fn compress_ion(ion: &Ion, a: &Felt, b: &Felt, c: &Felt) -> Felt {
     )
 }
 
+fn take_tree_data(stack: &[TreeData], idx: &mut usize) -> Result<TreeData, JetErr> {
+    let item = stack.get(*idx).copied().ok_or(JetErr::Punt)?;
+    *idx += 1;
+    Ok(item)
+}
+
 pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
@@ -508,60 +523,79 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
     let chals: ExtChals = init_ext_chals(chals_rd1, &space)?;
 
     let table_noun = slot(table_mary, 3, &space)?;
-    let Ok(table) = MarySlice::try_from(table_noun, &space) else {
-        debug!("cannot convert mary arg to mary");
-        return Err(BAIL_FAIL);
+    let Ok(table) = BeltMarySlice::try_from(table_noun, &space) else {
+        debug!("cannot convert mary arg to BeltMarySlice");
+        return Err(JetErr::Punt);
     };
 
-    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
-        &mut context.stack, NUM_EXT_COLS as usize, table.len as usize,
-    );
-
     let stack: Vec<TreeData> = build_compute_queue(queue, &chals.alf, &space)?;
+    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = try_new_handle_mut_mary(
+        &mut context.stack,
+        NUM_EXT_COLS as usize,
+        table.len() as usize,
+    )
+    .map_err(|_| JetErr::Punt)?;
+
     let mut stack_idx: usize = 0;
     let mut row_idx: usize = 0;
 
     while stack_idx < stack.len() {
+        if row_idx >= table.len() as usize {
+            return Err(JetErr::Punt);
+        }
         let mut row = ExtRowData::new();
 
-        row.s = stack[stack_idx];
-        row.f = stack[stack_idx + 1];
-        row.e = stack[stack_idx + 2];
-        stack_idx += 3;
+        row.s = take_tree_data(&stack, &mut stack_idx)?;
+        row.f = take_tree_data(&stack, &mut stack_idx)?;
+        row.e = take_tree_data(&stack, &mut stack_idx)?;
 
-        let f_cell = row.f.n.in_space(&space).as_cell()?;
+        let f_cell = row
+            .f
+            .n
+            .in_space(&space)
+            .as_cell()
+            .map_err(|_| JetErr::Punt)?;
         row.f_h = build_tree_data(f_cell.head().noun(), &chals.alf, &space)?;
         row.f_t = build_tree_data(f_cell.tail().noun(), &chals.alf, &space)?;
 
         let op: u64 = if f_cell.head().is_atom() {
-            f_cell.head().as_atom()?.as_u64()?
+            f_cell
+                .head()
+                .as_atom()
+                .map_err(|_| JetErr::Punt)?
+                .as_u64()
+                .map_err(|_| JetErr::Punt)?
         } else {
             9
         };
 
         if matches!(op, 2 | 5 | 6 | 7 | 8) {
-            let f_t_cell = row.f_t.n.in_space(&space).as_cell()?;
+            let f_t_cell = row
+                .f_t
+                .n
+                .in_space(&space)
+                .as_cell()
+                .map_err(|_| JetErr::Punt)?;
             row.f_th = build_tree_data(f_t_cell.head().noun(), &chals.alf, &space)?;
-        }
-
-        if matches!(op, 2 | 5 | 6 | 7 | 8) {
-            let f_t_cell = row.f_t.n.in_space(&space).as_cell()?;
             row.f_tt = build_tree_data(f_t_cell.tail().noun(), &chals.alf, &space)?;
         }
 
         if op == 6 {
-            let f_tt_cell = row.f_tt.n.in_space(&space).as_cell()?;
+            let f_tt_cell = row
+                .f_tt
+                .n
+                .in_space(&space)
+                .as_cell()
+                .map_err(|_| JetErr::Punt)?;
             row.f_tth = build_tree_data(f_tt_cell.head().noun(), &chals.alf, &space)?;
             row.f_ttt = build_tree_data(f_tt_cell.tail().noun(), &chals.alf, &space)?;
         }
 
         match op {
-            0 => {}
-            1 => {}
+            0 | 1 => {}
             2 => {
-                let sf1_e = stack[stack_idx];
-                let sf2_e = stack[stack_idx + 1];
-                stack_idx += 2;
+                let sf1_e = take_tree_data(&stack, &mut stack_idx)?;
+                let sf2_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = row.s;
                 row.sf1_f = row.f_th;
@@ -573,26 +607,16 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
                 row.sf3_f = sf2_e;
                 row.sf3_e = row.e;
             }
-            3 => {
-                let sf1_e = stack[stack_idx];
-                stack_idx += 1;
-
-                row.sf1_s = row.s;
-                row.sf1_f = row.f_t;
-                row.sf1_e = sf1_e;
-            }
-            4 => {
-                let sf1_e = stack[stack_idx];
-                stack_idx += 1;
+            3 | 4 => {
+                let sf1_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = row.s;
                 row.sf1_f = row.f_t;
                 row.sf1_e = sf1_e;
             }
             5 => {
-                let sf1_e = stack[stack_idx];
-                let sf2_e = stack[stack_idx + 1];
-                stack_idx += 2;
+                let sf1_e = take_tree_data(&stack, &mut stack_idx)?;
+                let sf2_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = row.s;
                 row.sf1_f = row.f_th;
@@ -602,10 +626,9 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
                 row.sf2_e = sf2_e;
             }
             6 => {
-                let sf1_f = stack[stack_idx];
-                let sf1_e = stack[stack_idx + 1];
-                let sf2_e = stack[stack_idx + 2];
-                stack_idx += 3;
+                let sf1_f = take_tree_data(&stack, &mut stack_idx)?;
+                let sf1_e = take_tree_data(&stack, &mut stack_idx)?;
+                let sf2_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = row.s;
                 row.sf1_f = sf1_f;
@@ -615,8 +638,7 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
                 row.sf2_e = sf2_e;
             }
             7 => {
-                let sf2_e = stack[stack_idx];
-                stack_idx += 1;
+                let sf2_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = sf2_e;
                 row.sf1_f = row.f_tt;
@@ -626,9 +648,8 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
                 row.sf2_e = sf2_e;
             }
             8 => {
-                let sf1_s = stack[stack_idx];
-                let sf2_e = stack[stack_idx + 1];
-                stack_idx += 2;
+                let sf1_s = take_tree_data(&stack, &mut stack_idx)?;
+                let sf2_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = sf1_s;
                 row.sf1_f = row.f_tt;
@@ -639,9 +660,8 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
             }
             9 => {
                 // cons is %9
-                let left_e = stack[stack_idx];
-                let right_e = stack[stack_idx + 1];
-                stack_idx += 2;
+                let left_e = take_tree_data(&stack, &mut stack_idx)?;
+                let right_e = take_tree_data(&stack, &mut stack_idx)?;
 
                 row.sf1_s = row.s;
                 row.sf1_f = row.f_h;
@@ -652,7 +672,7 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
             }
             _ => {
                 debug!("invalid opcode");
-                return Err(BAIL_EXIT);
+                return Err(JetErr::Punt);
             }
         }
 
@@ -663,7 +683,10 @@ pub fn compute_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Nou
     }
 
     let res_cell = finalize_mary(
-        &mut context.stack, NUM_EXT_COLS as usize, table.len as usize, res,
+        &mut context.stack,
+        NUM_EXT_COLS as usize,
+        table.len() as usize,
+        res,
     );
     let header = header(context);
     Ok(T(&mut context.stack, &[header, res_cell]))
@@ -850,7 +873,7 @@ fn write_ext_row_data(table: &mut MarySliceMut, row: &Row, data: &ExtRowData) {
 fn build_compute_queue(list: Noun, alf: &Felt, space: &NounSpace) -> Result<Vec<TreeData>, JetErr> {
     let mut res: Vec<TreeData> = Vec::<TreeData>::new();
 
-    for n in HoonList::try_from(list, space)?.into_iter() {
+    for n in collect_proper_list(list, space).map_err(|_| JetErr::Punt)? {
         let tree_data = build_tree_data(n, alf, space)?;
         res.push(tree_data)
     }

@@ -617,7 +617,11 @@ impl LockMatcher for SigningKeyLockMatcher {
             }
         }
 
-        for signer_pkh in self.signer_pkhs.iter().map(|hash| Hash::from_limbs(hash)) {
+        for signer_pkh in self
+            .signer_pkhs
+            .iter()
+            .filter_map(|hash| Hash::try_from_limbs(hash).ok())
+        {
             let simple = SpendCondition::simple_pkh(signer_pkh.clone());
             if self.matches(request.note_first_name, &simple) {
                 return LockResolution {
@@ -630,7 +634,11 @@ impl LockMatcher for SigningKeyLockMatcher {
         }
 
         if let Some(relative_min) = request.coinbase_relative_min {
-            for signer_pkh in self.signer_pkhs.iter().map(|hash| Hash::from_limbs(hash)) {
+            for signer_pkh in self
+                .signer_pkhs
+                .iter()
+                .filter_map(|hash| Hash::try_from_limbs(hash).ok())
+            {
                 let coinbase = SpendCondition::coinbase_pkh(signer_pkh.clone(), relative_min);
                 if self.matches(request.note_first_name, &coinbase) {
                     return LockResolution {
@@ -1452,7 +1460,7 @@ impl Wallet {
             }
         };
         if let Err(err) = validate_balance_height_for_fee_regime(
-            (snapshot.metadata.height.0).0,
+            snapshot.metadata.height.0.as_u64(),
             planner_constants.bythos_phase,
         ) {
             return planner_error(err);
@@ -1475,7 +1483,8 @@ impl Wallet {
         );
         let order_direction = Self::planner_order_direction(note_selection);
         let fund_policy = if multisig_lock.is_some() {
-            let candidate_height = match fund_candidate_height((snapshot.metadata.height.0).0) {
+            let candidate_height = match fund_candidate_height(snapshot.metadata.height.0.as_u64())
+            {
                 Ok(height) => height,
                 Err(err) => return planner_error(err.to_string()),
             };
@@ -1499,7 +1508,8 @@ impl Wallet {
             chain_context: ChainContext {
                 height: snapshot.metadata.height.clone(),
                 bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                    nockchain_math::belt::Belt(planner_constants.bythos_phase),
+                    nockchain_math::belt::Belt::try_from(planner_constants.bythos_phase)
+                        .expect("based"),
                 ),
                 base_fee: planner_constants.base_fee,
                 input_fee_divisor: planner_constants.input_fee_divisor,
@@ -1761,7 +1771,7 @@ impl Wallet {
             ))
         })?;
         validate_balance_height_for_fee_regime(
-            (snapshot.metadata.height.0).0,
+            snapshot.metadata.height.0.as_u64(),
             planner_constants.bythos_phase,
         )
         .map_err(|err| CrownError::Unknown(format!("migrate-v0-notes planner failed: {err}")))?;
@@ -1791,7 +1801,8 @@ impl Wallet {
         let chain_context = ChainContext {
             height: snapshot.metadata.height.clone(),
             bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                nockchain_math::belt::Belt(planner_constants.bythos_phase),
+                nockchain_math::belt::Belt::try_from(planner_constants.bythos_phase)
+                    .expect("based"),
             ),
             base_fee: planner_constants.base_fee,
             input_fee_divisor: planner_constants.input_fee_divisor,
@@ -1935,7 +1946,7 @@ impl Wallet {
             summary: MigrateV0NotesSummary {
                 destination,
                 block_id: snapshot.metadata.block_id.to_base58(),
-                height: (snapshot.metadata.height.0).0,
+                height: snapshot.metadata.height.0.as_u64(),
                 examined_signers: signer_summaries.len(),
                 created_count,
                 skipped_count,
@@ -2428,7 +2439,7 @@ mod tests {
     use super::*;
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("based")
     }
 
     fn name(first: u64, last: u64) -> Name {
@@ -2439,7 +2450,7 @@ mod tests {
         CandidateNote::V0(CandidateV0Note {
             identity: CandidateIdentity {
                 name: name(first, last),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             },
             assets: Nicks(1),
             lock: V0Lock {
@@ -2468,7 +2479,7 @@ mod tests {
         let selected = (0..input_count)
             .map(|i| CandidateIdentity {
                 name: name(i, i),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             })
             .collect();
         PlanResult {
@@ -2526,7 +2537,7 @@ mod tests {
         CandidateNote::V1(CandidateV1Note {
             identity: CandidateIdentity {
                 name: name(first, last),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             },
             assets: Nicks(1),
             raw_note_data: Vec::new(),

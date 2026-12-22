@@ -3,7 +3,7 @@ use std::fmt;
 use nockvm::noun::{Noun, NounAllocator, NounSpace};
 use noun_serde::{NounDecodeError, NounEncode};
 
-use crate::belt::{based_check, Belt};
+use crate::belt::Belt;
 use crate::tip5;
 
 /// Upper bound on owned nodes materialized by [`OwnedBasedNoun::from_noun`].
@@ -143,13 +143,25 @@ impl Drop for OwnedBasedNoun {
         // re-enters with work to do or performs heap allocations.
         let mut worklist: Vec<Self> = Vec::new();
         if let Self::Cell(head, tail) = self {
-            worklist.push(std::mem::replace(head.as_mut(), Self::Atom(Belt(0))));
-            worklist.push(std::mem::replace(tail.as_mut(), Self::Atom(Belt(0))));
+            worklist.push(std::mem::replace(
+                head.as_mut(),
+                Self::Atom(Belt::new_const(0)),
+            ));
+            worklist.push(std::mem::replace(
+                tail.as_mut(),
+                Self::Atom(Belt::new_const(0)),
+            ));
         }
         while let Some(mut node) = worklist.pop() {
             if let Self::Cell(head, tail) = &mut node {
-                worklist.push(std::mem::replace(head.as_mut(), Self::Atom(Belt(0))));
-                worklist.push(std::mem::replace(tail.as_mut(), Self::Atom(Belt(0))));
+                worklist.push(std::mem::replace(
+                    head.as_mut(),
+                    Self::Atom(Belt::new_const(0)),
+                ));
+                worklist.push(std::mem::replace(
+                    tail.as_mut(),
+                    Self::Atom(Belt::new_const(0)),
+                ));
             }
         }
     }
@@ -206,10 +218,9 @@ impl OwnedBasedNoun {
                         let atom = atom
                             .as_u64()
                             .map_err(|_| OwnedBasedNounError::AtomTooLarge)?;
-                        if !based_check(atom) {
-                            return Err(OwnedBasedNounError::AtomNotBased(atom));
-                        }
-                        results.push(Self::Atom(Belt(atom)));
+                        let belt = Belt::try_from(atom)
+                            .map_err(|_| OwnedBasedNounError::AtomNotBased(atom))?;
+                        results.push(Self::Atom(belt));
                     } else {
                         let cell = noun
                             .in_space(space)
@@ -238,10 +249,9 @@ impl OwnedBasedNoun {
     /// Builds an owned atom noun from a raw `u64`, rejecting values outside the
     /// base field.
     pub fn try_atom(atom: u64) -> Result<Self, OwnedBasedNounError> {
-        if !based_check(atom) {
-            return Err(OwnedBasedNounError::AtomNotBased(atom));
-        }
-        Ok(Self::atom(Belt(atom)))
+        Belt::try_from(atom)
+            .map(Self::atom)
+            .map_err(|_| OwnedBasedNounError::AtomNotBased(atom))
     }
 
     /// Builds an owned cell noun from owned head and tail children.
@@ -271,7 +281,9 @@ impl OwnedBasedNoun {
         items
             .into_iter()
             .rev()
-            .fold(Self::atom(Belt(0)), |tail, head| Self::cell(head, tail))
+            .fold(Self::atom(Belt::new_const(0)), |tail, head| {
+                Self::cell(head, tail)
+            })
     }
 
     /// Counts the number of atom leaves in the noun tree.
@@ -325,12 +337,12 @@ impl OwnedBasedNoun {
             match task {
                 Task::Walk(Self::Atom(_)) => {}
                 Task::Walk(Self::Cell(left, right)) => {
-                    out.push(Belt(0));
+                    out.push(Belt::new_const(0));
                     stack.push(Task::Walk(right.as_ref()));
                     stack.push(Task::CloseHead);
                     stack.push(Task::Walk(left.as_ref()));
                 }
-                Task::CloseHead => out.push(Belt(1)),
+                Task::CloseHead => out.push(Belt::new_const(1)),
             }
         }
     }
@@ -415,14 +427,14 @@ impl NounEncode for OwnedBasedNoun {
 pub fn hash_owned_based_noun_varlen(noun: &OwnedBasedNoun) -> [u64; 5] {
     let leaf_count = noun.leaf_count();
     let mut input = Vec::with_capacity(leaf_count.saturating_mul(3));
-    input.push(Belt(leaf_count as u64));
+    input.push(Belt::try_from(leaf_count as u64).expect("in-memory noun leaf count fits in field"));
     noun.push_leaf_sequence(&mut input);
     noun.push_dyck(&mut input);
     tip5::hash::hash_varlen(&mut input)
 }
 
 fn hash_leaf_belt(belt: Belt) -> [u64; 5] {
-    tip5::hash::hash_belts_slice(&[1, belt.0])
+    tip5::hash::hash_belts_slice(&[1, belt.as_u64()])
 }
 
 fn hash_hashable_pair(left: [u64; 5], right: [u64; 5]) -> [u64; 5] {
@@ -449,7 +461,7 @@ mod tests {
 
         assert_eq!(
             OwnedBasedNoun::from_noun(noun, &space),
-            Ok(OwnedBasedNoun::Atom(Belt(7)))
+            Ok(OwnedBasedNoun::Atom(Belt::new_const(7)))
         );
     }
 
@@ -463,7 +475,7 @@ mod tests {
 
         assert_eq!(
             OwnedBasedNoun::from_noun(noun, &space),
-            Ok(OwnedBasedNoun::Atom(Belt(PRIME - 1)))
+            Ok(OwnedBasedNoun::Atom(Belt::new_const(PRIME - 1)))
         );
     }
 
@@ -582,10 +594,10 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                let mut left_chain = OwnedBasedNoun::atom(Belt(0));
-                let mut right_chain = OwnedBasedNoun::atom(Belt(1));
+                let mut left_chain = OwnedBasedNoun::atom(Belt::new_const(0));
+                let mut right_chain = OwnedBasedNoun::atom(Belt::new_const(1));
                 for i in 0..depth {
-                    let b = Belt((i % 17) as u64);
+                    let b = Belt::from_u32((i % 17) as u32);
                     left_chain = OwnedBasedNoun::cell(left_chain, OwnedBasedNoun::atom(b));
                     right_chain = OwnedBasedNoun::cell(right_chain, OwnedBasedNoun::atom(b));
                 }
@@ -600,7 +612,7 @@ mod tests {
                 let mut leaves = Vec::with_capacity(depth + 1);
                 left_chain.push_leaf_sequence(&mut leaves);
                 assert_eq!(leaves.len(), depth + 1);
-                assert_eq!(leaves[0], Belt(0));
+                assert_eq!(leaves[0], Belt::new_const(0));
 
                 let mut dyck = Vec::with_capacity(depth * 2);
                 left_chain.push_dyck(&mut dyck);

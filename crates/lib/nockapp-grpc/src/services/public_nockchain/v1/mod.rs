@@ -21,7 +21,7 @@ pub(crate) mod fixtures {
         }
 
         let update = v0::BalanceUpdate {
-            height: v0::BlockHeight(Belt((count as u64) + 1)),
+            height: v0::BlockHeight(Belt::try_from((count as u64) + 1).expect("based")),
             block_id: make_hash(99),
             notes: v0::Balance(notes),
         };
@@ -34,7 +34,7 @@ pub(crate) mod fixtures {
 
         let head = v0::NoteHead {
             version: v0::Version::V0,
-            origin_page: v0::BlockHeight(Belt(seed)),
+            origin_page: v0::BlockHeight(Belt::try_from(seed).expect("based")),
             timelock: v0::Timelock(None),
         };
 
@@ -55,6 +55,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn make_hash(seed: u64) -> v0::Hash {
-        v0::Hash([Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4), Belt(seed + 5)])
+        v0::Hash::try_from_limbs(&[seed + 1, seed + 2, seed + 3, seed + 4, seed + 5])
+            .expect("based")
     }
 }

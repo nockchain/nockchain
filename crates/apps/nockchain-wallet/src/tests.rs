@@ -209,7 +209,7 @@ fn init_tracing() {
 }
 
 fn hash(v: u64) -> Hash {
-    Hash::from_limbs(&[v, 0, 0, 0, 0])
+    Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("based")
 }
 
 fn name(first: u64, last: u64) -> Name {
@@ -222,7 +222,7 @@ fn signer_key(pkh: u64) -> Hash {
 
 fn note_v1(first: u64, last: u64, origin_page: u64, assets: u64) -> v1::Note {
     v1::Note::V1(v1::NoteV1::new(
-        BlockHeight(Belt(origin_page)),
+        BlockHeight(Belt::try_from(origin_page).expect("based")),
         name(first, last),
         v1::NoteData::new(Vec::new()),
         Nicks(assets as usize),
@@ -231,7 +231,7 @@ fn note_v1(first: u64, last: u64, origin_page: u64, assets: u64) -> v1::Note {
 
 fn balance_page(height: u64, block_id: u64, notes: Vec<(Name, v1::Note)>) -> v1::BalanceUpdate {
     v1::BalanceUpdate {
-        height: BlockHeight(Belt(height)),
+        height: BlockHeight(Belt::try_from(height).expect("based")),
         block_id: hash(block_id),
         notes: v1::Balance(notes),
     }
@@ -287,7 +287,7 @@ fn note_data_from_raw_entries(entries: Vec<RawNoteDataEntry>) -> NoteData {
 fn note_v1_with_lock(name: Name, origin_page: u64, assets: u64, lock: Lock) -> v1::Note {
     let note_data = note_data_from_raw_entries(vec![RawNoteDataEntry::from_lock(lock)]);
     v1::Note::V1(v1::NoteV1::new(
-        BlockHeight(Belt(origin_page)),
+        BlockHeight(Belt::try_from(origin_page).expect("based")),
         name,
         note_data,
         Nicks(assets as usize),
@@ -298,7 +298,7 @@ fn note_v0_with_lock(name: Name, origin_page: u64, assets: u64, lock: v0::Lock) 
     v1::Note::V0(v0::NoteV0 {
         head: v0::NoteHead {
             version: nockchain_types::tx_engine::common::Version::V0,
-            origin_page: BlockHeight(Belt(origin_page)),
+            origin_page: BlockHeight(Belt::try_from(origin_page).expect("based")),
             timelock: v0::Timelock(None),
         },
         tail: v0::NoteTail {
@@ -853,8 +853,8 @@ async fn peek_balance_state(wallet: &mut Wallet) -> Result<v1::BalanceUpdate, No
 fn timelock_cli_accepts_ascending_bound() {
     let range: TimelockRangeCli = "1..5".parse().unwrap();
     let absolute = range.absolute();
-    assert_eq!(absolute.min, Some(BlockHeight(Belt(1))));
-    assert_eq!(absolute.max, Some(BlockHeight(Belt(5))));
+    assert_eq!(absolute.min, Some(BlockHeight(Belt::new_const(1))));
+    assert_eq!(absolute.max, Some(BlockHeight(Belt::new_const(5))));
 }
 
 #[test]
@@ -862,14 +862,14 @@ fn timelock_cli_accepts_open_upper_bound() {
     let range: TimelockRangeCli = "..5".parse().unwrap();
     let absolute = range.absolute();
     assert_eq!(absolute.min, None);
-    assert_eq!(absolute.max, Some(BlockHeight(Belt(5))));
+    assert_eq!(absolute.max, Some(BlockHeight(Belt::new_const(5))));
 }
 
 #[test]
 fn timelock_cli_accepts_open_lower_bound() {
     let range: TimelockRangeCli = "7..".parse().unwrap();
     let relative = range.relative();
-    assert_eq!(relative.min, Some(BlockHeightDelta(Belt(7))));
+    assert_eq!(relative.min, Some(BlockHeightDelta(Belt::new_const(7))));
     assert_eq!(relative.max, None);
 }
 
@@ -991,7 +991,7 @@ fn union_balance_pages_merges_and_deduplicates_notes() {
         .expect("union should succeed")
         .expect("expected merged snapshot");
 
-    assert_eq!(merged_page.height, BlockHeight(Belt(88)));
+    assert_eq!(merged_page.height, BlockHeight(Belt::new_const(88)));
     assert_eq!(merged_page.block_id, hash(777));
     assert_eq!(merged_page.notes.0.len(), 2);
     assert_eq!(normalized.candidates.len(), 2);
@@ -1101,7 +1101,7 @@ fn signing_key_lock_matcher_accepts_coinbase_shape_for_matching_signer() {
             vec![signer],
         )),
         LockPrimitive::Tim(nockchain_types::tx_engine::v1::tx::LockTim {
-            rel: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt(1))), None),
+            rel: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt::new_const(1))), None),
             abs: TimelockRangeAbsolute::none(),
         }),
     ]);
@@ -1322,7 +1322,7 @@ async fn fund_policy_runtime_selects_mature_notes_without_changing_reveal(
     let note = |last, origin| {
         let name = Name::new(policy.fund_first_name.clone(), hash(last));
         let note = v1::Note::V1(v1::NoteV1::new(
-            BlockHeight(Belt(origin)),
+            BlockHeight(Belt::try_from(origin).expect("based")),
             name.clone(),
             NoteData::new(Vec::new()),
             Nicks(10_000_000),
@@ -1335,11 +1335,11 @@ async fn fund_policy_runtime_selects_mature_notes_without_changing_reveal(
         normalize_balance_pages(&[balance_page(tip, 1, vec![immature.clone(), mature.clone()])])
             .expect("consistent synthetic snapshot");
     let policy = wallet
-        .peek_fund_spend_policy(fund_candidate_height((snapshot.metadata.height.0).0)?)
+        .peek_fund_spend_policy(fund_candidate_height(snapshot.metadata.height.0.as_u64())?)
         .await?;
     // The wallet kernel remains at its empty stored balance: the requested
     // candidate comes from the supplied normalized snapshot instead.
-    assert_eq!((peek_balance_state(&mut wallet).await?.height.0).0, 0);
+    assert_eq!(peek_balance_state(&mut wallet).await?.height.0.as_u64(), 0);
     let matcher = LockRootLockMatcher::from_lock_root(&policy.fund_lock_root)
         .unwrap()
         .with_spend_condition(condition.clone())
@@ -1359,7 +1359,7 @@ async fn fund_policy_runtime_selects_mature_notes_without_changing_reveal(
         include_data: false,
         chain_context: ChainContext {
             height: snapshot.metadata.height,
-            bythos_phase: BlockHeight(Belt(constants.bythos_phase)),
+            bythos_phase: BlockHeight(Belt::try_from(constants.bythos_phase).expect("based")),
             base_fee: constants.base_fee,
             input_fee_divisor: constants.input_fee_divisor,
             min_fee: constants.data.min_fee,
@@ -1441,7 +1441,8 @@ async fn fund_policy_runtime_selects_mature_notes_without_changing_reveal(
                 minimum: zero.minimum,
             },
         );
-    request.candidates[0].identity_mut().origin_page = BlockHeight(Belt(candidate_height + 1));
+    request.candidates[0].identity_mut().origin_page =
+        BlockHeight(Belt::try_from(candidate_height + 1).expect("based"));
     assert!(plan_create_tx(&request, &zero_matcher).is_err());
     assert!(plan_create_tx(&request, &inactive_matcher).is_ok());
     // A backwards query must return an inactive policy after an active query.
@@ -1629,7 +1630,12 @@ async fn signing_keys_support_rust_first_name_reconstruction_in_fakenet() -> Res
     let coinbase = SpendCondition::new(vec![
         LockPrimitive::Pkh(Pkh::new(1, vec![signer_pkh.clone()])),
         LockPrimitive::Tim(nockchain_types::tx_engine::v1::tx::LockTim {
-            rel: TimelockRangeRelative::new(Some(BlockHeightDelta(Belt(relative_min))), None),
+            rel: TimelockRangeRelative::new(
+                Some(BlockHeightDelta(
+                    Belt::try_from(relative_min).expect("based"),
+                )),
+                None,
+            ),
             abs: TimelockRangeAbsolute::none(),
         }),
     ]);
@@ -2129,7 +2135,9 @@ async fn migrate_v0_notes_wallet_tx_matches_planner_word_and_fee_counts() -> Res
         include_data: true,
         chain_context: ChainContext {
             height: snapshot.metadata.height.clone(),
-            bythos_phase: BlockHeight(Belt(planner_constants.bythos_phase)),
+            bythos_phase: BlockHeight(
+                Belt::try_from(planner_constants.bythos_phase).expect("based"),
+            ),
             base_fee: planner_constants.base_fee,
             input_fee_divisor: planner_constants.input_fee_divisor,
             min_fee: planner_constants.data.min_fee,
@@ -2219,7 +2227,7 @@ async fn create_tx_planner_accepts_child_sign_key_for_lock_reconstruction(
         hash(4_242),
     );
     let child_note = v1::Note::V1(v1::NoteV1::new(
-        BlockHeight(Belt(1)),
+        BlockHeight(Belt::new_const(1)),
         note_name.clone(),
         NoteData::new(Vec::new()),
         Nicks(10_000),
@@ -2281,7 +2289,7 @@ async fn keygen_create_tx_uses_tracked_signing_keys() -> Result<(), NockAppError
         hash(7_777),
     );
     let note = v1::Note::V1(v1::NoteV1::new(
-        BlockHeight(Belt(1)),
+        BlockHeight(Belt::new_const(1)),
         note_name.clone(),
         NoteData::new(Vec::new()),
         Nicks(10_000),
@@ -3700,7 +3708,7 @@ mod security_regressions {
         // while spoofing Balance.height = 53_999 to force the pre-Bythos fee regime.
         let post_bythos_note = note_v1(1, 10, 60_000, 100_000_000);
         let spoofed_page = v1::BalanceUpdate {
-            height: BlockHeight(Belt(53_999)),
+            height: BlockHeight(Belt::new_const(53_999)),
             block_id: hash(42),
             notes: v1::Balance(vec![(name(1, 10), post_bythos_note)]),
         };

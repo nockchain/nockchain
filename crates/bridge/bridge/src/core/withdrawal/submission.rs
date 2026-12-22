@@ -152,8 +152,20 @@ mod tests {
 
     fn sample_node_pkhs() -> Vec<nockchain_types::tx_engine::common::Hash> {
         vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ]
     }
 

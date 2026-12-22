@@ -474,15 +474,33 @@ impl TestCluster {
 /// Helper to create a sample deposit for testing.
 pub fn sample_deposit(block_height: u64, amount: u64) -> NockDepositRequestData {
     NockDepositRequestData {
-        tx_id: Tip5Hash([Belt(1 + block_height), Belt(2), Belt(3), Belt(4), Belt(5)]),
+        tx_id: Tip5Hash::try_from_limbs(&[1 + block_height, 2, 3, 4, 5]).expect("based"),
         name: Name::new(
-            Tip5Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
-            Tip5Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
+            Tip5Hash([
+                Belt::new_const(10),
+                Belt::new_const(20),
+                Belt::new_const(30),
+                Belt::new_const(40),
+                Belt::new_const(50),
+            ]),
+            Tip5Hash([
+                Belt::new_const(100),
+                Belt::new_const(200),
+                Belt::new_const(300),
+                Belt::new_const(400),
+                Belt::new_const(500),
+            ]),
         ),
         recipient: EthAddress([0xaa; 20]),
         amount,
         block_height,
-        as_of: Tip5Hash([Belt(7), Belt(8), Belt(9), Belt(10), Belt(11)]),
+        as_of: Tip5Hash([
+            Belt::new_const(7),
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+            Belt::new_const(11),
+        ]),
         nonce: 1,
     }
 }
@@ -494,15 +512,27 @@ pub fn sample_deposit_with_nonce(
     nonce: u64,
 ) -> NockDepositRequestData {
     NockDepositRequestData {
-        tx_id: Tip5Hash([Belt(1 + block_height + nonce), Belt(2), Belt(3), Belt(4), Belt(5)]),
+        tx_id: Tip5Hash::try_from_limbs(&[1 + block_height + nonce, 2, 3, 4, 5]).expect("based"),
         name: Name::new(
-            Tip5Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
-            Tip5Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
+            Tip5Hash([
+                Belt::new_const(10),
+                Belt::new_const(20),
+                Belt::new_const(30),
+                Belt::new_const(40),
+                Belt::new_const(50),
+            ]),
+            Tip5Hash([
+                Belt::new_const(100),
+                Belt::new_const(200),
+                Belt::new_const(300),
+                Belt::new_const(400),
+                Belt::new_const(500),
+            ]),
         ),
         recipient: EthAddress([0xaa; 20]),
         amount,
         block_height,
-        as_of: Tip5Hash([Belt(7 + nonce), Belt(8), Belt(9), Belt(10), Belt(11)]),
+        as_of: Tip5Hash::try_from_limbs(&[7 + nonce, 8, 9, 10, 11]).expect("based"),
         nonce,
     }
 }

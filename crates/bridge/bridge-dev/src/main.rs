@@ -4148,7 +4148,7 @@ fn hex_string(bytes: &[u8]) -> String {
 
 fn parse_nock_lock_root_hex(raw: &str) -> Result<NockHash> {
     let bytes = parse_fixed_hex::<40>(raw, "40-byte Nockchain lock root")?;
-    NockHash::from_be_limb_bytes(&bytes)
+    NockHash::try_from_be_limb_bytes(&bytes)
         .map_err(|err| anyhow!("invalid 40-byte Nockchain lock root: {err}"))
 }
 

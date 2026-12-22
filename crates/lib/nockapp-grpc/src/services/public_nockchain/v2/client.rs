@@ -338,11 +338,12 @@ impl PublicNockchainGrpcClient {
 /// bridge runtime.
 fn pb_hash_to_domain_hash(hash: pb_common_v1::Hash) -> Result<Hash> {
     fn belt(value: Option<pb_common_v1::Belt>, limb: &str) -> Result<Belt> {
-        Ok(Belt(
-            value
-                .ok_or_else(|| NockAppGrpcError::Internal(format!("missing {limb} in block hash")))?
-                .value,
-        ))
+        let raw = value
+            .ok_or_else(|| NockAppGrpcError::Internal(format!("missing {limb} in block hash")))?
+            .value;
+        Belt::try_from(raw).map_err(|_| {
+            NockAppGrpcError::Internal(format!("{limb} in block hash is not based: {raw}"))
+        })
     }
 
     Ok(Hash([

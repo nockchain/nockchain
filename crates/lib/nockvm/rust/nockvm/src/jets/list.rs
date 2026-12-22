@@ -1,8 +1,8 @@
 /** Text processing jets
  */
 use crate::interpreter::Context;
-use crate::jets::util::{slot, BAIL_FAIL};
-use crate::jets::Result;
+use crate::jets::util::slot;
+use crate::jets::{JetErr, Result};
 use crate::noun::{Cell, Noun, D, T};
 use crate::site::{site_slam, Site};
 
@@ -43,7 +43,7 @@ pub fn jet_roll(context: &mut Context, subject: Noun) -> Result {
             prod = site_slam(context, &site, sam)?;
         } else {
             if unsafe { !list.raw_equals(&D(0)) } {
-                return Err(BAIL_FAIL);
+                return Err(JetErr::Punt);
             }
             return Ok(prod);
         }
@@ -86,7 +86,7 @@ pub fn jet_turn(context: &mut Context, subject: Noun) -> Result {
             }
         } else {
             if unsafe { !list.raw_equals(&D(0)) } {
-                return Err(BAIL_FAIL);
+                return Err(JetErr::Punt);
             }
             unsafe {
                 *dest = D(0);

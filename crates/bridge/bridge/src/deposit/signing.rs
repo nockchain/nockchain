@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn format_source_tx_id_uses_base58() {
-        let tx_id = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let tx_id = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         let expected = tx_id.to_base58();
         assert_eq!(format_source_tx_id(&tx_id), expected);
         assert_ne!(format!("{:?}", tx_id), expected);

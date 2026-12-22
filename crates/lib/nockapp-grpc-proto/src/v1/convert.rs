@@ -22,25 +22,34 @@ use crate::pb::public::v1::{wallet_get_balance_response, WalletGetBalanceRespons
 
 impl From<DBelt> for Belt {
     fn from(b: DBelt) -> Self {
-        Belt { value: b.0 }
+        Belt { value: b.as_u64() }
     }
 }
 
-impl From<Belt> for DBelt {
-    fn from(b: Belt) -> Self {
-        DBelt(b.value)
+impl TryFrom<Belt> for DBelt {
+    type Error = ConversionError;
+
+    fn try_from(b: Belt) -> Result<Self, Self::Error> {
+        checked_belt(b, "Belt")
     }
 }
 
 fn checked_belt(belt: Belt, field: &'static str) -> Result<DBelt, ConversionError> {
     require_based(belt.value, field)?;
-    Ok(belt.into())
+    DBelt::try_from(belt.value).map_err(|_| ConversionError::Invalid(field))
+}
+
+pub(crate) fn checked_nicks(
+    nicks: Nicks,
+    field: &'static str,
+) -> Result<v0::Nicks, ConversionError> {
+    require_based(nicks.value, field)?;
+    Ok(nicks.into())
 }
 
 pub(crate) fn checked_seed_gift(gift: Nicks) -> Result<v0::Nicks, ConversionError> {
     // A seed is itself a z-set key; its atoms participate in Tip5 ordering.
-    require_based(gift.value, "Seed.gift")?;
-    Ok(gift.into())
+    checked_nicks(gift, "Seed.gift")
 }
 
 impl From<[DBelt; 8]> for EightBelt {
@@ -214,10 +223,10 @@ impl TryFrom<PbSpend> for v0::Spend {
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
         let seeds = v0::Seeds { seeds };
-        let fee: v0::Nicks = spend
-            .miner_fee_nicks
-            .required("Spend", "miner_fee_nicks")?
-            .into();
+        let fee: v0::Nicks = checked_nicks(
+            spend.miner_fee_nicks.required("Spend", "miner_fee_nicks")?,
+            "Spend.miner_fee_nicks",
+        )?;
         Ok(v0::Spend {
             signature,
             seeds,
@@ -360,13 +369,13 @@ impl TryFrom<PbSeed> for v0::Seed {
                 .into_iter()
                 .flatten()
             {
-                require_based(height.0 .0, "Seed.timelock_intent.absolute")?;
+                require_based(height.0.as_u64(), "Seed.timelock_intent.absolute")?;
             }
             for delta in [&intent.relative.min, &intent.relative.max]
                 .into_iter()
                 .flatten()
             {
-                require_based(delta.0 .0, "Seed.timelock_intent.relative")?;
+                require_based(delta.0.as_u64(), "Seed.timelock_intent.relative")?;
             }
         }
         let gift = checked_seed_gift(seed.gift.required("Seed", "gift")?)?;
@@ -478,11 +487,11 @@ impl TryFrom<PbRawTransaction> for v0::RawTx {
         let timelock_range: v0::TimelockRangeAbsolute = tx
             .timelock_range
             .required("RawTransaction", "timelock_range")?
-            .into();
-        let total_fees: v0::Nicks = tx
-            .total_fees
-            .required("RawTransaction", "total_fees")?
-            .into();
+            .try_into()?;
+        let total_fees: v0::Nicks = checked_nicks(
+            tx.total_fees.required("RawTransaction", "total_fees")?,
+            "RawTransaction.total_fees",
+        )?;
         let id: v0::Hash = tx.id.required("RawTransaction", "id")?.try_into()?;
 
         Ok(v0::RawTx {
@@ -496,19 +505,31 @@ impl TryFrom<PbRawTransaction> for v0::RawTx {
 
 impl From<v0::BlockHeight> for BlockHeight {
     fn from(h: v0::BlockHeight) -> Self {
-        BlockHeight { value: (h.0).0 }
+        BlockHeight {
+            value: h.0.as_u64(),
+        }
     }
 }
 
-impl From<BlockHeight> for v0::BlockHeight {
-    fn from(h: BlockHeight) -> Self {
-        v0::BlockHeight(DBelt(h.value))
+impl TryFrom<BlockHeight> for v0::BlockHeight {
+    type Error = ConversionError;
+
+    fn try_from(h: BlockHeight) -> Result<Self, Self::Error> {
+        require_based(h.value, "BlockHeight")?;
+        Ok(v0::BlockHeight(
+            DBelt::try_from(h.value).map_err(|_| ConversionError::Invalid("BlockHeight"))?,
+        ))
     }
 }
 
-impl From<BlockHeightDelta> for v0::BlockHeightDelta {
-    fn from(h: BlockHeightDelta) -> Self {
-        v0::BlockHeightDelta(DBelt(h.value))
+impl TryFrom<BlockHeightDelta> for v0::BlockHeightDelta {
+    type Error = ConversionError;
+
+    fn try_from(h: BlockHeightDelta) -> Result<Self, Self::Error> {
+        require_based(h.value, "BlockHeightDelta")?;
+        Ok(v0::BlockHeightDelta(DBelt::try_from(h.value).map_err(
+            |_| ConversionError::Invalid("BlockHeightDelta"),
+        )?))
     }
 }
 
@@ -520,7 +541,9 @@ impl From<v0::Nicks> for Nicks {
 
 impl From<v0::BlockHeightDelta> for BlockHeightDelta {
     fn from(d: v0::BlockHeightDelta) -> Self {
-        BlockHeightDelta { value: d.0 .0 }
+        BlockHeightDelta {
+            value: d.0.as_u64(),
+        }
     }
 }
 
@@ -551,14 +574,16 @@ impl From<v0::TimelockRangeAbsolute> for TimeLockRangeAbsolute {
     }
 }
 
-impl From<TimeLockRangeAbsolute> for v0::TimelockRangeAbsolute {
-    fn from(range: TimeLockRangeAbsolute) -> Self {
+impl TryFrom<TimeLockRangeAbsolute> for v0::TimelockRangeAbsolute {
+    type Error = ConversionError;
+
+    fn try_from(range: TimeLockRangeAbsolute) -> Result<Self, Self::Error> {
         // Present zero is [~ 0], not ~. Preserve the noun for existing notes
         // and transactions rather than normalizing through the range constructor.
-        Self {
-            min: range.min.map(Into::into),
-            max: range.max.map(Into::into),
-        }
+        Ok(Self {
+            min: range.min.map(TryInto::try_into).transpose()?,
+            max: range.max.map(TryInto::try_into).transpose()?,
+        })
     }
 }
 
@@ -571,12 +596,14 @@ impl From<v0::TimelockRangeRelative> for TimeLockRangeRelative {
     }
 }
 
-impl From<TimeLockRangeRelative> for v0::TimelockRangeRelative {
-    fn from(range: TimeLockRangeRelative) -> Self {
-        Self {
-            min: range.min.map(Into::into),
-            max: range.max.map(Into::into),
-        }
+impl TryFrom<TimeLockRangeRelative> for v0::TimelockRangeRelative {
+    type Error = ConversionError;
+
+    fn try_from(range: TimeLockRangeRelative) -> Result<Self, Self::Error> {
+        Ok(Self {
+            min: range.min.map(TryInto::try_into).transpose()?,
+            max: range.max.map(TryInto::try_into).transpose()?,
+        })
     }
 }
 
@@ -627,22 +654,22 @@ impl TryFrom<TimeLockIntent> for v0::Timelock {
         let tl = match intent.value {
             Some(time_lock_intent::Value::Absolute(abs)) => {
                 v0::Timelock(Some(v0::TimelockIntent {
-                    absolute: abs.into(),
+                    absolute: abs.try_into()?,
                     relative: v0::TimelockRangeRelative::none(),
                 }))
             }
             Some(time_lock_intent::Value::Relative(rel)) => {
                 v0::Timelock(Some(v0::TimelockIntent {
                     absolute: v0::TimelockRangeAbsolute::none(),
-                    relative: rel.into(),
+                    relative: rel.try_into()?,
                 }))
             }
             Some(time_lock_intent::Value::AbsoluteAndRelative(both)) => {
                 let abs = both.absolute.required("AbsoluteAndRelative", "absolute")?;
                 let rel = both.relative.required("AbsoluteAndRelative", "relative")?;
                 v0::Timelock(Some(v0::TimelockIntent {
-                    absolute: abs.into(),
-                    relative: rel.into(),
+                    absolute: abs.try_into()?,
+                    relative: rel.try_into()?,
                 }))
             }
             Some(time_lock_intent::Value::Neither(..)) => {
@@ -675,13 +702,13 @@ impl TryFrom<Note> for v0::NoteV0 {
     type Error = ConversionError;
     fn try_from(n: Note) -> Result<Self, Self::Error> {
         let version = match n.version.required("Note", "version")?.value {
-            version @ 0..=2 => v0::Version::from(version),
+            0 => v0::Version::V0,
             _ => return Err(ConversionError::Invalid("Note.version")),
         };
         Ok(v0::NoteV0 {
             head: v0::NoteHead {
                 version,
-                origin_page: n.origin_page.required("Note", "origin_page")?.into(),
+                origin_page: n.origin_page.required("Note", "origin_page")?.try_into()?,
                 timelock: n
                     .timelock
                     .map(TryInto::try_into)
@@ -692,7 +719,7 @@ impl TryFrom<Note> for v0::NoteV0 {
                 name: n.name.required("Note", "name")?.try_into()?,
                 lock: n.lock.required("Note", "lock")?.try_into()?,
                 source: n.source.required("Note", "source")?.try_into()?,
-                assets: n.assets.required("Note", "assets")?.into(),
+                assets: checked_nicks(n.assets.required("Note", "assets")?, "Note.assets")?,
             },
         })
     }
@@ -804,20 +831,122 @@ mod tests {
                 },
             )),
         };
-        let decoded = v0::Timelock::try_from(request.clone()).unwrap();
+        let decoded = v0::Timelock::try_from(request).expect("timelock should decode");
         assert_eq!(
             decoded.0,
             Some(v0::TimelockIntent {
                 absolute: v0::TimelockRangeAbsolute {
-                    min: Some(v0::BlockHeight(DBelt(0))),
+                    min: Some(v0::BlockHeight(DBelt::new_const(0))),
                     max: None,
                 },
                 relative: v0::TimelockRangeRelative {
                     min: None,
-                    max: Some(v0::BlockHeightDelta(DBelt(0))),
+                    max: Some(v0::BlockHeightDelta(DBelt::new_const(0))),
                 },
             })
         );
         assert_eq!(TimeLockIntent::from(decoded), request);
+    }
+
+    #[test]
+    fn v1_proto_conversions_reject_non_based_values() {
+        use nockchain_math::belt::PRIME;
+
+        let valid_hash = Hash::from(v0::Hash([
+            DBelt::new_const(1),
+            DBelt::new_const(2),
+            DBelt::new_const(3),
+            DBelt::new_const(4),
+            DBelt::new_const(5),
+        ]));
+        let valid_note = Note {
+            origin_page: Some(BlockHeight { value: PRIME - 1 }),
+            timelock: None,
+            name: Some(Name {
+                first: Some(valid_hash),
+                last: Some(valid_hash),
+            }),
+            lock: Some(Lock {
+                keys_required: 1,
+                schnorr_pubkeys: Vec::new(),
+            }),
+            source: Some(Source {
+                hash: Some(valid_hash),
+                coinbase: false,
+            }),
+            assets: Some(Nicks { value: 1 }),
+            version: Some(NoteVersion { value: 0 }),
+        };
+        assert!(v0::NoteV0::try_from(valid_note.clone()).is_ok());
+
+        for bad in [PRIME, u64::MAX] {
+            assert!(matches!(
+                DBelt::try_from(Belt { value: bad }),
+                Err(ConversionError::Invalid("Belt"))
+            ));
+            assert!(matches!(
+                v0::BlockHeight::try_from(BlockHeight { value: bad }),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+            assert!(matches!(
+                v0::BlockHeightDelta::try_from(BlockHeightDelta { value: bad }),
+                Err(ConversionError::Invalid("BlockHeightDelta"))
+            ));
+            assert!(matches!(
+                v0::TimelockRangeAbsolute::try_from(TimeLockRangeAbsolute {
+                    min: Some(BlockHeight { value: bad }),
+                    max: None,
+                }),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+            assert!(matches!(
+                v0::TimelockRangeRelative::try_from(TimeLockRangeRelative {
+                    min: None,
+                    max: Some(BlockHeightDelta { value: bad }),
+                }),
+                Err(ConversionError::Invalid("BlockHeightDelta"))
+            ));
+
+            let mut bad_note = valid_note.clone();
+            bad_note.origin_page = Some(BlockHeight { value: bad });
+            assert!(matches!(
+                v0::NoteV0::try_from(bad_note),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let mut bad_tl_note = valid_note.clone();
+            bad_tl_note.timelock = Some(TimeLockIntent {
+                value: Some(time_lock_intent::Value::Absolute(TimeLockRangeAbsolute {
+                    min: None,
+                    max: Some(BlockHeight { value: bad }),
+                })),
+            });
+            assert!(matches!(
+                v0::NoteV0::try_from(bad_tl_note),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let bad_raw_tx = PbRawTransaction {
+                named_inputs: Vec::new(),
+                timelock_range: Some(TimeLockRangeAbsolute {
+                    min: Some(BlockHeight { value: bad }),
+                    max: None,
+                }),
+                total_fees: Some(Nicks { value: 1 }),
+                id: Some(valid_hash),
+            };
+            assert!(matches!(
+                v0::RawTx::try_from(bad_raw_tx),
+                Err(ConversionError::Invalid("BlockHeight"))
+            ));
+
+            let bad_balance = WalletBalanceData {
+                notes: Vec::new(),
+                height: Some(BlockHeight { value: bad }),
+                block_id: Some(valid_hash),
+                page: None,
+            };
+            assert!(v0::BalanceUpdate::try_from(bad_balance).is_err());
+        }
     }
 }

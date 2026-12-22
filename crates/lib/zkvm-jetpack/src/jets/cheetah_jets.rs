@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use ibig::UBig;
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_EXIT};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, Noun, NounHandle, NounSpace, D, T};
@@ -17,10 +17,13 @@ use crate::form::tip5;
 pub fn ch_scal_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
-    let n_atom = slot(sam, 2, &space)?.in_space(&space).as_atom()?;
+    let n_atom = slot(sam, 2, &space)?
+        .in_space(&space)
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?;
 
     let p = slot(sam, 3, &space)?;
-    let a_pt = CheetahPoint::from_noun(&p, &space).map_err(|_| BAIL_EXIT)?;
+    let a_pt = CheetahPoint::from_noun(&p, &space).map_err(|_| JetErr::Punt)?;
 
     let res = if let Ok(n) = n_atom.as_u64() {
         ch_scal(n, &a_pt)?
@@ -41,15 +44,18 @@ pub fn verify_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     let m = slot(sam, 6, &space)?;
     let chal = slot(sam, 14, &space)?
         .in_space(&space)
-        .as_atom()?
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
         .as_ubig(&mut context.stack);
     let sig = slot(sam, 15, &space)?
         .in_space(&space)
-        .as_atom()?
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
         .as_ubig(&mut context.stack);
 
-    let pubkey: CheetahPoint = CheetahPoint::from_noun(&pubkey, &space).map_err(|_| BAIL_EXIT)?;
-    let m = <[Belt; 5]>::from_noun(&m, &space).map_err(|_| BAIL_EXIT)?;
+    let pubkey: CheetahPoint =
+        CheetahPoint::from_noun(&pubkey, &space).map_err(|_| JetErr::Punt)?;
+    let m = <[Belt; 5]>::from_noun(&m, &space).map_err(|_| JetErr::Punt)?;
 
     let res = verify_affine(&pubkey, &m, &chal, &sig)?;
     Ok(res.to_noun(&mut context.stack))
@@ -199,7 +205,7 @@ pub fn verify_affine(
     //  (e.g. the identity, where `sum.y == F6_ONE`), so to stay bit-identical we
     //  proceed here too rather than returning early. (If the Hoon is ever changed
     //  to actually reject an x-zero sum, this jet must change in lockstep.)
-    let mut hashable = vec![Belt(0); 6 * 4 + 5];
+    let mut hashable = vec![Belt::new_const(0); 6 * 4 + 5];
     hashable[0..6].copy_from_slice(&sum.x.0);
     hashable[6..12].copy_from_slice(&sum.y.0);
     hashable[12..18].copy_from_slice(&pubkey.x.0);
@@ -254,7 +260,7 @@ thread_local! {
 }
 
 fn verify_belt_cached(arg: &BeltSignature) -> Result<bool, JetErr> {
-    let index = usize::from(arg.chal[0].0.to_le_bytes()[0]);
+    let index = usize::from(arg.chal[0].as_u64().to_le_bytes()[0]);
     VERIFIED_BELT.with_borrow_mut(|sets| sets[index].verify(arg))
 }
 
@@ -346,7 +352,9 @@ pub fn sign_affine(sk_belts: &[u64], m: &[Belt; 5]) -> Result<Option<(UBig, UBig
     nonce_pre.extend_from_slice(&pubkey.x.0);
     nonce_pre.extend_from_slice(&pubkey.y.0);
     nonce_pre.extend_from_slice(m);
-    nonce_pre.extend(sk_belts.iter().map(|&limb| Belt(limb)));
+    for &limb in sk_belts {
+        nonce_pre.push(Belt::try_from(limb).map_err(|_| nockvm::jets::util::BAIL_EXIT)?);
+    }
     let nonce = trunc_g_order(&tip5::hash::try_hash_varlen(&nonce_pre)?);
     //  ?<  =(nonce 0)
     if nonce == zero {
@@ -414,18 +422,19 @@ pub fn sign_affine_jet(context: &mut Context, subject: Noun) -> Result<Noun, Jet
 mod tests {
     use ibig::UBig;
     use nockvm::jets::util::test::{assert_jet, assert_jet_err, init_context, A};
+    use nockvm::jets::util::BAIL_EXIT;
     use nockvm::noun::{Atom, D, NO, T, YES};
     use noun_serde::NounEncode;
 
     use super::*;
 
     const F6_TEST: F6lt = F6lt([
-        Belt(13724052584687643294),
-        Belt(6944593306454870014),
-        Belt(10082672435494154603),
-        Belt(6450272673873704561),
-        Belt(2898784811200916299),
-        Belt(15463938240345685194),
+        Belt::new_const(13724052584687643294),
+        Belt::new_const(6944593306454870014),
+        Belt::new_const(10082672435494154603),
+        Belt::new_const(6450272673873704561),
+        Belt::new_const(2898784811200916299),
+        Belt::new_const(15463938240345685194),
     ]);
 
     #[test]
@@ -477,7 +486,14 @@ mod tests {
     fn test_f6mul() {
         let f0 = F6_ZERO;
         let f1 = F6_ONE;
-        let f2 = F6lt([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5), Belt(6)]);
+        let f2 = F6lt([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+            Belt::new_const(6),
+        ]);
 
         assert_eq!(f6_mul(&f1, &f2), f2);
         assert_eq!(f6_mul(&f2, &f1), f2);
@@ -495,17 +511,24 @@ mod tests {
         let f_inv = f6_inv(&f);
         assert!(f_inv.is_err());
 
-        let f = F6lt([Belt(1), Belt(1), Belt(1), Belt(1), Belt(1), Belt(1)]);
+        let f = F6lt([
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+        ]);
         let f_inv = f6_inv(&f)?;
         assert_eq!(
             f_inv,
             F6lt([
-                Belt(3074457344902430720),
-                Belt(15372286724512153601),
-                Belt(0),
-                Belt(0),
-                Belt(0),
-                Belt(0)
+                Belt::new_const(3074457344902430720),
+                Belt::new_const(15372286724512153601),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0)
             ])
         );
 
@@ -514,12 +537,12 @@ mod tests {
         assert_eq!(
             f_inv,
             F6lt([
-                Belt(129083178215983407),
-                Belt(16804250925345184998),
-                Belt(6447171951354165736),
-                Belt(16181730381532049633),
-                Belt(9179768094922373417),
-                Belt(8139613426717722210)
+                Belt::new_const(129083178215983407),
+                Belt::new_const(16804250925345184998),
+                Belt::new_const(6447171951354165736),
+                Belt::new_const(16181730381532049633),
+                Belt::new_const(9179768094922373417),
+                Belt::new_const(8139613426717722210)
             ])
         );
 
@@ -529,17 +552,24 @@ mod tests {
     #[test]
     fn test_f6_div() -> Result<(), JetErr> {
         let f1 = F6_TEST;
-        let f2 = F6lt([Belt(0xdeadbeef), Belt(0xdead0001), Belt(0), Belt(0), Belt(0), Belt(0)]);
+        let f2 = F6lt([
+            Belt::new_const(0xdeadbeef),
+            Belt::new_const(0xdead0001),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+        ]);
         let res = f6_div(&f1, &f2)?;
         assert_eq!(
             res,
             F6lt([
-                Belt(7542375812088865094),
-                Belt(15664235984267184732),
-                Belt(2705725317242016633),
-                Belt(4831474931498658260),
-                Belt(4259601222882849719),
-                Belt(5901377836576087143)
+                Belt::new_const(7542375812088865094),
+                Belt::new_const(15664235984267184732),
+                Belt::new_const(2705725317242016633),
+                Belt::new_const(4831474931498658260),
+                Belt::new_const(4259601222882849719),
+                Belt::new_const(5901377836576087143)
             ])
         );
         Ok(())
@@ -551,20 +581,20 @@ mod tests {
 
         let exp_pt = CheetahPoint {
             x: F6lt([
-                Belt(12461929372724418873),
-                Belt(16567359094004701986),
-                Belt(18139376982535661051),
-                Belt(3904128592858427998),
-                Belt(1409597492055585669),
-                Belt(10004445677131924957),
+                Belt::new_const(12461929372724418873),
+                Belt::new_const(16567359094004701986),
+                Belt::new_const(18139376982535661051),
+                Belt::new_const(3904128592858427998),
+                Belt::new_const(1409597492055585669),
+                Belt::new_const(10004445677131924957),
             ]),
             y: F6lt([
-                Belt(11902197035441682466),
-                Belt(5072010750673887563),
-                Belt(16590571040514665822),
-                Belt(11686652568553538253),
-                Belt(9569866106958470758),
-                Belt(6839548852764696901),
+                Belt::new_const(11902197035441682466),
+                Belt::new_const(5072010750673887563),
+                Belt::new_const(16590571040514665822),
+                Belt::new_const(11686652568553538253),
+                Belt::new_const(9569866106958470758),
+                Belt::new_const(6839548852764696901),
             ]),
             inf: false,
         };
@@ -588,20 +618,20 @@ mod tests {
         // [%gen-cubed x=[a0=12.461.929.372.724.418.873 a1=16.567.359.094.004.701.986 a2=18.139.376.982.535.661.051 a3=3.904.128.592.858.427.998 a4=1.409.597.492.055.585.669 a5=10.004.445.677.131.924.957] y=[a0=11.902.197.035.441.682.466 a1=5.072.010.750.673.887.563 a2=16.590.571.040.514.665.822 a3=11.686.652.568.553.538.253 a4=9.569.866.106.958.470.758 a5=6.839.548.852.764.696.901] inf=%.n]
         let exp_pt = CheetahPoint {
             x: F6lt([
-                Belt(12461929372724418873),
-                Belt(16567359094004701986),
-                Belt(18139376982535661051),
-                Belt(3904128592858427998),
-                Belt(1409597492055585669),
-                Belt(10004445677131924957),
+                Belt::new_const(12461929372724418873),
+                Belt::new_const(16567359094004701986),
+                Belt::new_const(18139376982535661051),
+                Belt::new_const(3904128592858427998),
+                Belt::new_const(1409597492055585669),
+                Belt::new_const(10004445677131924957),
             ]),
             y: F6lt([
-                Belt(11902197035441682466),
-                Belt(5072010750673887563),
-                Belt(16590571040514665822),
-                Belt(11686652568553538253),
-                Belt(9569866106958470758),
-                Belt(6839548852764696901),
+                Belt::new_const(11902197035441682466),
+                Belt::new_const(5072010750673887563),
+                Belt::new_const(16590571040514665822),
+                Belt::new_const(11686652568553538253),
+                Belt::new_const(9569866106958470758),
+                Belt::new_const(6839548852764696901),
             ]),
             inf: false,
         };
@@ -686,7 +716,7 @@ mod tests {
         let sig = UBig::from(0xfedc_ba98_7654_3210u64);
         let mut key = ch_scal_big(&sig, &A_GEN)?;
         key.y = F6_ZERO;
-        let m = [Belt(0); 5];
+        let m = [Belt::new_const(0); 5];
         let one = UBig::from(1u32);
         // With chal=1 the two operands have equal x but are neither equal
         // nor opposites, so the final affine addition must still fail.
@@ -770,25 +800,31 @@ mod tests {
         // pubkey
         let pubkey = CheetahPoint {
             x: F6lt([
-                Belt(5226170347725594598),
-                Belt(10326968723909427995),
-                Belt(9909287574944299757),
-                Belt(3389312162809687369),
-                Belt(6741939401364684801),
-                Belt(1215336833048603318),
+                Belt::new_const(5226170347725594598),
+                Belt::new_const(10326968723909427995),
+                Belt::new_const(9909287574944299757),
+                Belt::new_const(3389312162809687369),
+                Belt::new_const(6741939401364684801),
+                Belt::new_const(1215336833048603318),
             ]),
             y: F6lt([
-                Belt(4761860904395420101),
-                Belt(8266056389007434480),
-                Belt(9911285737560359492),
-                Belt(14968168698225451681),
-                Belt(5907552010793110532),
-                Belt(781863599964220501),
+                Belt::new_const(4761860904395420101),
+                Belt::new_const(8266056389007434480),
+                Belt::new_const(9911285737560359492),
+                Belt::new_const(14968168698225451681),
+                Belt::new_const(5907552010793110532),
+                Belt::new_const(781863599964220501),
             ]),
             inf: false,
         };
 
-        let m = [Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)];
+        let m = [
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ];
         assert!(verify_affine(&pubkey, &m, &chal, &sig)?);
         Ok(())
     }
@@ -806,24 +842,30 @@ mod tests {
         )?;
         let pubkey = CheetahPoint {
             x: F6lt([
-                Belt(2754611494552410273),
-                Belt(8599518745794843693),
-                Belt(10526511002404673680),
-                Belt(4830863958577994148),
-                Belt(375185138577093320),
-                Belt(12938930721685970739),
+                Belt::new_const(2754611494552410273),
+                Belt::new_const(8599518745794843693),
+                Belt::new_const(10526511002404673680),
+                Belt::new_const(4830863958577994148),
+                Belt::new_const(375185138577093320),
+                Belt::new_const(12938930721685970739),
             ]),
             y: F6lt([
-                Belt(3062714866612034253),
-                Belt(15671931273416742386),
-                Belt(4071440668668521568),
-                Belt(7738250649524482367),
-                Belt(5259065445844042557),
-                Belt(8456011930642078370),
+                Belt::new_const(3062714866612034253),
+                Belt::new_const(15671931273416742386),
+                Belt::new_const(4071440668668521568),
+                Belt::new_const(7738250649524482367),
+                Belt::new_const(5259065445844042557),
+                Belt::new_const(8456011930642078370),
             ]),
             inf: false,
         };
-        let m = [Belt(8), Belt(9), Belt(10), Belt(11), Belt(12)];
+        let m = [
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+        ];
         assert!(verify_affine(&pubkey, &m, &chal, &sig)?);
         Ok(())
     }
@@ -840,24 +882,30 @@ mod tests {
         )?;
         let pubkey = CheetahPoint {
             x: F6lt([
-                Belt(2754611494552410273),
-                Belt(8599518745794843693),
-                Belt(10526511002404673680),
-                Belt(4830863958577994148),
-                Belt(375185138577093320),
-                Belt(12938930721685970739),
+                Belt::new_const(2754611494552410273),
+                Belt::new_const(8599518745794843693),
+                Belt::new_const(10526511002404673680),
+                Belt::new_const(4830863958577994148),
+                Belt::new_const(375185138577093320),
+                Belt::new_const(12938930721685970739),
             ]),
             y: F6lt([
-                Belt(3062714866612034253),
-                Belt(15671931273416742386),
-                Belt(4071440668668521568),
-                Belt(7738250649524482367),
-                Belt(5259065445844042557),
-                Belt(8456011930642078370),
+                Belt::new_const(3062714866612034253),
+                Belt::new_const(15671931273416742386),
+                Belt::new_const(4071440668668521568),
+                Belt::new_const(7738250649524482367),
+                Belt::new_const(5259065445844042557),
+                Belt::new_const(8456011930642078370),
             ]),
             inf: false,
         };
-        let m = [Belt(8), Belt(9), Belt(10), Belt(11), Belt(12)];
+        let m = [
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+        ];
 
         // Baseline: the canonical signature verifies.
         assert!(verify_affine(&pubkey, &m, &chal, &sig)?);
@@ -890,24 +938,30 @@ mod tests {
         )?;
         let pubkey = CheetahPoint {
             x: F6lt([
-                Belt(2754611494552410273),
-                Belt(8599518745794843693),
-                Belt(10526511002404673680),
-                Belt(4830863958577994148),
-                Belt(375185138577093320),
-                Belt(12938930721685970739),
+                Belt::new_const(2754611494552410273),
+                Belt::new_const(8599518745794843693),
+                Belt::new_const(10526511002404673680),
+                Belt::new_const(4830863958577994148),
+                Belt::new_const(375185138577093320),
+                Belt::new_const(12938930721685970739),
             ]),
             y: F6lt([
-                Belt(3062714866612034253),
-                Belt(15671931273416742386),
-                Belt(4071440668668521568),
-                Belt(7738250649524482367),
-                Belt(5259065445844042557),
-                Belt(8456011930642078370),
+                Belt::new_const(3062714866612034253),
+                Belt::new_const(15671931273416742386),
+                Belt::new_const(4071440668668521568),
+                Belt::new_const(7738250649524482367),
+                Belt::new_const(5259065445844042557),
+                Belt::new_const(8456011930642078370),
             ]),
             inf: false,
         };
-        let m = [Belt(8), Belt(9), Belt(10), Belt(11), Belt(12)];
+        let m = [
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+        ];
 
         let pubkey = pubkey.to_noun(&mut context.stack);
         let chal = Atom::from_ubig(&mut context.stack, &chal).as_noun();
@@ -925,27 +979,27 @@ mod tests {
         let two32 = UBig::from(1u64 << 32);
         // [1,0,...]: trailing zeros collapse -> 1
         assert_eq!(
-            belt_schnorr_t8_to_ubig(&[1, 0, 0, 0, 0, 0, 0, 0].map(Belt)),
+            belt_schnorr_t8_to_ubig(&[1, 0, 0, 0, 0, 0, 0, 0].map(Belt::new_const)),
             UBig::from(1u64)
         );
         // [0,1,0,...]: leading zero has met=0, so l1 lands at position 0 -> 1
         assert_eq!(
-            belt_schnorr_t8_to_ubig(&[0, 1, 0, 0, 0, 0, 0, 0].map(Belt)),
+            belt_schnorr_t8_to_ubig(&[0, 1, 0, 0, 0, 0, 0, 0].map(Belt::new_const)),
             UBig::from(1u64)
         );
         // [5,7,0,...]: both nonzero (met=1) -> 5 + 7*2^32
         assert_eq!(
-            belt_schnorr_t8_to_ubig(&[5, 7, 0, 0, 0, 0, 0, 0].map(Belt)),
+            belt_schnorr_t8_to_ubig(&[5, 7, 0, 0, 0, 0, 0, 0].map(Belt::new_const)),
             UBig::from(5u64) + UBig::from(7u64) * &two32
         );
         // [5,0,7,0,...]: interior zero does not advance, so l2 lands at 2^32
         assert_eq!(
-            belt_schnorr_t8_to_ubig(&[5, 0, 7, 0, 0, 0, 0, 0].map(Belt)),
+            belt_schnorr_t8_to_ubig(&[5, 0, 7, 0, 0, 0, 0, 0].map(Belt::new_const)),
             UBig::from(5u64) + UBig::from(7u64) * &two32
         );
         // a two-block limb (>= 2^32) has met=2, shifting the next limb by 64 bits
         assert_eq!(
-            belt_schnorr_t8_to_ubig(&[1u64 << 33, 1, 0, 0, 0, 0, 0, 0].map(Belt)),
+            belt_schnorr_t8_to_ubig(&[1u64 << 33, 1, 0, 0, 0, 0, 0, 0].map(Belt::new_const)),
             UBig::from(1u64 << 33) + (UBig::from(1u64) << 64)
         );
     }
@@ -956,7 +1010,13 @@ mod tests {
     #[test]
     fn test_verify_affine_identity_sum() -> Result<(), Box<dyn std::error::Error>> {
         let k = UBig::from(12_345u64);
-        let m = [Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)];
+        let m = [
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ];
         // sum = k*A_GEN + (-(k*A_GEN)) = identity.
         let res = verify_affine(&A_GEN, &m, &k, &k)?;
         assert!(!res);
@@ -965,18 +1025,18 @@ mod tests {
 
     fn ubig_to_t8(scalar: &UBig) -> [Belt; 8] {
         let radix = UBig::from(1u64 << 32);
-        let mut limbs = [Belt(0); 8];
+        let mut limbs = [Belt::new_const(0); 8];
         let mut x = scalar.clone();
         for limb in limbs.iter_mut() {
             let r = &x % &radix;
-            *limb = Belt(u64::try_from(&r).unwrap());
+            *limb = Belt::try_from(u64::try_from(&r).unwrap()).expect("32-bit limb is based");
             x /= &radix;
         }
         limbs
     }
 
     fn signed_belt(i: u64) -> Result<BeltSignature, JetErr> {
-        let m = [Belt(i); 5];
+        let m = [Belt::try_from(i).expect("based"); 5];
         let (chal, sig) = sign_affine(&[1], &m)?.expect("non-degenerate fixture");
         let arg = BeltSignature {
             pubkey: A_GEN,
@@ -999,14 +1059,14 @@ mod tests {
         // Each mutation preserves the set index. The last two also preserve
         // the low 256 bits of the reconstructed scalar but exceed g-order.
         let mutations: [fn(&mut BeltSignature); 8] = [
-            |a| a.pubkey.x.0[5].0 ^= 1,
-            |a| a.pubkey.y.0[5].0 ^= 1,
+            |a| a.pubkey.x.0[5] = Belt::try_from(a.pubkey.x.0[5].as_u64() ^ 1).expect("based"),
+            |a| a.pubkey.y.0[5] = Belt::try_from(a.pubkey.y.0[5].as_u64() ^ 1).expect("based"),
             |a| a.pubkey.inf = true,
-            |a| a.m[4].0 ^= 1,
-            |a| a.chal[7].0 ^= 1,
-            |a| a.sig[7].0 ^= 1,
-            |a| a.chal[7].0 |= 1 << 32,
-            |a| a.sig[7].0 |= 1 << 32,
+            |a| a.m[4] = Belt::try_from(a.m[4].as_u64() ^ 1).expect("based"),
+            |a| a.chal[7] = Belt::try_from(a.chal[7].as_u64() ^ 1).expect("based"),
+            |a| a.sig[7] = Belt::try_from(a.sig[7].as_u64() ^ 1).expect("based"),
+            |a| a.chal[7] = Belt::try_from(a.chal[7].as_u64() | (1 << 32)).expect("based"),
+            |a| a.sig[7] = Belt::try_from(a.sig[7].as_u64() | (1 << 32)).expect("based"),
         ];
         for mutate in mutations {
             let mut changed = valid;
@@ -1028,7 +1088,7 @@ mod tests {
             assert!(set.verify(&signed_belt(i as u64)?)?);
         }
         let mut bad = first;
-        bad.m[0] = Belt(99);
+        bad.m[0] = Belt::new_const(99);
         assert!(!set.verify(&bad)?);
         assert!(!set.contains(&bad));
         assert!(set.contains(&first));
@@ -1057,11 +1117,26 @@ mod tests {
         assert_jet(&mut ctx, jet, sample, YES);
 
         let mut invalid = arg;
-        invalid.sig = [Belt(0); 8];
+        invalid.sig = [Belt::new_const(0); 8];
         let invalid = belt_element(&mut ctx.stack, &invalid);
-        let mut malformed = arg;
-        malformed.sig[7] = Belt(PRIME);
-        let malformed = belt_element(&mut ctx.stack, &malformed);
+        let malformed_pk = arg.pubkey.to_noun(&mut ctx.stack);
+        let malformed_m = arg.m.to_noun(&mut ctx.stack);
+        let malformed_chal = arg.chal.to_noun(&mut ctx.stack);
+        let bad_sig_limbs = [
+            arg.sig[0].to_noun(&mut ctx.stack),
+            arg.sig[1].to_noun(&mut ctx.stack),
+            arg.sig[2].to_noun(&mut ctx.stack),
+            arg.sig[3].to_noun(&mut ctx.stack),
+            arg.sig[4].to_noun(&mut ctx.stack),
+            arg.sig[5].to_noun(&mut ctx.stack),
+            arg.sig[6].to_noun(&mut ctx.stack),
+            Atom::new(&mut ctx.stack, PRIME).as_noun(),
+        ];
+        let malformed_sig = T(&mut ctx.stack, &bad_sig_limbs);
+        let malformed = T(
+            &mut ctx.stack,
+            &[malformed_pk, malformed_m, malformed_chal, malformed_sig],
+        );
         // With both scalars 1, the last addition has equal x and
         // non-opposite, unequal y, so f6-div must fail if reached.
         let mut error = arg;
@@ -1089,7 +1164,7 @@ mod tests {
         let valid = (0..16).map(signed_belt).collect::<Result<Vec<_>, _>>()?;
         let mut modified = valid.clone();
         for arg in &mut modified {
-            arg.m[4].0 ^= 1;
+            arg.m[4] = Belt::try_from(arg.m[4].as_u64() ^ 1).expect("based");
         }
         for arg in &valid {
             assert!(verify_belt_signature(arg)?);
@@ -1137,24 +1212,30 @@ mod tests {
         )?;
         let pubkey = CheetahPoint {
             x: F6lt([
-                Belt(2754611494552410273),
-                Belt(8599518745794843693),
-                Belt(10526511002404673680),
-                Belt(4830863958577994148),
-                Belt(375185138577093320),
-                Belt(12938930721685970739),
+                Belt::new_const(2754611494552410273),
+                Belt::new_const(8599518745794843693),
+                Belt::new_const(10526511002404673680),
+                Belt::new_const(4830863958577994148),
+                Belt::new_const(375185138577093320),
+                Belt::new_const(12938930721685970739),
             ]),
             y: F6lt([
-                Belt(3062714866612034253),
-                Belt(15671931273416742386),
-                Belt(4071440668668521568),
-                Belt(7738250649524482367),
-                Belt(5259065445844042557),
-                Belt(8456011930642078370),
+                Belt::new_const(3062714866612034253),
+                Belt::new_const(15671931273416742386),
+                Belt::new_const(4071440668668521568),
+                Belt::new_const(7738250649524482367),
+                Belt::new_const(5259065445844042557),
+                Belt::new_const(8456011930642078370),
             ]),
             inf: false,
         };
-        let m = [Belt(8), Belt(9), Belt(10), Belt(11), Belt(12)];
+        let m = [
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+        ];
 
         let chal_t8 = ubig_to_t8(&chal);
         let sig_t8 = ubig_to_t8(&sig);
@@ -1178,7 +1259,7 @@ mod tests {
 
         // corrupt the challenge -> the whole batch fails.
         let mut bad_chal_t8 = chal_t8;
-        bad_chal_t8[0] = Belt(bad_chal_t8[0].0 ^ 1);
+        bad_chal_t8[0] = Belt::try_from(bad_chal_t8[0].as_u64() ^ 1).expect("based");
         let bad_chal_n = bad_chal_t8.to_noun(&mut context.stack);
         let bad_elem = T(&mut context.stack, &[pk_n, m_n, bad_chal_n, sig_n]);
         let bad_sample = T(&mut context.stack, &[elem, bad_elem, D(0)]);
@@ -1214,25 +1295,43 @@ mod tests {
         vec![
             (
                 UBig::from(1u32),
-                [Belt(0); 5],
+                [Belt::new_const(0); 5],
                 hex("4a2511e6552729502867c400116d40bc6c59b7e77eac956f7e521ad983220c32"),
                 hex("4395849073d2f7e838f74abd41661f7ab09ef5f6356ffe27b3266e24f8b96ce6"),
             ),
             (
                 UBig::from(8u32),
-                [Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)],
+                [
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ],
                 hex("30fa095225112a75f24c26afd1d32c6bd655eab4272d5a9b83f973c45b41193"),
                 hex("77fc1604219900af3330a21dd388a638f7880ad498ef6e3dd4421aeeb994ee4"),
             ),
             (
                 &*G_ORDER - UBig::from(1u32),
-                [Belt(8), Belt(9), Belt(10), Belt(11), Belt(12)],
+                [
+                    Belt::new_const(8),
+                    Belt::new_const(9),
+                    Belt::new_const(10),
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                ],
                 hex("3d177aeef7321eba9896b14417b1ed17ea0280e2c82fc0f719be77399be336f9"),
                 hex("31d5dee5feb4ca7df85051d7f56b2a121bf8097c2bc668804d246fea50656402"),
             ),
             (
                 hex("123456789abcdef0fedcba9876543210abcdef12"),
-                [Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)],
+                [
+                    Belt::new_const(100),
+                    Belt::new_const(200),
+                    Belt::new_const(300),
+                    Belt::new_const(400),
+                    Belt::new_const(500),
+                ],
                 hex("9eb985344b4baebed3b6bd3ef8c0b3e5036c36b34dc9e1c4d49b769b074585"),
                 hex("5cbee97145fab06e427a971e0190f7d83ac4dab6af4aad8b687d8eea03a40771"),
             ),
@@ -1269,11 +1368,11 @@ mod tests {
         for (i, sk) in scalars.iter().enumerate() {
             let limbs = ubig_to_rep5_limbs(sk);
             let m = [
-                Belt(i as u64),
-                Belt(i as u64 + 7),
-                Belt(0xffff_ffff_0000_0000 - i as u64),
-                Belt(42),
-                Belt(i as u64 * 1000),
+                Belt::try_from(i as u64).expect("based"),
+                Belt::try_from(i as u64 + 7).expect("based"),
+                Belt::try_from(0xffff_ffff_0000_0000 - i as u64).expect("based"),
+                Belt::new_const(42),
+                Belt::try_from(i as u64 * 1000).expect("based"),
             ];
             let (chal, sig) = sign_affine(&limbs, &m)?.expect("non-degenerate");
             let pubkey = ch_scal_big(sk, &A_GEN)?;
@@ -1288,7 +1387,13 @@ mod tests {
     //  Guards the Hoon `?>`/`?<` arms surface as `None` (the jet Punts to Hoon).
     #[test]
     fn test_sign_affine_punts_on_guard_violations() -> Result<(), JetErr> {
-        let m = [Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)];
+        let m = [
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ];
         // a limb >= 2^32 is rejected by `?> (levy ... (lth n (bex 32)))`
         assert!(sign_affine(&[1u64 << 32], &m)?.is_none());
         assert!(sign_affine(&[5, 1u64 << 33, 7], &m)?.is_none());
@@ -1309,7 +1414,13 @@ mod tests {
         let mut context = init_context();
         // sk = 8 -> sk-list ~[8]; m = [1 2 3 4 5]
         let sk_list = T(&mut context.stack, &[D(8), D(0)]);
-        let m = [Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)];
+        let m = [
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ];
         let m_noun = m.to_noun(&mut context.stack);
         let sample = T(&mut context.stack, &[sk_list, m_noun]);
 
@@ -1341,7 +1452,7 @@ mod tests {
             Err(JetErr::Punt)
         ));
 
-        let m_noun = [Belt(0); 5].to_noun(&mut context.stack);
+        let m_noun = [Belt::new_const(0); 5].to_noun(&mut context.stack);
         let sign_sam = T(&mut context.stack, &[improper, m_noun]);
         let sign_subj = T(&mut context.stack, &[D(0), sign_sam, D(0)]);
         assert!(matches!(
@@ -1365,7 +1476,12 @@ mod tests {
                 _
             )))
         ));
-        let verify_res = verify_affine(&pk, &[Belt(0); 5], &UBig::from(1u32), &UBig::from(1u32));
+        let verify_res = verify_affine(
+            &pk,
+            &[Belt::new_const(0); 5],
+            &UBig::from(1u32),
+            &UBig::from(1u32),
+        );
         assert!(matches!(
             verify_res,
             Err(JetErr::Fail(nockvm::interpreter::Error::Deterministic(

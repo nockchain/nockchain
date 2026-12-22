@@ -56,9 +56,11 @@ impl StarkCalc {
         let init_domain_len =
             usize::try_from(init_domain_len_u64).map_err(|_| FieldError::OrderedRootError)?;
 
-        let omega = Belt(init_domain_len_u64).ordered_root()?;
+        let omega = Belt::try_from(init_domain_len_u64)
+            .map_err(|_| FieldError::OrderedRootError)?
+            .ordered_root()?;
         let fri = FriParams {
-            generator: Belt(GENERATOR),
+            generator: Belt::new_const(GENERATOR),
             omega,
             init_domain_len,
             expand_factor,

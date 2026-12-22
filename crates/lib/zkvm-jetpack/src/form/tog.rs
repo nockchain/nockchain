@@ -8,7 +8,6 @@ use nockchain_math::tip5::{DIGEST_LENGTH, RATE, STATE_SIZE};
 use nockvm::jets::util::BAIL_EXIT;
 use nockvm::jets::JetErr;
 
-use crate::based;
 use crate::form::felt::Felt;
 use crate::form::proof::{Proof, ProofData};
 
@@ -29,13 +28,13 @@ fn hash_u64(value: u64) -> [u64; DIGEST_LENGTH] {
 }
 
 fn belts_to_u64s(values: &[Belt]) -> Vec<u64> {
-    values.iter().map(|value| value.0).collect()
+    values.iter().map(|value| value.as_u64()).collect()
 }
 
 fn felt_to_u64s(values: &[Felt]) -> Vec<u64> {
     values
         .iter()
-        .flat_map(|value| value.0.map(|belt| belt.0))
+        .flat_map(|value| value.as_belts().map(Belt::as_u64))
         .collect()
 }
 
@@ -108,15 +107,15 @@ fn proof_data_is_based(data: &ProofData) -> bool {
                 && fpoly
                     .as_slice()
                     .iter()
-                    .all(|f| f.0.iter().all(|b| based_check(b.0)))
+                    .all(|f| f.as_belts().iter().all(|b| based_check(b.as_u64())))
         }
         ProofData::Terms(bpoly) | ProofData::Poly(bpoly) => {
             u32::try_from(bpoly.0.len()).is_ok()
-                && bpoly.as_slice().iter().all(|b| based_check(b.0))
+                && bpoly.as_slice().iter().all(|b| based_check(b.as_u64()))
         }
         ProofData::MPathBf(pp) => {
             u32::try_from(pp.leaf.0.len()).is_ok()
-                && pp.leaf.as_slice().iter().all(|b| based_check(b.0))
+                && pp.leaf.as_slice().iter().all(|b| based_check(b.as_u64()))
                 && pp.path.iter().all(|h| h.iter().copied().all(based_check))
                 && pp
                     .path
@@ -135,7 +134,7 @@ fn proof_data_is_based(data: &ProofData) -> bool {
                     .leaf
                     .as_slice()
                     .iter()
-                    .all(|f| f.0.iter().all(|b| based_check(b.0)))
+                    .all(|f| f.as_belts().iter().all(|b| based_check(b.as_u64())))
                 && pp.path.iter().all(|h| h.iter().copied().all(based_check))
                 && pp
                     .path
@@ -217,7 +216,7 @@ fn term_to_belt<const N: usize>(bytes: &[u8; N]) -> u64 {
     for byte in bytes.iter().rev() {
         val = (val << u8::BITS) | u64::from(*byte);
     }
-    based!(val);
+    assert!(based_check(val), "term exceeds PRIME");
     val
 }
 
@@ -430,10 +429,12 @@ pub fn belts(tog: &mut Tog, n: u32) -> Vec<Belt> {
     let r = n % (RATE as u32);
     let mut output: Vec<Belt> = Vec::with_capacity(n as usize);
     for _ in 0..q {
-        let belts = squeeze(&mut tog.sponge).map(Belt);
+        let belts = squeeze(&mut tog.sponge)
+            .map(|w| Belt::try_from(w).expect("tip5 squeeze output must be based"));
         output.extend_from_slice(&belts[..]);
     }
-    let belts = squeeze(&mut tog.sponge).map(Belt);
+    let belts = squeeze(&mut tog.sponge)
+        .map(|w| Belt::try_from(w).expect("tip5 squeeze output must be based"));
     output.extend_from_slice(&belts[..r as usize]);
     output
 }
@@ -443,7 +444,7 @@ pub fn felts(tog: &mut Tog, n: u32) -> Vec<Felt> {
     belts
         .as_slice()
         .chunks(3)
-        .map(|chunk| Felt([chunk[0], chunk[1], chunk[2]]))
+        .map(|chunk| Felt::new([chunk[0], chunk[1], chunk[2]]))
         .collect()
 }
 

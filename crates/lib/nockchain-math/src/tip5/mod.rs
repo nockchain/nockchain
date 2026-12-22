@@ -103,7 +103,6 @@ fn permute_rounds(sponge: &mut [u64; STATE_SIZE], rounds: usize) {
 
 #[inline(always)]
 fn sbox_montiply(a: u64, b: u64) -> u64 {
-    crate::based!(a, b);
     let product = u128::from(a) * u128::from(b);
     let lo = product as u64;
     let hi = (product >> 64) as u64;

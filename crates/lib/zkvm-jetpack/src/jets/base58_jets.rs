@@ -1,7 +1,7 @@
 use ibig::ops::DivRem;
 use ibig::UBig;
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, Noun, NounSpace, D, T};
 
@@ -10,7 +10,7 @@ const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghij
 pub fn en_base58_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
     let space = context.stack.noun_space();
     let sam = slot(subject, 6, &space)?;
-    let dat = sam.in_space(&space).as_atom()?;
+    let dat = sam.in_space(&space).as_atom().map_err(|_| JetErr::Punt)?;
 
     if dat.as_u64().map(|n| n == 0).unwrap_or(false) {
         return Ok(D(0));
@@ -22,7 +22,7 @@ pub fn en_base58_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetEr
     let mut chars = Vec::new();
     while num > UBig::from(0u32) {
         let (quotient, remainder) = num.div_rem(&base);
-        let idx = usize::try_from(&remainder).map_err(|_| BAIL_FAIL)?;
+        let idx = usize::try_from(&remainder).map_err(|_| JetErr::Punt)?;
         chars.push(BASE58_ALPHABET[idx]);
         num = quotient;
     }
@@ -60,9 +60,19 @@ fn tape_to_vec(noun: Noun, space: &NounSpace) -> Result<Vec<u8>, JetErr> {
     let mut current = noun;
 
     while let Ok(cell) = current.in_space(space).as_cell() {
-        let c = cell.head().as_atom()?.as_u64()? as u8;
+        let word = cell
+            .head()
+            .as_atom()
+            .map_err(|_| JetErr::Punt)?
+            .as_u64()
+            .map_err(|_| JetErr::Punt)?;
+        let c = u8::try_from(word).map_err(|_| JetErr::Punt)?;
         result.push(c);
         current = cell.tail().noun();
+    }
+
+    if !unsafe { current.raw_equals(&D(0)) } {
+        return Err(JetErr::Punt);
     }
 
     Ok(result)
@@ -76,7 +86,7 @@ fn base58_char_value(c: u8) -> Result<u32, JetErr> {
         b'P'..=b'Z' => Ok((c - b'P' + 22) as u32),
         b'a'..=b'k' => Ok((c - b'a' + 33) as u32),
         b'm'..=b'z' => Ok((c - b'm' + 44) as u32),
-        _ => Err(BAIL_FAIL),
+        _ => Err(JetErr::Punt),
     }
 }
 
@@ -145,5 +155,21 @@ mod tests {
                 .as_u64()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn de_base58_punts_on_truncating_char_improper_tail_and_invalid_alphabet() {
+        let mut context = init_context();
+        let widened_one = T(&mut context.stack, &[D(256 + u64::from(b'1')), D(0)]);
+        let improper_tail = T(&mut context.stack, &[D(u64::from(b'1')), D(1)]);
+        let bad_char = T(&mut context.stack, &[D(u64::from(b'0')), D(0)]);
+
+        for bad in [widened_one, improper_tail, bad_char] {
+            let subj = T(&mut context.stack, &[D(0), bad, D(0)]);
+            assert!(matches!(
+                de_base58_jet(&mut context, subj),
+                Err(JetErr::Punt)
+            ));
+        }
     }
 }

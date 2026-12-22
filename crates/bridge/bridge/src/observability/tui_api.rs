@@ -1474,20 +1474,20 @@ mod tests {
         WithdrawalTuiRow {
             id: WithdrawalId {
                 as_of: crate::shared::types::Tip5Hash([
-                    Belt(11),
-                    Belt(12),
-                    Belt(13),
-                    Belt(14),
-                    Belt(15),
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                    Belt::new_const(13),
+                    Belt::new_const(14),
+                    Belt::new_const(15),
                 ]),
                 base_event_id: crate::shared::types::BaseEventId(vec![0xaa; 32]),
             },
             recipient: Some(crate::shared::types::Tip5Hash([
-                Belt(21),
-                Belt(22),
-                Belt(23),
-                Belt(24),
-                Belt(25),
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25),
             ])),
             amount: Some(42),
             base_batch_end: Some(100),
@@ -1506,8 +1506,20 @@ mod tests {
     #[test]
     fn withdrawal_queue_snapshot_rows_are_passive_without_sequencer_status() {
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let row = sample_withdrawal_tui_row(3);
         let snapshot_row = withdrawal_tui_row_to_snapshot_row(&row, 0, &node_pkhs, None);
@@ -1521,8 +1533,20 @@ mod tests {
     #[test]
     fn withdrawal_frontier_snapshot_row_uses_sequencer_handoff_status() {
         let node_pkhs = vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         ];
         let row = sample_withdrawal_tui_row(3);
         let handoff = WithdrawalSnapshotHandoff {

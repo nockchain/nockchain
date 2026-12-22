@@ -203,16 +203,17 @@ impl AtomBytes {
     pub fn to_belt_digits(&self) -> Vec<Belt> {
         let mut remaining = UBig::from_le_bytes(&self.0);
         if remaining == UBig::from(0u8) {
-            return vec![Belt(0)];
+            return vec![Belt::new_const(0)];
         }
 
         let prime = UBig::from(PRIME);
         let mut digits = Vec::new();
         while remaining != UBig::from(0u8) {
             let rem = &remaining % &prime;
-            digits.push(Belt(
-                u64::try_from(rem).expect("base-prime digit should fit into u64"),
-            ));
+            digits.push(
+                Belt::try_from(u64::try_from(rem).expect("base-prime digit should fit into u64"))
+                    .expect("remainder mod PRIME is based"),
+            );
             remaining /= &prime;
         }
         digits
@@ -369,7 +370,7 @@ impl SchnorrSecretKey {
         let mut result = BigUint::from(0u8);
         let mut power = BigUint::from(1u8);
         for belt in &self.0 {
-            result += BigUint::from(belt.0) * &power;
+            result += BigUint::from(belt.as_u64()) * &power;
             power *= &radix;
         }
         result
@@ -1027,7 +1028,7 @@ pub struct GrpcCallData {
 pub type NounDigest = Tip5Hash;
 
 pub fn zero_tip5_hash() -> Tip5Hash {
-    Tip5Hash([Belt(0); 5])
+    Tip5Hash([Belt::new_const(0); 5])
 }
 
 #[derive(Debug, Clone, NounEncode, NounDecode)]
@@ -1176,7 +1177,7 @@ fn decode_belt_array<const N: usize>(
     noun: &Noun,
     space: &NounSpace,
 ) -> Result<[Belt; N], noun_serde::NounDecodeError> {
-    let mut result = [Belt(0); N];
+    let mut result = [Belt::new_const(0); N];
     let mut current = *noun;
     for (idx, item) in result.iter_mut().enumerate() {
         if idx == N - 1 {
@@ -1218,7 +1219,13 @@ mod tests {
 
     fn sample_base_block_commit_ack() -> BaseBlockCommitAck {
         BaseBlockCommitAck {
-            blocks_hash: Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
             first_height: 100,
             last_height: 199,
         }
@@ -1226,17 +1233,35 @@ mod tests {
 
     fn sample_pending_base_block_commit() -> PendingBaseBlockCommit {
         PendingBaseBlockCommit {
-            blocks_hash: Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
             first_height: 100,
             last_height: 199,
             withdrawals: vec![NockWithdrawalRequestKernelData {
                 base_event_id: BaseEventId(
                     (0..32).map(|offset| 0x44_u8.wrapping_add(offset)).collect(),
                 ),
-                recipient: Tip5Hash([Belt(51), Belt(52), Belt(53), Belt(54), Belt(55)]),
+                recipient: Tip5Hash([
+                    Belt::new_const(51),
+                    Belt::new_const(52),
+                    Belt::new_const(53),
+                    Belt::new_const(54),
+                    Belt::new_const(55),
+                ]),
                 amount: 123,
                 base_batch_end: 199,
-                as_of: Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+                as_of: Tip5Hash([
+                    Belt::new_const(41),
+                    Belt::new_const(42),
+                    Belt::new_const(43),
+                    Belt::new_const(44),
+                    Belt::new_const(45),
+                ]),
             }],
         }
     }
@@ -1254,18 +1279,24 @@ mod tests {
         assert_eq!(
             atom.to_belt_digits(),
             vec![
-                Belt(578_437_696_156_539_417),
-                Belt(10_923_933_468_832_943_055),
-                Belt(14_755_409_445_788_166_057),
-                Belt(2_314_601_845_482_878_064),
+                Belt::new_const(578_437_696_156_539_417),
+                Belt::new_const(10_923_933_468_832_943_055),
+                Belt::new_const(14_755_409_445_788_166_057),
+                Belt::new_const(2_314_601_845_482_878_064),
             ]
         );
     }
 
     #[test]
     fn atom_bytes_to_belt_digits_keeps_zero_as_single_digit() {
-        assert_eq!(AtomBytes(Vec::new()).to_belt_digits(), vec![Belt(0)]);
-        assert_eq!(AtomBytes(vec![0, 0, 0]).to_belt_digits(), vec![Belt(0)]);
+        assert_eq!(
+            AtomBytes(Vec::new()).to_belt_digits(),
+            vec![Belt::new_const(0)]
+        );
+        assert_eq!(
+            AtomBytes(vec![0, 0, 0]).to_belt_digits(),
+            vec![Belt::new_const(0)]
+        );
     }
 
     #[test]
@@ -1284,7 +1315,13 @@ mod tests {
     #[test]
     fn withdrawal_id_roundtrip_preserves_trailing_zero_base_event_id() {
         let id = WithdrawalId {
-            as_of: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            as_of: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             base_event_id: sample_base_event_id_ending_in_zero(0x71),
         };
         let mut allocator: NounSlab<NockJammer> = NounSlab::new();
@@ -1311,9 +1348,10 @@ mod tests {
         use noun_serde::NounEncode;
 
         let page = Page {
-            digest: NockHash([Belt(0); 5]),
+            version: nockchain_types::tx_engine::common::PageVersion::V1,
+            digest: NockHash([Belt::new_const(0); 5]),
             pow: None,
-            parent: NockHash([Belt(0); 5]),
+            parent: NockHash([Belt::new_const(0); 5]),
             tx_ids: vec![],
             coinbase: CoinbaseSplit::V0(vec![]),
             timestamp: 0,
@@ -1332,7 +1370,13 @@ mod tests {
 
     fn sample_withdrawal_id() -> WithdrawalId {
         WithdrawalId {
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
             base_event_id: BaseEventId(
                 (0..32).map(|offset| 0xfa_u8.wrapping_add(offset)).collect(),
             ),
@@ -1342,12 +1386,36 @@ mod tests {
     fn sample_selected_inputs() -> Vec<Name> {
         vec![
             Name::new(
-                Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
-                Tip5Hash([Belt(201), Belt(202), Belt(203), Belt(204), Belt(205)]),
+                Tip5Hash([
+                    Belt::new_const(101),
+                    Belt::new_const(102),
+                    Belt::new_const(103),
+                    Belt::new_const(104),
+                    Belt::new_const(105),
+                ]),
+                Tip5Hash([
+                    Belt::new_const(201),
+                    Belt::new_const(202),
+                    Belt::new_const(203),
+                    Belt::new_const(204),
+                    Belt::new_const(205),
+                ]),
             ),
             Name::new(
-                Tip5Hash([Belt(111), Belt(112), Belt(113), Belt(114), Belt(115)]),
-                Tip5Hash([Belt(211), Belt(212), Belt(213), Belt(214), Belt(215)]),
+                Tip5Hash([
+                    Belt::new_const(111),
+                    Belt::new_const(112),
+                    Belt::new_const(113),
+                    Belt::new_const(114),
+                    Belt::new_const(115),
+                ]),
+                Tip5Hash([
+                    Belt::new_const(211),
+                    Belt::new_const(212),
+                    Belt::new_const(213),
+                    Belt::new_const(214),
+                    Belt::new_const(215),
+                ]),
             ),
         ]
     }
@@ -1361,11 +1429,11 @@ mod tests {
                     nockchain_types::v1::NoteDataEntry::lock(
                         nockchain_types::v1::Lock::SpendCondition(
                             nockchain_types::v1::SpendCondition::simple_pkh(Tip5Hash([
-                                Belt(501 + idx as u64),
-                                Belt(502 + idx as u64),
-                                Belt(503 + idx as u64),
-                                Belt(504 + idx as u64),
-                                Belt(505 + idx as u64),
+                                Belt::try_from(501 + idx as u64).expect("based"),
+                                Belt::try_from(502 + idx as u64).expect("based"),
+                                Belt::try_from(503 + idx as u64).expect("based"),
+                                Belt::try_from(504 + idx as u64).expect("based"),
+                                Belt::try_from(505 + idx as u64).expect("based"),
                             ])),
                         ),
                     ),
@@ -1373,7 +1441,9 @@ mod tests {
                 SelectedWithdrawalNoteData {
                     name: name.clone(),
                     note: nockchain_types::v1::Note::V1(nockchain_types::v1::NoteV1::new(
-                        nockchain_types::tx_engine::common::BlockHeight(Belt(700 + idx as u64)),
+                        nockchain_types::tx_engine::common::BlockHeight(
+                            Belt::try_from(700 + idx as u64).expect("based"),
+                        ),
                         name,
                         note_data,
                         nockchain_types::tx_engine::common::Nicks(42 + idx),
@@ -1402,14 +1472,26 @@ mod tests {
     fn sample_create_withdrawal_tx_data() -> CreateWithdrawalTxData {
         CreateWithdrawalTxData {
             id: sample_withdrawal_id(),
-            recipient: Tip5Hash([Belt(301), Belt(302), Belt(303), Belt(304), Belt(305)]),
+            recipient: Tip5Hash([
+                Belt::new_const(301),
+                Belt::new_const(302),
+                Belt::new_const(303),
+                Belt::new_const(304),
+                Belt::new_const(305),
+            ]),
             amount: 123_456,
             burned_amount: 124_443,
             base_batch_end: 77,
             epoch: 3,
             snapshot: WithdrawalSnapshot {
                 height: 99,
-                block_id: Tip5Hash([Belt(401), Belt(402), Belt(403), Belt(404), Belt(405)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(401),
+                    Belt::new_const(402),
+                    Belt::new_const(403),
+                    Belt::new_const(404),
+                    Belt::new_const(405),
+                ]),
             },
             fee: 987,
             selected_notes: sample_selected_notes(),
@@ -1424,14 +1506,26 @@ mod tests {
         let transaction = sample_withdrawal_transaction();
         WithdrawalProposalData {
             id: sample_withdrawal_id(),
-            recipient: Tip5Hash([Belt(301), Belt(302), Belt(303), Belt(304), Belt(305)]),
+            recipient: Tip5Hash([
+                Belt::new_const(301),
+                Belt::new_const(302),
+                Belt::new_const(303),
+                Belt::new_const(304),
+                Belt::new_const(305),
+            ]),
             amount: 123_456,
             burned_amount: 124_443,
             base_batch_end: 77,
             epoch: 3,
             snapshot: WithdrawalSnapshot {
                 height: 99,
-                block_id: Tip5Hash([Belt(401), Belt(402), Belt(403), Belt(404), Belt(405)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(401),
+                    Belt::new_const(402),
+                    Belt::new_const(403),
+                    Belt::new_const(404),
+                    Belt::new_const(405),
+                ]),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -1476,10 +1570,23 @@ mod tests {
 
         let mut allocator: NounSlab<NockJammer> = NounSlab::new();
 
-        let digest = NockHash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
-        let parent = NockHash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]);
+        let digest = NockHash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
+        let parent = NockHash([
+            Belt::new_const(10),
+            Belt::new_const(20),
+            Belt::new_const(30),
+            Belt::new_const(40),
+            Belt::new_const(50),
+        ]);
 
         let page = Page {
+            version: nockchain_types::tx_engine::common::PageVersion::V1,
             digest,
             pow: None,
             parent,
@@ -1738,11 +1845,11 @@ mod tests {
 
         let last = StopLastBlocks {
             base: StopTipBase {
-                base_hash: Tip5Hash([Belt(1); 5]),
+                base_hash: Tip5Hash([Belt::new_const(1); 5]),
                 height: 123,
             },
             nock: StopTipNock {
-                nock_hash: Tip5Hash([Belt(2); 5]),
+                nock_hash: Tip5Hash([Belt::new_const(2); 5]),
                 height: 456,
             },
         };
@@ -1880,11 +1987,11 @@ mod tests {
                     0,
                     BridgeCauseVariant::Stop(StopLastBlocks {
                         base: StopTipBase {
-                            base_hash: Tip5Hash([Belt(1); 5]),
+                            base_hash: Tip5Hash([Belt::new_const(1); 5]),
                             height: 123,
                         },
                         nock: StopTipNock {
-                            nock_hash: Tip5Hash([Belt(2); 5]),
+                            nock_hash: Tip5Hash([Belt::new_const(2); 5]),
                             height: 456,
                         },
                     }),
@@ -1953,19 +2060,19 @@ mod tests {
 
         let req1 = NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id_ending_in_zero(0xde),
-            recipient: Tip5Hash([Belt(1); 5]),
+            recipient: Tip5Hash([Belt::new_const(1); 5]),
             amount: 1000,
             base_batch_end: 42,
-            as_of: Tip5Hash([Belt(2); 5]),
+            as_of: Tip5Hash([Belt::new_const(2); 5]),
         };
         let req2 = NockWithdrawalRequestKernelData {
             base_event_id: crate::shared::types::BaseEventId(
                 (0..32).map(|offset| 0xbe_u8.wrapping_add(offset)).collect(),
             ),
-            recipient: Tip5Hash([Belt(3); 5]),
+            recipient: Tip5Hash([Belt::new_const(3); 5]),
             amount: 2000,
             base_batch_end: 43,
-            as_of: Tip5Hash([Belt(4); 5]),
+            as_of: Tip5Hash([Belt::new_const(4); 5]),
         };
         let requests = vec![req1.clone(), req2.clone()];
 
@@ -2092,20 +2199,26 @@ mod tests {
         let mut allocator: NounSlab<NockJammer> = NounSlab::new();
 
         let req1 = NockDepositRequestKernelData {
-            tx_id: Tip5Hash([Belt(1); 5]),
-            name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(3); 5])),
+            tx_id: Tip5Hash([Belt::new_const(1); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(2); 5]),
+                Tip5Hash([Belt::new_const(3); 5]),
+            ),
             recipient: EthAddress([0xde; 20]),
             amount: 1000,
             block_height: 42,
-            as_of: Tip5Hash([Belt(4); 5]),
+            as_of: Tip5Hash([Belt::new_const(4); 5]),
         };
         let req2 = NockDepositRequestKernelData {
-            tx_id: Tip5Hash([Belt(5); 5]),
-            name: Name::new(Tip5Hash([Belt(6); 5]), Tip5Hash([Belt(7); 5])),
+            tx_id: Tip5Hash([Belt::new_const(5); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(6); 5]),
+                Tip5Hash([Belt::new_const(7); 5]),
+            ),
             recipient: EthAddress([0xad; 20]),
             amount: 2000,
             block_height: 43,
-            as_of: Tip5Hash([Belt(8); 5]),
+            as_of: Tip5Hash([Belt::new_const(8); 5]),
         };
         let requests = vec![req1.clone(), req2.clone()];
 
@@ -2181,11 +2294,11 @@ mod tests {
 
         let last = StopLastBlocks {
             base: StopTipBase {
-                base_hash: Tip5Hash([Belt(1); 5]),
+                base_hash: Tip5Hash([Belt::new_const(1); 5]),
                 height: 123,
             },
             nock: StopTipNock {
-                nock_hash: Tip5Hash([Belt(2); 5]),
+                nock_hash: Tip5Hash([Belt::new_const(2); 5]),
                 height: 456,
             },
         };
@@ -2335,12 +2448,15 @@ mod tests {
         let mut requests = Vec::new();
         for i in 0..10u64 {
             requests.push(NockDepositRequestKernelData {
-                tx_id: Tip5Hash([Belt(i + 1); 5]),
-                name: Name::new(Tip5Hash([Belt(i + 2); 5]), Tip5Hash([Belt(i + 3); 5])),
+                tx_id: Tip5Hash([Belt::try_from(i + 1).expect("based"); 5]),
+                name: Name::new(
+                    Tip5Hash([Belt::try_from(i + 2).expect("based"); 5]),
+                    Tip5Hash([Belt::try_from(i + 3).expect("based"); 5]),
+                ),
                 recipient: EthAddress([(i + 1) as u8; 20]),
                 amount: 1_000 + i,
                 block_height: 100 + i,
-                as_of: Tip5Hash([Belt(i + 4); 5]),
+                as_of: Tip5Hash([Belt::try_from(i + 4).expect("based"); 5]),
             });
         }
 
@@ -2396,15 +2512,39 @@ mod tests {
         info!("Testing NockDepositRequestData with nockchain-native hashes");
 
         let req = NockDepositRequestData {
-            tx_id: Tip5Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
+            tx_id: Tip5Hash([
+                Belt::new_const(100),
+                Belt::new_const(200),
+                Belt::new_const(300),
+                Belt::new_const(400),
+                Belt::new_const(500),
+            ]),
             name: Name::new(
-                Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-                Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+                Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
+                Tip5Hash([
+                    Belt::new_const(6),
+                    Belt::new_const(7),
+                    Belt::new_const(8),
+                    Belt::new_const(9),
+                    Belt::new_const(10),
+                ]),
             ),
             recipient: EthAddress([0xaa; 20]),
             amount: 1000,
             block_height: 42,
-            as_of: Tip5Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
+            as_of: Tip5Hash([
+                Belt::new_const(10),
+                Belt::new_const(20),
+                Belt::new_const(30),
+                Belt::new_const(40),
+                Belt::new_const(50),
+            ]),
             nonce: 1,
         };
 
@@ -2430,10 +2570,10 @@ mod tests {
         );
         assert_eq!(as_of_limbs.len(), 5, "as_of should encode to 5 limbs");
 
-        let reconstructed_tx_id = Tip5Hash::from_limbs(&tx_id_limbs);
-        let reconstructed_name_first = Tip5Hash::from_limbs(&name_first_limbs);
-        let reconstructed_name_last = Tip5Hash::from_limbs(&name_last_limbs);
-        let reconstructed_as_of = Tip5Hash::from_limbs(&as_of_limbs);
+        let reconstructed_tx_id = Tip5Hash::try_from_limbs(&tx_id_limbs).expect("based");
+        let reconstructed_name_first = Tip5Hash::try_from_limbs(&name_first_limbs).expect("based");
+        let reconstructed_name_last = Tip5Hash::try_from_limbs(&name_last_limbs).expect("based");
+        let reconstructed_as_of = Tip5Hash::try_from_limbs(&as_of_limbs).expect("based");
 
         assert_eq!(reconstructed_tx_id, req.tx_id, "tx_id should roundtrip");
         assert_eq!(
@@ -2457,10 +2597,28 @@ mod tests {
         info!("Testing DepositId serialization roundtrip");
 
         let original = DepositId {
-            as_of: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            as_of: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             name: Name::new(
-                Tip5Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
-                Tip5Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
+                Tip5Hash([
+                    Belt::new_const(10),
+                    Belt::new_const(20),
+                    Belt::new_const(30),
+                    Belt::new_const(40),
+                    Belt::new_const(50),
+                ]),
+                Tip5Hash([
+                    Belt::new_const(100),
+                    Belt::new_const(200),
+                    Belt::new_const(300),
+                    Belt::new_const(400),
+                    Belt::new_const(500),
+                ]),
             ),
         };
 
@@ -2490,12 +2648,15 @@ mod tests {
         info!("Testing DepositId construction from NockDepositRequestData");
 
         let request = NockDepositRequestData {
-            tx_id: Tip5Hash([Belt(1); 5]),
-            name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(3); 5])),
+            tx_id: Tip5Hash([Belt::new_const(1); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(2); 5]),
+                Tip5Hash([Belt::new_const(3); 5]),
+            ),
             recipient: EthAddress([0xaa; 20]),
             amount: 1000,
             block_height: 42,
-            as_of: Tip5Hash([Belt(4); 5]),
+            as_of: Tip5Hash([Belt::new_const(4); 5]),
             nonce: 1,
         };
 
@@ -2519,18 +2680,27 @@ mod tests {
         info!("Testing DepositId hash uniqueness");
 
         let id1 = DepositId {
-            as_of: Tip5Hash([Belt(1); 5]),
-            name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(3); 5])),
+            as_of: Tip5Hash([Belt::new_const(1); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(2); 5]),
+                Tip5Hash([Belt::new_const(3); 5]),
+            ),
         };
 
         let id2 = DepositId {
-            as_of: Tip5Hash([Belt(1); 5]),
-            name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(4); 5])), // Different last
+            as_of: Tip5Hash([Belt::new_const(1); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(2); 5]),
+                Tip5Hash([Belt::new_const(4); 5]),
+            ), // Different last
         };
 
         let id3 = DepositId {
-            as_of: Tip5Hash([Belt(2); 5]), // Different as_of
-            name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(3); 5])),
+            as_of: Tip5Hash([Belt::new_const(2); 5]), // Different as_of
+            name: Name::new(
+                Tip5Hash([Belt::new_const(2); 5]),
+                Tip5Hash([Belt::new_const(3); 5]),
+            ),
         };
 
         let mut set = HashSet::new();
@@ -2561,11 +2731,11 @@ mod tests {
             eth_pubkey: AtomBytes(vec![0x01, 0x02]),
             // Use a valid PKH (Tip5 hash with 5 Belt limbs)
             nock_pkh: nockchain_types::tx_engine::common::Hash([
-                Belt(1),
-                Belt(2),
-                Belt(3),
-                Belt(4),
-                Belt(5),
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
             ]),
         };
 
@@ -2573,14 +2743,14 @@ mod tests {
             node_id: 0,
             nodes: vec![node_info],
             bridge_lock_root: nockchain_types::tx_engine::common::Hash([
-                Belt(10),
-                Belt(11),
-                Belt(12),
-                Belt(13),
-                Belt(14),
+                Belt::new_const(10),
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
             ]),
             my_eth_key: AtomBytes(vec![0xab, 0xcd]),
-            my_nock_key: SchnorrSecretKey([Belt(42); 8]),
+            my_nock_key: SchnorrSecretKey([Belt::new_const(42); 8]),
         };
 
         let cause = BridgeCause(0, BridgeCauseVariant::ConfigLoad(Some(config.clone())));
@@ -2613,11 +2783,23 @@ mod tests {
             nodes: vec![NodeInfo {
                 ip: "127.0.0.1".to_string(),
                 eth_pubkey: AtomBytes(vec![0x01, 0x02]),
-                nock_pkh: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                nock_pkh: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             }],
-            bridge_lock_root: Tip5Hash([Belt(10), Belt(11), Belt(12), Belt(13), Belt(14)]),
+            bridge_lock_root: Tip5Hash([
+                Belt::new_const(10),
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
+            ]),
             my_eth_key: AtomBytes(vec![201, 202, 203, 204]),
-            my_nock_key: SchnorrSecretKey([Belt(9_999_991); 8]),
+            my_nock_key: SchnorrSecretKey([Belt::new_const(9_999_991); 8]),
         };
 
         let rendered = format!("{config:?}");
@@ -2690,15 +2872,39 @@ mod tests {
                 (0..32).map(|offset| 0x12_u8.wrapping_add(offset)).collect(),
             ),
             content: BaseEventContent::DepositProcessed {
-                nock_tx_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                nock_tx_id: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
                 note_name: Name::new(
-                    Tip5Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
-                    Tip5Hash([Belt(11), Belt(21), Belt(31), Belt(41), Belt(51)]),
+                    Tip5Hash([
+                        Belt::new_const(10),
+                        Belt::new_const(20),
+                        Belt::new_const(30),
+                        Belt::new_const(40),
+                        Belt::new_const(50),
+                    ]),
+                    Tip5Hash([
+                        Belt::new_const(11),
+                        Belt::new_const(21),
+                        Belt::new_const(31),
+                        Belt::new_const(41),
+                        Belt::new_const(51),
+                    ]),
                 ),
                 recipient: EthAddress([0xaa; 20]),
                 amount: 65536, // 1 NOCK in internal units
                 block_height: 12345,
-                as_of: Tip5Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
+                as_of: Tip5Hash([
+                    Belt::new_const(100),
+                    Belt::new_const(200),
+                    Belt::new_const(300),
+                    Belt::new_const(400),
+                    Belt::new_const(500),
+                ]),
                 nonce: 42,
             },
         };
@@ -2761,7 +2967,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xbb; 20]),
                 amount: 131072, // 2 NOCK in internal units
-                lock_root: Tip5Hash([Belt(111), Belt(222), Belt(333), Belt(444), Belt(555)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(111),
+                    Belt::new_const(222),
+                    Belt::new_const(333),
+                    Belt::new_const(444),
+                    Belt::new_const(555),
+                ]),
             },
         };
 
@@ -2811,12 +3023,15 @@ mod tests {
                 (0..32).map(|offset| 0x01_u8.wrapping_add(offset)).collect(),
             ),
             content: BaseEventContent::DepositProcessed {
-                nock_tx_id: Tip5Hash([Belt(1); 5]),
-                note_name: Name::new(Tip5Hash([Belt(2); 5]), Tip5Hash([Belt(3); 5])),
+                nock_tx_id: Tip5Hash([Belt::new_const(1); 5]),
+                note_name: Name::new(
+                    Tip5Hash([Belt::new_const(2); 5]),
+                    Tip5Hash([Belt::new_const(3); 5]),
+                ),
                 recipient: EthAddress([0xcc; 20]),
                 amount: 65536,
                 block_height: 100,
-                as_of: Tip5Hash([Belt(4); 5]),
+                as_of: Tip5Hash([Belt::new_const(4); 5]),
                 nonce: 1,
             },
         };
@@ -2828,7 +3043,7 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xdd; 20]),
                 amount: 131072,
-                lock_root: Tip5Hash([Belt(5); 5]),
+                lock_root: Tip5Hash([Belt::new_const(5); 5]),
             },
         };
 
@@ -2955,39 +3170,51 @@ mod tests {
 
         let mut allocator: NounSlab<NockJammer> = NounSlab::new();
         let honest1 = NockDepositRequestKernelData {
-            tx_id: Tip5Hash([Belt(11); 5]),
-            name: Name::new(Tip5Hash([Belt(12); 5]), Tip5Hash([Belt(13); 5])),
+            tx_id: Tip5Hash([Belt::new_const(11); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(12); 5]),
+                Tip5Hash([Belt::new_const(13); 5]),
+            ),
             recipient: EthAddress([0xaa; 20]),
             amount: 100_000,
             block_height: 50_000,
-            as_of: Tip5Hash([Belt(14); 5]),
+            as_of: Tip5Hash([Belt::new_const(14); 5]),
         };
         let zero_req = NockDepositRequestKernelData {
-            tx_id: Tip5Hash([Belt(21); 5]),
-            name: Name::new(Tip5Hash([Belt(22); 5]), Tip5Hash([Belt(23); 5])),
+            tx_id: Tip5Hash([Belt::new_const(21); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(22); 5]),
+                Tip5Hash([Belt::new_const(23); 5]),
+            ),
             recipient: EthAddress::ZERO,
             amount: 100_000,
             block_height: 50_000,
-            as_of: Tip5Hash([Belt(24); 5]),
+            as_of: Tip5Hash([Belt::new_const(24); 5]),
         };
         let honest2 = NockDepositRequestKernelData {
-            tx_id: Tip5Hash([Belt(31); 5]),
-            name: Name::new(Tip5Hash([Belt(32); 5]), Tip5Hash([Belt(33); 5])),
+            tx_id: Tip5Hash([Belt::new_const(31); 5]),
+            name: Name::new(
+                Tip5Hash([Belt::new_const(32); 5]),
+                Tip5Hash([Belt::new_const(33); 5]),
+            ),
             recipient: EthAddress([0xbb; 20]),
             amount: 200_000,
             block_height: 50_000,
-            as_of: Tip5Hash([Belt(34); 5]),
+            as_of: Tip5Hash([Belt::new_const(34); 5]),
         };
 
         // Construct a raw kernel request tuple whose recipient atom is 21 bytes (>160 bits).
         let oversized_recipient =
             nockvm::noun::Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
-        let bad_tx_id = Tip5Hash([Belt(41); 5]).to_noun(&mut allocator);
-        let bad_name =
-            Name::new(Tip5Hash([Belt(42); 5]), Tip5Hash([Belt(43); 5])).to_noun(&mut allocator);
+        let bad_tx_id = Tip5Hash([Belt::new_const(41); 5]).to_noun(&mut allocator);
+        let bad_name = Name::new(
+            Tip5Hash([Belt::new_const(42); 5]),
+            Tip5Hash([Belt::new_const(43); 5]),
+        )
+        .to_noun(&mut allocator);
         let bad_amount = 100_000u64.to_noun(&mut allocator);
         let bad_height = 50_000u64.to_noun(&mut allocator);
-        let bad_as_of = Tip5Hash([Belt(44); 5]).to_noun(&mut allocator);
+        let bad_as_of = Tip5Hash([Belt::new_const(44); 5]).to_noun(&mut allocator);
         let bad_req = nockvm::noun::T(
             &mut allocator,
             &[bad_tx_id, bad_name, oversized_recipient, bad_amount, bad_height, bad_as_of],
@@ -3031,12 +3258,15 @@ mod tests {
 
         let mut allocator: NounSlab<NockJammer> = NounSlab::new();
         let make_raw_req = |alloc: &mut NounSlab<NockJammer>, id: u64, recipient_atom: Noun| {
-            let tx_id = Tip5Hash([Belt(id); 5]).to_noun(alloc);
-            let name =
-                Name::new(Tip5Hash([Belt(id + 1); 5]), Tip5Hash([Belt(id + 2); 5])).to_noun(alloc);
+            let tx_id = Tip5Hash([Belt::try_from(id).expect("based"); 5]).to_noun(alloc);
+            let name = Name::new(
+                Tip5Hash([Belt::try_from(id + 1).expect("based"); 5]),
+                Tip5Hash([Belt::try_from(id + 2).expect("based"); 5]),
+            )
+            .to_noun(alloc);
             let amount = 100_000u64.to_noun(alloc);
             let height = 50_000u64.to_noun(alloc);
-            let as_of = Tip5Hash([Belt(id + 3); 5]).to_noun(alloc);
+            let as_of = Tip5Hash([Belt::try_from(id + 3).expect("based"); 5]).to_noun(alloc);
             nockvm::noun::T(alloc, &[tx_id, name, recipient_atom, amount, height, as_of])
         };
 
@@ -3099,10 +3329,13 @@ mod tests {
         let tag = Atom::from_bytes(&mut allocator, b"commit-nock-deposits").as_noun();
         let oversized = Atom::from_bytes(&mut allocator, &[0xff; 21]).as_noun();
         let valid_recipient = EthAddress([0xaa; 20]).to_noun(&mut allocator);
-        let tx_id = Tip5Hash([Belt(11); 5]).to_noun(&mut allocator);
-        let name =
-            Name::new(Tip5Hash([Belt(12); 5]), Tip5Hash([Belt(13); 5])).to_noun(&mut allocator);
-        let as_of = Tip5Hash([Belt(14); 5]).to_noun(&mut allocator);
+        let tx_id = Tip5Hash([Belt::new_const(11); 5]).to_noun(&mut allocator);
+        let name = Name::new(
+            Tip5Hash([Belt::new_const(12); 5]),
+            Tip5Hash([Belt::new_const(13); 5]),
+        )
+        .to_noun(&mut allocator);
+        let as_of = Tip5Hash([Belt::new_const(14); 5]).to_noun(&mut allocator);
         let valid_fields = [tx_id, name, valid_recipient, D(100_000), D(50_000), as_of];
         let valid_entry = T(&mut allocator, &valid_fields);
         let invalid_atom = T(&mut allocator, &[D(1), D(2)]);

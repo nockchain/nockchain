@@ -5,7 +5,18 @@ use std::slice::Iter;
 use crate::belt::Belt;
 use crate::felt::Felt;
 
-pub trait Element: Clone {
+mod private {
+    pub trait Sealed {}
+    impl Sealed for super::Felt {}
+    impl Sealed for super::Belt {}
+    impl Sealed for u64 {}
+}
+
+/// Sealed element trait for fixed-width noun polynomial buffers.
+///
+/// Sealed so external crates cannot implement `Element` with mismatched size,
+/// alignment, or zero-bit validity behind `try_new_handle_mut_slice`.
+pub trait Element: Clone + private::Sealed {
     fn is_zero(&self) -> bool;
     fn zero() -> Self;
     fn len() -> usize;
@@ -221,10 +232,13 @@ impl<T: Element> Poly for PolySliceMut<'_, T> {
     }
 }
 
-// For testing BPolyVec funcs
 impl From<Vec<u64>> for BPolyVec {
     fn from(b: Vec<u64>) -> Self {
-        let belts: Vec<Belt> = b.into_iter().map(|item| item.into()).collect();
+        assert!(
+            crate::belt::all_based(&b),
+            "BPolyVec elements must be inside the base field"
+        );
+        let belts: Vec<Belt> = b.into_iter().map(Belt::from_reduced).collect();
         PolyVec(belts)
     }
 }
@@ -238,13 +252,14 @@ impl From<BPolyVec> for Vec<u64> {
 
 impl From<Felt> for BPolyVec {
     fn from(b: Felt) -> Self {
-        PolyVec(vec![b.0[0], b.0[1], b.0[2]])
+        let belts = b.as_belts();
+        PolyVec(vec![belts[0], belts[1], belts[2]])
     }
 }
 
 impl<'a> From<&'a Felt> for BPolySlice<'a> {
     fn from(f: &'a Felt) -> Self {
-        PolySlice(&f.0)
+        PolySlice(f.as_belts())
     }
 }
 

@@ -1,4 +1,3 @@
-use nockvm::jets::util::BAIL_FAIL;
 use nockvm::jets::JetErr;
 use nockvm_macros::tas;
 
@@ -73,9 +72,9 @@ pub fn brek(ter: Belt) -> Result<(MegaTyp, usize, u64), JetErr> {
     //    ~(idx mega ter)
     //  ~(exp mega ter)
     Ok((
-        mega_typ(ter.0).map_err(|_| BAIL_FAIL)?,
-        mega_idx(ter.0),
-        mega_exp(ter.0),
+        mega_typ(ter.as_u64()).map_err(|_| JetErr::Punt)?,
+        mega_idx(ter.as_u64()),
+        mega_exp(ter.as_u64()),
     ))
 }
 
@@ -87,7 +86,8 @@ mod brek_tests {
     #[test]
     fn brek_decodes_valid_terms() {
         // %com term: type=4, idx=9, exp=2
-        let (typ, idx, exp) = brek(Belt(4 | (9 << 3) | (2 << 13))).expect("valid term decodes");
+        let (typ, idx, exp) =
+            brek(Belt::new_const(4 | (9 << 3) | (2 << 13))).expect("valid term decodes");
         assert!(matches!(typ, MegaTyp::Com));
         assert_eq!(idx, 9);
         assert_eq!(exp, 2);
@@ -98,7 +98,7 @@ mod brek_tests {
     #[test]
     fn brek_invalid_type_returns_error() {
         let invalid = 5 | (1 << 3) | (1 << 13);
-        assert!(brek(Belt(invalid)).is_err());
-        assert!(brek(Belt(7 | (1 << 3) | (1 << 13))).is_err());
+        assert!(brek(Belt::try_from(invalid as u64).expect("valid test belt")).is_err());
+        assert!(brek(Belt::new_const(7 | (1 << 3) | (1 << 13))).is_err());
     }
 }

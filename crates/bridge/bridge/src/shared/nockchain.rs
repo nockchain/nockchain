@@ -1539,9 +1539,22 @@ mod tests {
         use nockchain_types::tx_engine::common::{BigNum, CoinbaseSplit, Hash};
 
         Page {
-            digest: Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            version: nockchain_types::tx_engine::common::PageVersion::V1,
+            digest: Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             pow: None,
-            parent: Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            parent: Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
             tx_ids: Vec::new(),
             coinbase: CoinbaseSplit::V0(Vec::new()),
             timestamp: 1_717_171,
@@ -1592,7 +1605,13 @@ mod tests {
         use nockchain_math::belt::Belt;
         use nockchain_types::tx_engine::common::Hash;
 
-        let hash = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
+        let hash = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
         let base58 = hash.to_base58();
         assert!(!base58.is_empty());
     }
@@ -1894,7 +1913,13 @@ mod tests {
         use nockchain_math::belt::Belt;
         use nockchain_types::tx_engine::common::Hash;
 
-        let tx_id = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
+        let tx_id = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
         let result = tx_id.to_base58();
         assert!(!result.is_empty());
     }

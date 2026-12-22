@@ -119,18 +119,18 @@ mod tests {
     use super::*;
 
     fn sample_hash(seed: u64) -> Hash {
-        Hash([Belt(seed), Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4)])
+        Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     #[test]
     fn tx_limits_accept_large_multisig_transaction() {
         let signers = [sample_hash(10), sample_hash(20), sample_hash(30), sample_hash(40)];
         let sig = SchnorrSignature {
-            chal: [Belt(1); 8],
-            sig: [Belt(2); 8],
+            chal: [Belt::new_const(1); 8],
+            sig: [Belt::new_const(2); 8],
         };
         let pubkey = nockchain_types::tx_engine::common::SchnorrPubkey(CheetahPoint::from(A_GEN));
-        let lock_value = OwnedBasedNoun::atom(Belt(1));
+        let lock_value = OwnedBasedNoun::atom(Belt::new_const(1));
         let spends: Vec<_> = (0u64..500)
             .map(|idx| {
                 let pkh_sig = PkhSignature(

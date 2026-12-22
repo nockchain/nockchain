@@ -172,14 +172,22 @@ pub fn fri_verify(
             let folded_val = fpeval(coeffs.as_slice(), eval_point);
 
             let new_codeword_val = if round + 1 == num_rounds {
-                last_codeword.0[prev_coset_idx]
+                *last_codeword
+                    .0
+                    .get(prev_coset_idx)
+                    .ok_or(FriError::InvalidProof(
+                        "FRI last codeword index out of bounds",
+                    ))?
             } else {
                 let new_coset_idx = prev_coset_idx % (new_len / folding_deg);
                 let entry = prev_coset_idx / (new_len / folding_deg);
                 let coset = next_cosets
                     .get(&(new_coset_idx as u64))
                     .ok_or(FriError::InvalidProof("missing FRI coset"))?;
-                coset.0[entry]
+                *coset
+                    .0
+                    .get(entry)
+                    .ok_or(FriError::InvalidProof("FRI opening index out of bounds"))?
             };
 
             if folded_val != new_codeword_val {
@@ -205,9 +213,10 @@ pub fn fri_verify(
 
 fn fp_ifft(fp: &[Felt]) -> Result<Vec<Felt>, FieldError> {
     let order = fp.len() as u64;
-    let ordered_root = Belt(order).ordered_root()?;
-    let root = Felt::constant(ordered_root.inv().0);
-    let scale_factor = Felt::from([Belt(order).inv(), Belt(0), Belt(0)]);
+    let order_belt = Belt::try_from(order).map_err(|_| FieldError::OrderedRootError)?;
+    let ordered_root = order_belt.ordered_root()?;
+    let root = Felt::constant(ordered_root.inv());
+    let scale_factor = Felt::new([order_belt.inv(), Belt::zero(), Belt::zero()]);
     let ntt_result = fp_ntt(fp, &root);
     let mut scaled = vec![Felt::zero(); order as usize];
     fpscal(&scale_factor, &ntt_result, &mut scaled);
@@ -226,11 +235,11 @@ fn index_to_axis(depth: u64, index: u64) -> u64 {
 }
 
 fn ensure_fpoly_based(values: &FPolyVec, label: &'static str) -> Result<(), FriError> {
-    if values
-        .0
-        .iter()
-        .all(|felt| felt.0.iter().all(|belt| based_check(belt.0)))
-    {
+    if values.0.iter().all(|felt| {
+        felt.as_belts()
+            .iter()
+            .all(|belt| based_check(belt.as_u64()))
+    }) {
         Ok(())
     } else {
         Err(FriError::InvalidProof(label))
@@ -241,7 +250,7 @@ fn random_index(rng: &mut crate::form::tog::Tog, size: usize) -> Result<usize, F
     if size == 0 {
         return Err(FriError::InvalidSample);
     }
-    let value = crate::form::tog::belts(rng, 1)[0].0 as usize;
+    let value = crate::form::tog::belts(rng, 1)[0].as_u64() as usize;
     Ok(value % size)
 }
 
@@ -266,4 +275,56 @@ fn sample_indices(
         }
     }
     Ok(indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form::proof::{Constraints, Proof, ProofData, ProofPath, ProofStream, ProofVersion};
+
+    #[test]
+    fn fri_verify_legacy_short_next_round_opening_returns_error_without_panicking() {
+        let calc = StarkCalc::new(&[512], &Constraints(ProofMap::new()))
+            .expect("test stark calc params should succeed");
+        let num_rounds = calc.fri.num_rounds();
+        assert!(num_rounds >= 2, "test FRI config must have >= 2 rounds");
+        let num_spots = calc.fri.num_spot_checks;
+        let folding_deg = calc.fri.folding_deg;
+        let last_len = calc.fri.last_codeword_len();
+
+        let mut objects = Vec::new();
+        // Round 1..num_rounds Merkle roots
+        for _ in 1..num_rounds {
+            objects.push(ProofData::MRoot { p: [0; 5] });
+        }
+        // Zero last codeword passes low-degree check
+        objects.push(ProofData::Codeword(PolyVec(vec![Felt::zero(); last_len])));
+        // Top-level openings with valid folding_deg length so fp_ifft succeeds
+        for _ in 0..num_spots {
+            objects.push(ProofData::MPath(ProofPath {
+                leaf: PolyVec(vec![Felt::zero(); folding_deg]),
+                path: Vec::new(),
+            }));
+        }
+        // Round 1 openings intentionally empty (0 < folding_deg) under legacy V0/V1/V2 mode
+        for _ in 0..num_spots {
+            objects.push(ProofData::MPath(ProofPath {
+                leaf: PolyVec(Vec::new()),
+                path: Vec::new(),
+            }));
+        }
+
+        let mut proof = Proof {
+            version: ProofVersion::V2,
+            objects,
+            hashes: Vec::new(),
+            read_index: 0,
+        };
+        let mut stream = ProofStream::new(&mut proof).expect("proof stream should initialize");
+        match fri_verify(&calc, &mut stream, [0; 5], false) {
+            Err(FriError::InvalidProof("FRI opening index out of bounds")) => {}
+            Err(other) => panic!("expected FRI opening index out of bounds error, got {other:?}"),
+            Ok(_) => panic!("short legacy FRI opening must not verify"),
+        }
+    }
 }

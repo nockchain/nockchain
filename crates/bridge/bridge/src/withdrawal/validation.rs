@@ -86,9 +86,19 @@ fn validate_withdrawal_fee(
     tx: &TransactionV1,
     fee_policy: &WithdrawalFeePolicy,
 ) -> Result<(), BridgeError> {
+    let snapshot_height = Belt::try_from(proposal.snapshot.height).map_err(|_| {
+        invalid_body(
+            proposal, "withdrawal snapshot height is not a valid base-field element",
+        )
+    })?;
+    let bythos_phase = Belt::try_from(fee_policy.bythos_phase).map_err(|_| {
+        invalid_body(
+            proposal, "configured bythos_phase is not a valid base-field element",
+        )
+    })?;
     let chain_context = ChainContext {
-        height: BlockHeight(Belt(proposal.snapshot.height)),
-        bythos_phase: BlockHeight(Belt(fee_policy.bythos_phase)),
+        height: BlockHeight(snapshot_height),
+        bythos_phase: BlockHeight(bythos_phase),
         base_fee: fee_policy.base_fee,
         input_fee_divisor: fee_policy.input_fee_divisor,
         min_fee: fee_policy.min_fee,
@@ -112,12 +122,12 @@ fn validate_withdrawal_fee(
         let spend_condition = spend.witness.lock_merkle_proof.spend_condition().clone();
         let pre_bythos_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
             spend_condition: spend_condition.clone(),
-            input_origin_page: BlockHeight(Belt(0)),
+            input_origin_page: BlockHeight(Belt::new_const(0)),
             spend_condition_count: Some(1),
         });
         let post_bythos_words = estimator.estimate_witness_words_for_input(&WitnessWordInput {
             spend_condition,
-            input_origin_page: BlockHeight(Belt(fee_policy.bythos_phase)),
+            input_origin_page: BlockHeight(bythos_phase),
             spend_condition_count: Some(1),
         });
         witness_words = witness_words
@@ -795,7 +805,6 @@ fn invalid_body(proposal: &WithdrawalProposalData, reason: impl Into<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use nockchain_math::belt::Belt;
     use nockchain_types::v1::{
         LockMerkleProof, LockPrimitive, MerkleProof, Nicks, NoteDataEntry, Pkh, PkhSignature, Seed,
         Seeds, Spend1, SpendCondition, SpendConditionMap, TransactionMetadata, Witness, WitnessMap,
@@ -808,7 +817,7 @@ mod tests {
     const TEST_NICKS_FEE_PER_NOCK: u64 = 195;
 
     fn hash(seed: u64) -> Tip5Hash {
-        Tip5Hash([Belt(seed), Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4)])
+        Tip5Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     fn base_event_id() -> BaseEventId {

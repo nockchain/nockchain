@@ -1,8 +1,9 @@
 use nockchain_math::belt::Belt;
-use nockchain_math::mary::{MarySlice, MarySliceMut};
+use nockchain_math::mary::{BeltMarySlice, MarySlice, MarySliceMut};
 use nockchain_math::poly::{BPolyVec, FPolyVec};
 use nockchain_math::tip5::hash::{
-    try_hash_belts_slice, try_hash_ten_cell as tip5_try_hash_ten_cell,
+    hash_belts_slice_validated, hash_ten_cell_validated, try_hash_belts_slice,
+    try_hash_ten_cell as tip5_try_hash_ten_cell,
 };
 use nockchain_math::tip5::{DIGEST_LENGTH, RATE};
 use nockvm::jets::util::BAIL_EXIT;
@@ -25,13 +26,13 @@ pub struct MerkData {
 }
 
 fn belts_to_u64s(values: &[Belt]) -> Vec<u64> {
-    values.iter().map(|value| value.0).collect()
+    values.iter().map(|value| value.as_u64()).collect()
 }
 
 fn felt_to_u64s(values: &[nockchain_math::felt::Felt]) -> Vec<u64> {
     values
         .iter()
-        .flat_map(|value| value.0.map(|belt| belt.0))
+        .flat_map(|value| value.as_belts().map(Belt::as_u64))
         .collect()
 }
 
@@ -72,6 +73,23 @@ pub fn hash_mary(mary: MarySlice<'_>) -> [u64; DIGEST_LENGTH] {
     try_hash_mary(mary).expect("mary elements must be inside the field")
 }
 
+#[inline(always)]
+fn hash_mary_words_validated(step: u32, len: u32, dat: &[u64]) -> [u64; DIGEST_LENGTH] {
+    let step_hash = hash_belts_slice_validated(&[1, step as u64]);
+    let len_hash = hash_belts_slice_validated(&[1, len as u64]);
+    let dat_hash = hash_belts_slice_validated(dat);
+
+    let mut len_dat_ten_cell = [0u64; RATE];
+    len_dat_ten_cell[..DIGEST_LENGTH].copy_from_slice(&len_hash);
+    len_dat_ten_cell[DIGEST_LENGTH..].copy_from_slice(&dat_hash);
+    let len_dat_hash = hash_ten_cell_validated(len_dat_ten_cell);
+
+    let mut step_len_ten_cell = [0u64; RATE];
+    step_len_ten_cell[..DIGEST_LENGTH].copy_from_slice(&step_hash);
+    step_len_ten_cell[DIGEST_LENGTH..].copy_from_slice(&len_dat_hash);
+    hash_ten_cell_validated(step_len_ten_cell)
+}
+
 pub fn merk_heap_size(len: u32) -> Result<u32, MerkHeapError> {
     if len == 0 {
         return Err(MerkHeapError::Empty);
@@ -99,13 +117,15 @@ enum BuildHeapFailure {
     Hash(JetErr),
 }
 
-fn try_build_digest_heap<F>(
+fn try_build_digest_heap<F, P>(
     mary: &MarySlice<'_>,
     res: &mut MarySliceMut<'_>,
     mut leaf_hash: F,
+    mut pair_hash: P,
 ) -> Result<(), BuildHeapFailure>
 where
     F: FnMut(&[u64]) -> Result<[u64; DIGEST_LENGTH], JetErr>,
+    P: FnMut([u64; RATE]) -> Result<[u64; DIGEST_LENGTH], JetErr>,
 {
     let total_size = merk_heap_size(mary.len).map_err(BuildHeapFailure::Shape)?;
     validate_heap_output(res, total_size).map_err(BuildHeapFailure::Shape)?;
@@ -150,7 +170,7 @@ where
             let pair: [u64; RATE] = pair
                 .try_into()
                 .map_err(|_| BuildHeapFailure::Shape(MerkHeapError::InvalidOutput))?;
-            let digest = try_hash_ten_cell(pair).map_err(BuildHeapFailure::Hash)?;
+            let digest = pair_hash(pair).map_err(BuildHeapFailure::Hash)?;
             out.copy_from_slice(&digest);
         }
         split -= size;
@@ -167,14 +187,19 @@ fn build_merk_heap_inner(
         return Err(BuildHeapFailure::Shape(MerkHeapError::InvalidStep));
     }
 
-    try_build_digest_heap(mary, res, |leaf| {
-        let leaf_mary = MarySlice {
-            step: 3,
-            len: mary.step / 3,
-            dat: leaf,
-        };
-        try_hash_mary(leaf_mary)
-    })
+    try_build_digest_heap(
+        mary,
+        res,
+        |leaf| {
+            let leaf_mary = MarySlice {
+                step: 3,
+                len: mary.step / 3,
+                dat: leaf,
+            };
+            try_hash_mary(leaf_mary)
+        },
+        try_hash_ten_cell,
+    )
 }
 
 fn bp_build_merk_heap_inner(
@@ -185,14 +210,61 @@ fn bp_build_merk_heap_inner(
         return Err(BuildHeapFailure::Shape(MerkHeapError::InvalidStep));
     }
 
-    try_build_digest_heap(mary, res, |leaf| {
-        let leaf_mary = MarySlice {
-            step: 1,
-            len: mary.step,
-            dat: leaf,
-        };
-        try_hash_mary(leaf_mary)
-    })
+    try_build_digest_heap(
+        mary,
+        res,
+        |leaf| {
+            let leaf_mary = MarySlice {
+                step: 1,
+                len: mary.step,
+                dat: leaf,
+            };
+            try_hash_mary(leaf_mary)
+        },
+        try_hash_ten_cell,
+    )
+}
+
+pub fn build_merk_heap_validated(
+    mary: &BeltMarySlice<'_>,
+    res: &mut MarySliceMut<'_>,
+) -> Result<(), MerkHeapError> {
+    let raw = mary.as_mary();
+    if raw.step == 0 || !raw.step.is_multiple_of(3) {
+        return Err(MerkHeapError::InvalidStep);
+    }
+
+    match try_build_digest_heap(
+        &raw,
+        res,
+        |leaf| Ok(hash_mary_words_validated(3, raw.step / 3, leaf)),
+        |pair| Ok(hash_ten_cell_validated(pair)),
+    ) {
+        Ok(()) => Ok(()),
+        Err(BuildHeapFailure::Shape(err)) => Err(err),
+        Err(BuildHeapFailure::Hash(_)) => unreachable!("validated heap hashing is infallible"),
+    }
+}
+
+pub fn bp_build_merk_heap_validated(
+    mary: &BeltMarySlice<'_>,
+    res: &mut MarySliceMut<'_>,
+) -> Result<(), MerkHeapError> {
+    let raw = mary.as_mary();
+    if raw.step == 0 {
+        return Err(MerkHeapError::InvalidStep);
+    }
+
+    match try_build_digest_heap(
+        &raw,
+        res,
+        |leaf| Ok(hash_mary_words_validated(1, raw.step, leaf)),
+        |pair| Ok(hash_ten_cell_validated(pair)),
+    ) {
+        Ok(()) => Ok(()),
+        Err(BuildHeapFailure::Shape(err)) => Err(err),
+        Err(BuildHeapFailure::Hash(_)) => unreachable!("validated heap hashing is infallible"),
+    }
 }
 
 pub fn try_build_merk_heap(mary: &MarySlice<'_>, res: &mut MarySliceMut<'_>) -> Result<(), JetErr> {

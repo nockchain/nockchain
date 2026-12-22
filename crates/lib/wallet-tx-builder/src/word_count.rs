@@ -41,7 +41,7 @@ impl<'a> WordCountEstimator<'a> {
     }
 
     pub fn estimate_seed_words(&self, outputs: &[PlannedOutput]) -> u64 {
-        if (self.chain_context.height.0).0 >= (self.chain_context.bythos_phase.0).0 {
+        if self.chain_context.height.0.as_u64() >= self.chain_context.bythos_phase.0.as_u64() {
             Self::estimate_seed_words_merged(outputs)
         } else {
             Self::estimate_seed_words_legacy(outputs)
@@ -86,7 +86,8 @@ impl<'a> WordCountEstimator<'a> {
     }
 
     pub fn estimate_witness_words_for_input(&self, input: &WitnessWordInput) -> u64 {
-        let bythos_active = (input.input_origin_page.0).0 >= (self.chain_context.bythos_phase.0).0;
+        let bythos_active =
+            input.input_origin_page.0.as_u64() >= self.chain_context.bythos_phase.0.as_u64();
         Self::witness_words_for_lock(
             &input.spend_condition, bythos_active, input.spend_condition_count,
         )
@@ -205,8 +206,8 @@ impl<'a> WordCountEstimator<'a> {
                     pkh: Self::dummy_hash(index),
                     pubkey: SchnorrPubkey(A_GEN),
                     signature: SchnorrSignature {
-                        chal: [Belt(0); 8],
-                        sig: [Belt(0); 8],
+                        chal: [Belt::new_const(0); 8],
+                        sig: [Belt::new_const(0); 8],
                     },
                 })
                 .collect(),
@@ -215,7 +216,7 @@ impl<'a> WordCountEstimator<'a> {
 
     #[cfg(test)]
     fn dummy_hash(seed: u64) -> Hash {
-        Hash::from_limbs(&[seed, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[seed, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn estimate_note_data_words(entries: &[RawNoteDataEntry]) -> u64 {
@@ -418,7 +419,7 @@ mod tests {
     const BRIDGE_PRE_BYTHOS_STUB_ORIGIN_PAGE: u64 = 7;
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn output(lock_root: u64, key: &str, value: u64) -> PlannedOutput {
@@ -700,8 +701,8 @@ mod tests {
         let pre = estimate_seed_words(
             &outputs,
             &ChainContext {
-                height: BlockHeight(Belt(9)),
-                bythos_phase: BlockHeight(Belt(10)),
+                height: BlockHeight(Belt::new_const(9)),
+                bythos_phase: BlockHeight(Belt::new_const(10)),
                 base_fee: 1,
                 input_fee_divisor: 4,
                 min_fee: 0,
@@ -712,8 +713,8 @@ mod tests {
         let post = estimate_seed_words(
             &outputs,
             &ChainContext {
-                height: BlockHeight(Belt(10)),
-                bythos_phase: BlockHeight(Belt(10)),
+                height: BlockHeight(Belt::new_const(10)),
+                bythos_phase: BlockHeight(Belt::new_const(10)),
                 base_fee: 1,
                 input_fee_divisor: 4,
                 min_fee: 0,
@@ -783,8 +784,8 @@ mod tests {
     fn seed_estimate_matches_bridge_multisig_withdrawal_fixture_fee_component() {
         let fixture = withdrawal_tx_fixture_entry("bridge-multisig-withdrawal-with-change");
         let chain_context = ChainContext {
-            height: BlockHeight(Belt(fixture.height)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::try_from(fixture.height).expect("valid fixture height")),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -814,8 +815,8 @@ mod tests {
             .map(|(_, spend_condition)| spend_condition)
             .expect("fixture metadata for witness spend");
         let chain_context = ChainContext {
-            height: BlockHeight(Belt(fixture.height)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::try_from(fixture.height).expect("valid fixture height")),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -824,7 +825,7 @@ mod tests {
         let estimated = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition,
-                input_origin_page: BlockHeight(Belt(17)),
+                input_origin_page: BlockHeight(Belt::new_const(17)),
                 spend_condition_count: Some(1),
             }],
             &chain_context,
@@ -842,8 +843,8 @@ mod tests {
         ))]);
 
         let context = ChainContext {
-            height: BlockHeight(Belt(11)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::new_const(11)),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 1,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -851,7 +852,7 @@ mod tests {
         let one = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: sc_one,
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: None,
             }],
             &context,
@@ -859,7 +860,7 @@ mod tests {
         let three = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: sc_three,
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: None,
             }],
             &context,
@@ -873,8 +874,8 @@ mod tests {
         let spend_condition =
             SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(1, vec![hash(7)]))]);
         let context = ChainContext {
-            height: BlockHeight(Belt(11)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::new_const(11)),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 1,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -883,7 +884,7 @@ mod tests {
         let one = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: spend_condition.clone(),
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: Some(1),
             }],
             &context,
@@ -891,7 +892,7 @@ mod tests {
         let four = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: spend_condition.clone(),
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: Some(4),
             }],
             &context,
@@ -899,7 +900,7 @@ mod tests {
         let eight = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition,
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: Some(8),
             }],
             &context,
@@ -914,8 +915,8 @@ mod tests {
         let spend_condition =
             SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(1, vec![hash(1)]))]);
         let context = ChainContext {
-            height: BlockHeight(Belt(11)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::new_const(11)),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 1,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -924,7 +925,7 @@ mod tests {
         let three = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: spend_condition.clone(),
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: Some(3),
             }],
             &context,
@@ -932,7 +933,7 @@ mod tests {
         let four = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition,
-                input_origin_page: BlockHeight(Belt(11)),
+                input_origin_page: BlockHeight(Belt::new_const(11)),
                 spend_condition_count: Some(4),
             }],
             &context,
@@ -943,8 +944,8 @@ mod tests {
     #[test]
     fn v0_witness_estimate_matches_legacy_signature_map_shape() {
         let context = ChainContext {
-            height: BlockHeight(Belt(1)),
-            bythos_phase: BlockHeight(Belt(1)),
+            height: BlockHeight(Belt::new_const(1)),
+            bythos_phase: BlockHeight(Belt::new_const(1)),
             base_fee: 128,
             input_fee_divisor: 4,
             min_fee: 256,
@@ -959,9 +960,9 @@ mod tests {
     #[test]
     fn pre_bythos_stub_lmp_tx_fee_is_discounted_by_one_witness_word() {
         let spend_condition = bridge_multisig_spend_condition();
-        let bythos_phase = BlockHeight(Belt(80));
+        let bythos_phase = BlockHeight(Belt::new_const(80));
         let context = ChainContext {
-            height: BlockHeight(Belt(93)),
+            height: BlockHeight(Belt::new_const(93)),
             bythos_phase: bythos_phase.clone(),
             base_fee: 256,
             input_fee_divisor: 4,
@@ -980,7 +981,7 @@ mod tests {
         let estimated_stub_words = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: spend_condition.clone(),
-                input_origin_page: BlockHeight(Belt(7)),
+                input_origin_page: BlockHeight(Belt::new_const(7)),
                 spend_condition_count: Some(1),
             }],
             &context,
@@ -1028,9 +1029,9 @@ mod tests {
     #[test]
     fn mixed_stub_and_full_lmp_inputs_charge_each_input_shape() {
         let spend_condition = bridge_multisig_spend_condition();
-        let bythos_phase = BlockHeight(Belt(80));
+        let bythos_phase = BlockHeight(Belt::new_const(80));
         let context = ChainContext {
-            height: BlockHeight(Belt(93)),
+            height: BlockHeight(Belt::new_const(93)),
             bythos_phase: bythos_phase.clone(),
             base_fee: 256,
             input_fee_divisor: 4,
@@ -1042,7 +1043,7 @@ mod tests {
             &[
                 WitnessWordInput {
                     spend_condition: spend_condition.clone(),
-                    input_origin_page: BlockHeight(Belt(7)),
+                    input_origin_page: BlockHeight(Belt::new_const(7)),
                     spend_condition_count: Some(1),
                 },
                 WitnessWordInput {
@@ -1090,8 +1091,8 @@ mod tests {
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee,
-            height: BlockHeight(Belt(93)),
-            bythos_phase: BlockHeight(Belt(80)),
+            height: BlockHeight(Belt::new_const(93)),
+            bythos_phase: BlockHeight(Belt::new_const(80)),
         });
         let full_fee = compute_minimum_fee(FeeInputs {
             seed_words: 0,
@@ -1099,8 +1100,8 @@ mod tests {
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee,
-            height: BlockHeight(Belt(93)),
-            bythos_phase: BlockHeight(Belt(80)),
+            height: BlockHeight(Belt::new_const(93)),
+            bythos_phase: BlockHeight(Belt::new_const(80)),
         });
 
         assert!(stub_fee.word_fee < min_fee);
@@ -1122,8 +1123,8 @@ mod tests {
             "fixture should spend a pre-Bythos note using the legacy stub proof shape"
         );
         let context = ChainContext {
-            height: BlockHeight(Belt(fixture.height)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::try_from(fixture.height).expect("valid fixture height")),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee: 0,
@@ -1136,7 +1137,7 @@ mod tests {
         let estimated_witness_words = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition,
-                input_origin_page: BlockHeight(Belt(BRIDGE_PRE_BYTHOS_STUB_ORIGIN_PAGE)),
+                input_origin_page: BlockHeight(Belt::new_const(BRIDGE_PRE_BYTHOS_STUB_ORIGIN_PAGE)),
                 spend_condition_count: Some(1),
             }],
             &context,
@@ -1183,8 +1184,10 @@ mod tests {
             nockchain_types::tx_engine::v1::tx::LockMerkleProof::Stub(_) => 18,
         };
         let context = ChainContext {
-            height: BlockHeight(Belt(10)),
-            bythos_phase: BlockHeight(Belt(bythos_phase)),
+            height: BlockHeight(Belt::new_const(10)),
+            bythos_phase: BlockHeight(
+                Belt::try_from(bythos_phase as u64).expect("valid bythos_phase"),
+            ),
             base_fee: 128,
             input_fee_divisor: 4,
             min_fee: 256,
@@ -1192,7 +1195,7 @@ mod tests {
         let estimated = estimate_witness_words(
             &[WitnessWordInput {
                 spend_condition: spend_condition.clone(),
-                input_origin_page: BlockHeight(Belt(17)),
+                input_origin_page: BlockHeight(Belt::new_const(17)),
                 spend_condition_count: Some(1),
             }],
             &context,
@@ -1217,8 +1220,8 @@ mod tests {
             base_fee: 256,
             input_fee_divisor: 4,
             min_fee: 0,
-            height: BlockHeight(Belt(fixture.height)),
-            bythos_phase: BlockHeight(Belt(10)),
+            height: BlockHeight(Belt::try_from(fixture.height).expect("valid fixture height")),
+            bythos_phase: BlockHeight(Belt::new_const(10)),
         })
         .minimum_fee;
 

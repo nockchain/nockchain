@@ -88,12 +88,15 @@ pub fn sponge_absorb_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     // escapes `mule`) or panicking.
     if !input_vec
         .iter()
-        .all(|b| crate::form::belt::based_check(b.0))
+        .all(|b| crate::form::belt::based_check(b.as_u64()))
     {
         return Err(BAIL_EXIT);
     }
 
-    let input = input_vec.iter().map(|belt| belt.0).collect::<Vec<_>>();
+    let input = input_vec
+        .iter()
+        .map(|belt| belt.as_u64())
+        .collect::<Vec<_>>();
     tip5::hash::try_absorb(&mut sponge, &input)?;
 
     // update sponge in door

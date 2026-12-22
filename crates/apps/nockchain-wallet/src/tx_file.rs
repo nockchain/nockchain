@@ -458,7 +458,7 @@ mod tests {
 
         let sc = SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(
             1,
-            vec![Hash::from_limbs(&[11, 0, 0, 0, 0])],
+            vec![Hash::try_from_limbs(&[11, 0, 0, 0, 0]).expect("valid limbs")],
         ))]);
         let leaf = sc.hash_digest().expect("spend-condition digest");
         let first = FirstName::from_lock_root(&leaf).expect("stub first-name");

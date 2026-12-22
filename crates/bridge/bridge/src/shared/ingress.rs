@@ -552,8 +552,8 @@ impl BridgeIngress for IngressService {
                 match (base_hash, nock_hash) {
                     (Some(base_arr), Some(nock_arr)) => {
                         match (
-                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&base_arr),
-                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&nock_arr),
+                            crate::shared::types::Tip5Hash::try_from_be_limb_bytes(&base_arr),
+                            crate::shared::types::Tip5Hash::try_from_be_limb_bytes(&nock_arr),
                         ) {
                             (Ok(base_hash), Ok(nock_hash)) => {
                                 Some(crate::shared::types::StopLastBlocks {
@@ -980,7 +980,7 @@ mod tests {
     }
 
     fn make_hash(seed: u64) -> Tip5Hash {
-        Tip5Hash::from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+        Tip5Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     fn make_entry(

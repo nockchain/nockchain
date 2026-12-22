@@ -8,7 +8,6 @@ use nockvm::jets::JetErr;
 use nockvm::noun::NounSpace;
 use noun_serde::{NounDecode, NounEncode};
 use num_traits::Pow;
-use rkyv::{Archive, Deserialize, Serialize};
 use serde::de::Error as SerdeError;
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 use tracing::debug;
@@ -23,28 +22,20 @@ pub const R2: u128 = 18446744065119617025;
 pub const H: u64 = 20033703337;
 pub const ORDER: u64 = 2_u64.pow(32);
 
-#[derive(
-    Archive,
-    Deserialize,
-    Serialize,
-    Copy,
-    Clone,
-    Debug,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 /// Prime-field element modulo [`PRIME`].
 ///
-/// Do not blanket-convert with `D(belt.0)` when encoding nouns. A `Belt` value
-/// may be valid in the field but still exceed the atom direct-immediate limit
-/// (`DIRECT_MAX`). Always allocate through `Atom::new` (or equivalent) so large
-/// field elements are encoded correctly.
-pub struct Belt(pub u64);
+/// The inner `u64` is private so external code cannot construct an out-of-field
+/// value (`>= PRIME`). Use [`Belt::try_from`] for runtime inputs,
+/// [`Belt::new_const`] for checked compile-time constants, or [`Belt::from`]
+/// for `u32` values.
+///
+/// Do not blanket-convert with `D(belt.as_u64())` when encoding nouns. A `Belt`
+/// value may be valid in the field but still exceed the atom direct-immediate
+/// limit (`DIRECT_MAX`). Always allocate through `Atom::new` (or equivalent) so
+/// large field elements are encoded correctly.
+pub struct Belt(u64);
 
 impl LowerHex for Belt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,7 +61,7 @@ impl<'de> SerdeDeserialize<'de> for Belt {
         if !based_check(value) {
             return Err(SerdeError::custom("Belt value not based"));
         }
-        Ok(Belt(value))
+        Ok(Self::from_reduced(value))
     }
 }
 
@@ -79,16 +70,14 @@ pub fn based_check(a: u64) -> bool {
     a < PRIME
 }
 
-#[macro_export]
-macro_rules! based {
-    ( $( $x:expr ),* ) => {
-      {
-          $(
-              debug_assert!($crate::belt::based_check($x), "element must be inside the field\r");
-          )*
-      }
-    };
+#[inline(always)]
+pub fn all_based(words: &[u64]) -> bool {
+    words
+        .iter()
+        .fold(0u64, |bad, &w| bad | u64::from(w >= PRIME))
+        == 0
 }
+
 // Manual implementation for Belt to encode/decode as atom
 impl NounEncode for Belt {
     fn to_noun<A: nockvm::noun::NounAllocator>(&self, allocator: &mut A) -> nockvm::noun::Noun {
@@ -109,12 +98,8 @@ impl NounDecode for Belt {
         let value = atom
             .as_u64()
             .map_err(|_| noun_serde::NounDecodeError::Custom("Belt value too large".to_string()))?;
-        if !based_check(value) {
-            return Err(noun_serde::NounDecodeError::Custom(
-                "Belt value not based".to_string(),
-            ));
-        }
-        Ok(Belt(value))
+        Self::try_from(value)
+            .map_err(|_| noun_serde::NounDecodeError::Custom("Belt value not based".to_string()))
     }
 }
 
@@ -131,24 +116,63 @@ const ROOTS: &[u64] = &[
 ];
 
 impl Belt {
+    /// Construct a `Belt` from a value known to be `< PRIME`, panicking if out of range.
+    /// Intended for compile-time constants and fixed literals.
     #[inline(always)]
-    pub fn zero() -> Self {
-        Belt(Default::default())
+    pub const fn new_const(v: u64) -> Self {
+        assert!(v < PRIME, "Belt value must be < PRIME");
+        Self(v)
+    }
+
+    /// Construct a `Belt` from a `u32` (always `< PRIME`).
+    #[inline(always)]
+    pub const fn from_u32(v: u32) -> Self {
+        Self(v as u64)
+    }
+
+    /// Return the underlying canonical `u64` field representative (`< PRIME`).
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Wrap a pre-reduced field element known to satisfy `< PRIME`.
+    #[inline(always)]
+    pub(crate) const fn from_reduced(v: u64) -> Self {
+        debug_assert!(v < PRIME);
+        Self(v)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn from_raw_unchecked_for_test(v: u64) -> Self {
+        Self(v)
     }
 
     #[inline(always)]
-    pub fn one() -> Self {
+    pub const fn zero() -> Self {
+        Belt(0)
+    }
+
+    #[inline(always)]
+    pub const fn one() -> Self {
         Belt(1)
     }
 
     #[inline(always)]
-    pub fn is_zero(&self) -> bool {
+    pub const fn is_zero(&self) -> bool {
         self.0 == 0
     }
 
     #[inline(always)]
-    pub fn is_one(&self) -> bool {
+    pub const fn is_one(&self) -> bool {
         self.0 == 1
+    }
+
+    /// Raise this field element to a `u64` exponent modulo `PRIME`.
+    #[inline(always)]
+    pub fn pow_u64(self, exp: u64) -> Self {
+        Self::from_reduced(bpow(self.0, exp))
     }
 
     #[inline(always)]
@@ -168,12 +192,12 @@ impl Belt {
             debug!("ordered_root: not power of two");
             return Err(FieldError::OrderedRootError);
         }
-        Ok(ROOTS[log_of_self as usize].into())
+        Ok(Self::from_reduced(ROOTS[log_of_self as usize]))
     }
 
     #[inline(always)]
     pub fn inv(&self) -> Self {
-        Belt(binv(self.0))
+        Self::from_reduced(binv(self.0))
     }
 }
 
@@ -269,20 +293,25 @@ impl AsRef<u64> for Belt {
     }
 }
 
+impl TryFrom<u64> for Belt {
+    type Error = ();
+
+    #[inline(always)]
+    fn try_from(v: u64) -> Result<Self, Self::Error> {
+        if based_check(v) {
+            Ok(Self(v))
+        } else {
+            Err(())
+        }
+    }
+}
+
 impl TryFrom<&u64> for Belt {
     type Error = ();
 
     #[inline(always)]
-    fn try_from(f: &u64) -> Result<Self, Self::Error> {
-        based!(*f);
-        Ok(Belt(*f))
-    }
-}
-
-impl From<u64> for Belt {
-    #[inline(always)]
-    fn from(f: u64) -> Self {
-        Belt(f)
+    fn try_from(v: &u64) -> Result<Self, Self::Error> {
+        Self::try_from(*v)
     }
 }
 
@@ -338,24 +367,16 @@ pub fn mont_reduction(a: u128) -> u64 {
 
 #[inline(always)]
 pub fn montiply(a: u64, b: u64) -> u64 {
-    based!(a);
-    based!(b);
-
     mont_reduction((a as u128) * (b as u128))
 }
 
 #[inline(always)]
 pub fn montify(a: u64) -> u64 {
-    based!(a);
-
     mont_reduction((a as u128) * R2)
 }
 
 #[inline(always)]
 pub fn badd(a: u64, b: u64) -> u64 {
-    based!(a);
-    based!(b);
-
     let b = PRIME.wrapping_sub(b);
     let (r, c) = a.overflowing_sub(b);
     let adj = 0u32.wrapping_sub(c as u32);
@@ -364,7 +385,6 @@ pub fn badd(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub fn bneg(a: u64) -> u64 {
-    based!(a);
     if a != 0 {
         PRIME - a
     } else {
@@ -374,9 +394,6 @@ pub fn bneg(a: u64) -> u64 {
 
 #[inline(always)]
 pub fn bsub(a: u64, b: u64) -> u64 {
-    based!(a);
-    based!(b);
-
     let (r, c) = a.overflowing_sub(b);
     let adj = 0u32.wrapping_sub(c as u32);
     r.wrapping_sub(adj as u64)
@@ -429,14 +446,11 @@ pub fn reduce_159(low: u64, mid: u32, high: u64) -> u64 {
 
 #[inline(always)]
 pub fn bmul(a: u64, b: u64) -> u64 {
-    based!(a);
-    based!(b);
     reduce((a as u128) * (b as u128))
 }
 
 #[inline(always)]
 pub fn binv(a: u64) -> u64 {
-    based!(a);
     let y = montify(a);
     let y2 = montiply(y, montiply(y, y));
     let y3 = montiply(y, montiply(y2, y2));
@@ -447,12 +461,11 @@ pub fn binv(a: u64) -> u64 {
     let y31 = montiply(y, montiply(y30, y30));
     let dup = montiply(montwopow(y31, 32), y31);
 
-    mont_reduction(montiply(y, montiply(dup, dup)).into())
+    mont_reduction(montiply(y, montiply(dup, dup)) as u128)
 }
 
 #[inline(always)]
 pub fn montwopow(a: u64, b: u32) -> u64 {
-    based!(a);
     // if b == 0 {
     //     return a;
     // }
@@ -466,9 +479,6 @@ pub fn montwopow(a: u64, b: u32) -> u64 {
 
 #[inline(always)]
 pub fn bpow(mut a: u64, mut b: u64) -> u64 {
-    based!(a);
-    based!(b);
-
     let mut c: u64 = 1;
     if b == 0 {
         return c;
@@ -485,4 +495,73 @@ pub fn bpow(mut a: u64, mut b: u64) -> u64 {
         }
     }
     reduce((c as u128) * (a as u128))
+}
+
+#[cfg(test)]
+mod tests {
+    use nockvm::mem::{NockStack, NOCK_STACK_SIZE_TINY};
+    use nockvm::noun::{Atom, IndirectAtom, D, T};
+
+    use super::*;
+
+    #[test]
+    fn all_based_boundaries() {
+        assert!(all_based(&[]));
+        assert!(all_based(&[0, 1, PRIME - 1]));
+        assert!(!all_based(&[PRIME]));
+        assert!(!all_based(&[PRIME, 1, 2]));
+        assert!(!all_based(&[1, PRIME, 2]));
+        assert!(!all_based(&[1, 2, PRIME]));
+        assert!(!all_based(&[PRIME + 1]));
+        assert!(!all_based(&[u64::MAX]));
+    }
+
+    #[test]
+    fn belt_try_from_and_noun_decode_reject_out_of_field() {
+        assert_eq!(Belt::try_from(0u64), Ok(Belt(0)));
+        assert_eq!(Belt::try_from(PRIME - 1), Ok(Belt(PRIME - 1)));
+        assert_eq!(Belt::try_from(&(PRIME - 1)), Ok(Belt(PRIME - 1)));
+
+        for bad in [PRIME, PRIME + 1, u64::MAX] {
+            assert_eq!(Belt::try_from(bad), Err(()));
+            assert_eq!(Belt::try_from(&bad), Err(()));
+        }
+
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        for ok_word in [0u64, 42, PRIME - 1] {
+            let noun = Atom::new(&mut stack, ok_word).as_noun();
+            let space = stack.noun_space();
+            assert_eq!(
+                Belt::from_noun(&noun, &space).expect("valid belt atom decodes"),
+                Belt(ok_word)
+            );
+        }
+
+        for bad_word in [PRIME, PRIME + 1, u64::MAX] {
+            let noun = Atom::new(&mut stack, bad_word).as_noun();
+            let space = stack.noun_space();
+            assert!(Belt::from_noun(&noun, &space).is_err());
+        }
+
+        let two_64 =
+            unsafe { IndirectAtom::new_raw(&mut stack, 2, [0u64, 1u64].as_ptr()) }.as_noun();
+        let cell = T(&mut stack, &[D(1), D(2)]);
+        let space = stack.noun_space();
+        assert!(Belt::from_noun(&two_64, &space).is_err());
+        assert!(Belt::from_noun(&cell, &space).is_err());
+    }
+
+    #[test]
+    fn belt_const_and_u32_constructors_and_pow_u64() {
+        assert_eq!(Belt::new_const(0).as_u64(), 0);
+        assert_eq!(Belt::new_const(PRIME - 1).as_u64(), PRIME - 1);
+        assert_eq!(Belt::from_u32(u32::MAX).as_u64(), u32::MAX as u64);
+        assert_eq!(Belt::new_const(7).pow_u64(13).as_u64(), bpow(7, 13));
+    }
+
+    #[test]
+    #[should_panic(expected = "Belt value must be < PRIME")]
+    fn belt_new_const_panics_at_prime() {
+        let _ = Belt::new_const(PRIME);
+    }
 }

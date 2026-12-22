@@ -1201,15 +1201,15 @@ mod tests {
 
     fn candidate(nonce: u64) -> DepositSettlementCandidate {
         let proposal = NockDepositRequestData {
-            tx_id: Tip5Hash::from_limbs(&[nonce, 5, 7, 9, 11]),
+            tx_id: Tip5Hash::try_from_limbs(&[nonce, 5, 7, 9, 11]).expect("based"),
             name: Name::new(
-                Tip5Hash::from_limbs(&[nonce, 11, 12, 13, 14]),
-                Tip5Hash::from_limbs(&[nonce, 15, 16, 17, 18]),
+                Tip5Hash::try_from_limbs(&[nonce, 11, 12, 13, 14]).expect("based"),
+                Tip5Hash::try_from_limbs(&[nonce, 15, 16, 17, 18]).expect("based"),
             ),
             recipient: EthAddress([0x41; 20]),
             amount: 64_000 + nonce,
             block_height: 100 + nonce,
-            as_of: Tip5Hash::from_limbs(&[nonce, 19, 20, 21, 22]),
+            as_of: Tip5Hash::try_from_limbs(&[nonce, 19, 20, 21, 22]).expect("based"),
             nonce,
         };
         DepositSettlementCandidate {

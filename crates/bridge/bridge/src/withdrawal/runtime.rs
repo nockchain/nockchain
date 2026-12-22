@@ -296,10 +296,22 @@ mod tests {
             base_event_id: crate::shared::types::BaseEventId(
                 (0..32).map(|offset| offset + 1).collect(),
             ),
-            recipient: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            recipient: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             amount: 11,
             base_batch_end: 57_600,
-            as_of: Tip5Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+            as_of: Tip5Hash([
+                Belt::new_const(6),
+                Belt::new_const(7),
+                Belt::new_const(8),
+                Belt::new_const(9),
+                Belt::new_const(10),
+            ]),
         }
     }
 

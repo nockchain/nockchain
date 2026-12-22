@@ -1311,10 +1311,10 @@ impl BlockExplorerCache {
 
         self.metrics
             .block_explorer_heaviest_height
-            .swap(height.0 .0 as f64);
+            .swap(height.0.as_u64() as f64);
 
-        debug!("peek_heaviest_chain success: height={}", height.0 .0);
-        Ok((height.0 .0, hash)) // Extract u64 from BlockHeight(Belt)
+        debug!("peek_heaviest_chain success: height={}", height.0.as_u64());
+        Ok((height.0.as_u64(), hash)) // Extract u64 from BlockHeight(Belt)
     }
 
     /// Peek /heaviest-block ~ to get heaviest block's full page data.
@@ -2001,7 +2001,7 @@ impl BlockRangeEntry {
         let tx_ids = extract_tx_ids_from_map(&page_and_txs.tail())?;
 
         Ok(Self {
-            height: height.0 .0,
+            height: height.0.as_u64(),
             block_id,
             parent_id: page_header.parent,
             timestamp: page_header.timestamp,
@@ -2521,11 +2521,21 @@ fn build_transaction_details_v1(
 
 fn hash_to_proto(hash: &Hash) -> pb_common::Hash {
     pb_common::Hash {
-        belt_1: Some(pb_common::Belt { value: hash.0[0].0 }),
-        belt_2: Some(pb_common::Belt { value: hash.0[1].0 }),
-        belt_3: Some(pb_common::Belt { value: hash.0[2].0 }),
-        belt_4: Some(pb_common::Belt { value: hash.0[3].0 }),
-        belt_5: Some(pb_common::Belt { value: hash.0[4].0 }),
+        belt_1: Some(pb_common::Belt {
+            value: hash.0[0].as_u64(),
+        }),
+        belt_2: Some(pb_common::Belt {
+            value: hash.0[1].as_u64(),
+        }),
+        belt_3: Some(pb_common::Belt {
+            value: hash.0[2].as_u64(),
+        }),
+        belt_4: Some(pb_common::Belt {
+            value: hash.0[3].as_u64(),
+        }),
+        belt_5: Some(pb_common::Belt {
+            value: hash.0[4].as_u64(),
+        }),
     }
 }
 
@@ -2558,7 +2568,7 @@ fn lock_summary(lock: &Lock) -> String {
 impl FullPageDetails {
     fn from_noun_handle(noun: &NounHandle) -> std::result::Result<Self, NounDecodeError> {
         let cell = noun.as_cell().map_err(|_| NounDecodeError::ExpectedCell)?;
-        let height = BlockHeight::from_noun_handle(&cell.head())?.0 .0;
+        let height = BlockHeight::from_noun_handle(&cell.head())?.0.as_u64();
 
         let tail = cell
             .tail()
@@ -3369,7 +3379,7 @@ pub(super) mod tests {
         let mut slab: NounSlab = NounSlab::new();
 
         // Test that BlockHeight encodes as a simple atom
-        let height = BlockHeight(Belt(105));
+        let height = BlockHeight(Belt::new_const(105));
         let height_noun = height.to_noun(&mut slab);
         let space = slab.noun_space();
 
@@ -3393,7 +3403,7 @@ pub(super) mod tests {
         match result_height {
             Ok(h) => {
                 println!("BlockHeight decoded correctly: {:?}", h);
-                assert_eq!(h.0 .0, 105);
+                assert_eq!(h.0.as_u64(), 105);
             }
             Err(e) => {
                 panic!("Failed to decode as BlockHeight: {:?}", e);
@@ -3409,26 +3419,44 @@ pub(super) mod tests {
         // [page-number block-id page (z-map tx-id tx)]
 
         // page-number as Belt (atom)
-        let height = BlockHeight(Belt(42));
+        let height = BlockHeight(Belt::new_const(42));
         let height_noun = height.to_noun(&mut slab);
 
         // block-id as Hash [Belt; 5]
-        let block_id = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
+        let block_id = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
         let block_id_noun = block_id.to_noun(&mut slab);
 
         // page structure: [digest pow parent tx-ids coinbase timestamp epoch-counter target accumulated-work height msg]
-        let digest = Hash([Belt(10), Belt(11), Belt(12), Belt(13), Belt(14)]);
+        let digest = Hash([
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+            Belt::new_const(13),
+            Belt::new_const(14),
+        ]);
         let proof_node = nockvm::noun::T(&mut slab, &[nockvm::noun::D(1), nockvm::noun::D(2)]);
         let proof_list = nockvm::noun::T(&mut slab, &[proof_node, nockvm::noun::D(0)]);
         let pow = nockvm::noun::T(&mut slab, &[nockvm::noun::D(0), proof_list]);
         let tx_ids_set = nockvm::noun::D(0); // empty z-set
         let coinbase = nockvm::noun::D(0);
-        let timestamp = Belt(1234567890);
-        let epoch_counter = Belt(0);
-        let target = Belt(100);
-        let accumulated_work = Belt(500);
-        let page_height = Belt(42);
-        let parent = Hash([Belt(20), Belt(21), Belt(22), Belt(23), Belt(24)]);
+        let timestamp = Belt::new_const(1234567890);
+        let epoch_counter = Belt::new_const(0);
+        let target = Belt::new_const(100);
+        let accumulated_work = Belt::new_const(500);
+        let page_height = Belt::new_const(42);
+        let parent = Hash([
+            Belt::new_const(20),
+            Belt::new_const(21),
+            Belt::new_const(22),
+            Belt::new_const(23),
+            Belt::new_const(24),
+        ]);
         let msg = nockvm::noun::D(0);
 
         // Create all nouns first to avoid borrow checker issues
@@ -3474,22 +3502,40 @@ pub(super) mod tests {
     fn test_full_page_details_reports_jammed_page_bytes() {
         let mut slab: NounSlab = NounSlab::new();
 
-        let height = BlockHeight(Belt(42));
+        let height = BlockHeight(Belt::new_const(42));
         let height_noun = height.to_noun(&mut slab);
 
-        let block_id = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
+        let block_id = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
         let block_id_noun = block_id.to_noun(&mut slab);
 
-        let digest = Hash([Belt(10), Belt(11), Belt(12), Belt(13), Belt(14)]);
+        let digest = Hash([
+            Belt::new_const(10),
+            Belt::new_const(11),
+            Belt::new_const(12),
+            Belt::new_const(13),
+            Belt::new_const(14),
+        ]);
         let pow = nockvm::noun::D(0);
         let tx_ids_set = nockvm::noun::D(0);
         let coinbase = nockvm::noun::D(0);
-        let timestamp = Belt(1234567890);
-        let epoch_counter = Belt(0);
-        let target = Belt(100);
-        let accumulated_work = Belt(500);
-        let page_height = Belt(42);
-        let parent = Hash([Belt(20), Belt(21), Belt(22), Belt(23), Belt(24)]);
+        let timestamp = Belt::new_const(1234567890);
+        let epoch_counter = Belt::new_const(0);
+        let target = Belt::new_const(100);
+        let accumulated_work = Belt::new_const(500);
+        let page_height = Belt::new_const(42);
+        let parent = Hash([
+            Belt::new_const(20),
+            Belt::new_const(21),
+            Belt::new_const(22),
+            Belt::new_const(23),
+            Belt::new_const(24),
+        ]);
         let msg = nockvm::noun::D(0);
 
         let digest_noun = digest.to_noun(&mut slab);
@@ -3663,12 +3709,30 @@ pub(super) mod tests {
     }
 
     async fn transaction_details_for_version(version: Version, total_size: u64) {
-        let block_id = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
-        let tx_id = Hash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]);
+        let block_id = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
+        let tx_id = Hash([
+            Belt::new_const(6),
+            Belt::new_const(7),
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+        ]);
         let meta = BlockMetadata {
             height: 42,
             block_id: block_id.clone(),
-            parent_id: Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+            parent_id: Hash([
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
+                Belt::new_const(15),
+            ]),
             timestamp: 12345,
             tx_ids: vec![tx_id.clone()],
         };
@@ -3796,7 +3860,7 @@ pub(super) mod tests {
         fn encode_heaviest_chain(&self) -> NounSlab {
             let mut slab = NounSlab::new();
             let noun = Some(Some((
-                BlockHeight(Belt(self.heaviest_height)),
+                BlockHeight(Belt::try_from(self.heaviest_height).expect("based")),
                 test_hash(self.heaviest_height + 10),
             )))
             .to_noun(&mut slab);
@@ -4329,7 +4393,7 @@ pub(super) mod tests {
                     assert_eq!(tag, "heaviest-chain");
                     let mut slab = NounSlab::new();
                     let tip = Some(Some((
-                        BlockHeight(Belt(state.height)),
+                        BlockHeight(Belt::try_from(state.height).expect("based")),
                         Self::block_id(
                             if state.height < state.fork_height {
                                 0
@@ -4933,7 +4997,7 @@ pub(super) mod tests {
         let cache = new_cache();
         let first = ReorgHandle::suffix_tx();
         let mut second = first.clone();
-        second.0[0].0 += 1;
+        second.0[0] = second.0[0] + Belt::one();
         let first_b58 = first.to_base58();
         let second_b58 = second.to_base58();
         let prefix = &first_b58[..8];
@@ -5609,17 +5673,18 @@ pub(super) mod tests {
     }
 
     fn test_hash(seed: u64) -> Hash {
-        Hash([Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4), Belt(seed + 5)])
+        Hash::try_from_limbs(&[seed + 1, seed + 2, seed + 3, seed + 4, seed + 5]).expect("based")
     }
 
     fn test_block_range_entry(height: u64) -> BlockRangeEntryNoun {
         let digest = test_hash(height + 10);
         BlockRangeEntryNoun {
-            height: BlockHeight(Belt(height)),
+            height: BlockHeight(Belt::try_from(height).expect("based")),
             tail: BlockRangeEntryTail {
                 block_id: digest.clone(),
                 tail: PageAndTxs {
                     page: Page {
+                        version: nockchain_types::tx_engine::common::PageVersion::V1,
                         digest,
                         pow: None,
                         parent: test_hash(height + 9),

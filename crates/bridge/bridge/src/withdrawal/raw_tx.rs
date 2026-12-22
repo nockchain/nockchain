@@ -83,7 +83,7 @@ impl TryFrom<&nockchain_types::v1::Transaction> for SubmittedRawTx {
             nockchain_types::v1::Transaction::V1(tx) => {
                 let version = Version::V1;
                 let spends = apply_witness_data_to_spends(&tx.spends, &tx.witness_data)?;
-                let id = Hash::from_limbs(&[0, 0, 0, 0, 0]);
+                let id = Hash([nockchain_math::belt::Belt::zero(); 5]);
                 let raw_tx = canonicalize_raw_tx_for_submission(nockchain_types::v1::RawTx {
                     version,
                     id,
@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     fn sample_hash(seed: u64) -> Hash {
-        Hash::from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+        Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     #[test]

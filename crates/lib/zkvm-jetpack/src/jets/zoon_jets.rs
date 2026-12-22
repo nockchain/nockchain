@@ -45,7 +45,7 @@ use nockchain_math::zoon::common::{dor_tip, lth_tip, DefaultTipHasher};
 use nockchain_math::zoon::zmap::{z_map_put, z_map_rep};
 use nockchain_math::zoon::zset::{z_set_bif, z_set_dif, z_set_put};
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_EXIT, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT};
 use nockvm::jets::JetErr;
 use nockvm::noun::{Cell, CellMemory, Noun, NounAllocator, NounSpace, D, NO, T, YES};
 use nockvm_macros::tas;
@@ -270,7 +270,7 @@ fn z_map_to_h_map<A: NounAllocator>(
         return Ok(h_map_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -294,7 +294,7 @@ fn z_set_to_h_set<A: NounAllocator>(
         return Ok(h_set_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -317,7 +317,7 @@ fn z_mip_to_h_mip<A: NounAllocator>(
         return Ok(h_map_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -345,7 +345,7 @@ fn z_map_to_hashed_h_map<A: NounAllocator>(
         return Ok(h_map_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -369,7 +369,7 @@ fn z_balance_mip_to_h_mip_with_blocks<A: NounAllocator>(
         return Ok(h_map_empty());
     }
     if balance.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     // Parent links decide only the fast-path order. They do not define the
@@ -434,7 +434,7 @@ fn z_balance_mip_to_h_mip_with_blocks<A: NounAllocator>(
     let mut outer_entries = Vec::with_capacity(state.snapshots.len());
     for index in 0..state.snapshots.len() {
         let key = state.snapshots[index].block_id;
-        let value = state.converted[index].ok_or(BAIL_FAIL)?;
+        let value = state.converted[index].ok_or(JetErr::Punt)?;
         outer_entries.push(HMapEntry {
             noun: T(state.stack, &[key, value]),
             key,
@@ -523,7 +523,7 @@ impl<A: NounAllocator> BalanceConversionState<'_, A> {
             self.store_conversion(path_index, converted);
         }
 
-        self.converted[index].ok_or(BAIL_FAIL)
+        self.converted[index].ok_or(JetErr::Punt)
     }
 
     fn cached_conversion(&mut self, index: usize) -> Option<Noun> {
@@ -591,7 +591,7 @@ fn collect_block_parents(
 }
 
 fn local_page_parent(page: Noun, space: &NounSpace) -> Result<Noun, JetErr> {
-    let page_cell = page.in_space(space).as_cell().map_err(|_| BAIL_FAIL)?;
+    let page_cell = page.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
     if page_cell.head().noun().is_atom() {
         slot(page, 30, space)
     } else {
@@ -609,7 +609,7 @@ fn z_jug_to_h_jug<A: NounAllocator>(
         return Ok(h_map_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -637,7 +637,7 @@ fn z_set_to_hashed_h_set<A: NounAllocator>(
         return Ok(h_set_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -665,7 +665,7 @@ where
         return Ok(h_map_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -705,7 +705,7 @@ fn z_set_to_h_set_with<A: NounAllocator>(
         return Ok(h_set_empty());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let tree_key = noun_identity(tree);
@@ -742,7 +742,7 @@ fn collect_z_map_entries(
             continue;
         }
         if node.is_atom() {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
 
         let [entry, left, right] = node.uncell(space)?;
@@ -765,7 +765,7 @@ fn collect_z_set_items(tree: Noun, space: &NounSpace, items: &mut Vec<Noun>) -> 
             continue;
         }
         if node.is_atom() {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
 
         let [value, left, right] = node.uncell(space)?;
@@ -838,7 +838,7 @@ fn collect_z_map_diff<A: NounAllocator>(
         return Ok(());
     }
     if parent_z.is_atom() || child_z.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let [parent_entry, parent_left, parent_right] = parent_z.uncell(space)?;
@@ -875,7 +875,7 @@ fn collect_rotated_z_map_diff<A: NounAllocator>(
     let parent_len = count_z_map_entries_limited(parent_z, Z_DIFF_ROTATION_ENTRY_LIMIT + 1, space)?;
     let child_len = count_z_map_entries_limited(child_z, Z_DIFF_ROTATION_ENTRY_LIMIT + 1, space)?;
     if parent_len + child_len > Z_DIFF_ROTATION_ENTRY_LIMIT {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let mut parent_entries = Vec::with_capacity(parent_len);
@@ -889,7 +889,7 @@ fn collect_rotated_z_map_diff<A: NounAllocator>(
             .insert(entry.key_hash, (entry.key, entry.value))
             .is_some()
         {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
 
@@ -899,7 +899,7 @@ fn collect_rotated_z_map_diff<A: NounAllocator>(
             .insert(entry.key_hash, (entry.key, entry.value))
             .is_some()
         {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
 
@@ -934,12 +934,12 @@ fn collect_z_map_put_actions(
         return Ok(());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let [entry, left, right] = tree.uncell(space)?;
     let [key, value] = entry.uncell(space)?;
-    small_hashed_key_from_noun(key, space).ok_or(BAIL_FAIL)?;
+    small_hashed_key_from_noun(key, space).ok_or(JetErr::Punt)?;
     actions.push(HMapDiffAction::Put { key, value });
     collect_z_map_put_actions(left, space, actions)?;
     collect_z_map_put_actions(right, space, actions)
@@ -954,12 +954,12 @@ fn collect_z_map_del_actions(
         return Ok(());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let [entry, left, right] = tree.uncell(space)?;
     let [key, _value] = entry.uncell(space)?;
-    small_hashed_key_from_noun(key, space).ok_or(BAIL_FAIL)?;
+    small_hashed_key_from_noun(key, space).ok_or(JetErr::Punt)?;
     actions.push(HMapDiffAction::Del { key });
     collect_z_map_del_actions(left, space, actions)?;
     collect_z_map_del_actions(right, space, actions)
@@ -974,13 +974,13 @@ fn collect_z_map_diff_entries(
         return Ok(());
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     let [entry, left, right] = tree.uncell(space)?;
     let [key, value] = entry.uncell(space)?;
     entries.push(ZMapDiffEntry {
-        key_hash: small_hashed_key_from_noun(key, space).ok_or(BAIL_FAIL)?,
+        key_hash: small_hashed_key_from_noun(key, space).ok_or(JetErr::Punt)?,
         key,
         value,
     });
@@ -997,7 +997,7 @@ fn count_z_map_entries_limited(
         return Ok(0);
     }
     if tree.is_atom() {
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
     if limit == 0 {
         return Ok(1);
@@ -1236,7 +1236,8 @@ fn small_digest_from_noun(noun: Noun, space: &NounSpace) -> Option<[u64; 5]> {
 }
 
 fn atom_to_u64_opt(noun: Noun, space: &NounSpace) -> Option<u64> {
-    noun.in_space(space).as_atom().ok()?.as_u64().ok()
+    let value = noun.in_space(space).as_atom().ok()?.as_u64().ok()?;
+    nockchain_math::belt::based_check(value).then_some(value)
 }
 
 fn compare_h_map_build_nodes(a: &HMapBuildNode, b: &HMapBuildNode) -> Ordering {
@@ -1294,7 +1295,7 @@ fn ensure_strict_h_map_order(nodes: &[HMapBuildNode]) -> Result<(), JetErr> {
         if descending_gor_order(pair[0].digests.as_slice(), pair[1].digests.as_slice())
             == Ordering::Equal
         {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
     Ok(())
@@ -1305,7 +1306,7 @@ fn ensure_strict_h_set_order(nodes: &[HSetBuildNode]) -> Result<(), JetErr> {
         if descending_gor_order(pair[0].digests.as_slice(), pair[1].digests.as_slice())
             == Ordering::Equal
         {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
     Ok(())
@@ -1314,7 +1315,7 @@ fn ensure_strict_h_set_order(nodes: &[HSetBuildNode]) -> Result<(), JetErr> {
 fn ensure_strict_small_h_map_order(nodes: &[SmallHMapBuildNode]) -> Result<(), JetErr> {
     for pair in nodes.windows(2) {
         if pair[0].key == pair[1].key {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
     Ok(())
@@ -1323,7 +1324,7 @@ fn ensure_strict_small_h_map_order(nodes: &[SmallHMapBuildNode]) -> Result<(), J
 fn ensure_strict_small_h_set_order(nodes: &[SmallHSetBuildNode]) -> Result<(), JetErr> {
     for pair in nodes.windows(2) {
         if pair[0].key == pair[1].key {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
     }
     Ok(())
@@ -1759,8 +1760,13 @@ fn mor_hip(a: Noun, b: Noun, space: &NounSpace) -> Result<bool, JetErr> {
 }
 
 fn hashed_to_digests(noun: Noun, space: &NounSpace) -> Result<HashedKey, JetErr> {
-    if let Ok(digest) = digest_from_noun(noun, space) {
-        return Ok(HashedKey::Single(digest));
+    if unsafe { noun.raw_equals(&D(0)) } {
+        return Ok(HashedKey::List(Vec::new()));
+    }
+
+    let first_cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+    if first_cell.head().noun().is_atom() {
+        return Ok(HashedKey::Single(digest_from_noun(noun, space)?));
     }
 
     let mut rest = noun;
@@ -1768,11 +1774,11 @@ fn hashed_to_digests(noun: Noun, space: &NounSpace) -> Result<HashedKey, JetErr>
     loop {
         if unsafe { rest.raw_equals(&D(0)) } {
             if digests.len() == 1 {
-                return Err(BAIL_FAIL);
+                return Err(JetErr::Punt);
             }
             return Ok(HashedKey::List(digests));
         }
-        let cell = rest.in_space(space).as_cell().map_err(|_| BAIL_FAIL)?;
+        let cell = rest.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
         let head = cell.head().noun();
         digests.push(digest_from_noun(head, space)?);
         rest = cell.tail().noun();
@@ -1780,25 +1786,25 @@ fn hashed_to_digests(noun: Noun, space: &NounSpace) -> Result<HashedKey, JetErr>
 }
 
 fn digest_from_noun(noun: Noun, space: &NounSpace) -> Result<[u64; 5], JetErr> {
-    let first = noun.in_space(space).as_cell().map_err(|_| BAIL_FAIL)?;
+    let first = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
     let first_head = first.head().noun();
     let first_tail = first.tail().noun();
     let second = first_tail
         .in_space(space)
         .as_cell()
-        .map_err(|_| BAIL_FAIL)?;
+        .map_err(|_| JetErr::Punt)?;
     let second_head = second.head().noun();
     let second_tail = second.tail().noun();
     let third = second_tail
         .in_space(space)
         .as_cell()
-        .map_err(|_| BAIL_FAIL)?;
+        .map_err(|_| JetErr::Punt)?;
     let third_head = third.head().noun();
     let third_tail = third.tail().noun();
     let fourth = third_tail
         .in_space(space)
         .as_cell()
-        .map_err(|_| BAIL_FAIL)?;
+        .map_err(|_| JetErr::Punt)?;
     let fourth_head = fourth.head().noun();
     let fourth_tail = fourth.tail().noun();
     Ok([
@@ -1811,11 +1817,16 @@ fn digest_from_noun(noun: Noun, space: &NounSpace) -> Result<[u64; 5], JetErr> {
 }
 
 fn atom_to_u64(noun: Noun, space: &NounSpace) -> Result<u64, JetErr> {
-    noun.in_space(space)
+    let value = noun
+        .in_space(space)
         .as_atom()
-        .map_err(|_| BAIL_FAIL)?
+        .map_err(|_| JetErr::Punt)?
         .as_u64()
-        .map_err(|_| BAIL_FAIL)
+        .map_err(|_| JetErr::Punt)?;
+    if !nockchain_math::belt::based_check(value) {
+        return Err(JetErr::Punt);
+    }
+    Ok(value)
 }
 
 fn compare_digest_lists(
@@ -1923,8 +1934,16 @@ fn get_double_tip_digest(context: &mut Context, noun: Noun) -> Result<[u64; 5], 
 
     let tip_digest = get_tip_digest(context, noun)?;
     let mut input: Vec<Belt> = Vec::with_capacity(10);
-    input.extend(tip_digest.into_iter().map(Belt));
-    input.extend(tip_digest.into_iter().map(Belt));
+    input.extend(
+        tip_digest
+            .into_iter()
+            .map(|w| Belt::try_from(w).expect("tip5 digest limb must be based")),
+    );
+    input.extend(
+        tip_digest
+            .into_iter()
+            .map(|w| Belt::try_from(w).expect("tip5 digest limb must be based")),
+    );
     let digest = try_hash_10(&input)?;
 
     cache_insert_digest(context, DOUBLE_TIP_CACHE_TAG, noun, digest);
@@ -2622,7 +2641,6 @@ mod tests {
     use nockchain_math::zoon::zset::z_set_put;
     use nockvm::interpreter::Context;
     use nockvm::jets::util::test::{init_context, A};
-    use nockvm::jets::util::BAIL_FAIL;
     use nockvm::mem::NockStack;
     use nockvm::noun::{Noun, D, T};
     use nockvm::unifying_equality::unifying_equality;
@@ -2840,12 +2858,63 @@ mod tests {
 
         for bad in [malformed_atom, malformed_middle, improper_tail, singleton] {
             assert!(
-                cmp_with_jet(c, gor_hip_jet, bad, good).is_err(),
-                "gor-hip accepted malformed key {bad:?}"
+                matches!(cmp_with_jet(c, gor_hip_jet, bad, good), Err(JetErr::Punt)),
+                "gor-hip must punt on malformed key {bad:?}"
             );
             assert!(
-                cmp_with_jet(c, mor_hip_jet, good, bad).is_err(),
-                "mor-hip accepted malformed key {bad:?}"
+                matches!(cmp_with_jet(c, mor_hip_jet, good, bad), Err(JetErr::Punt)),
+                "mor-hip must punt on malformed key {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hip_jets_punt_on_lazy_malformed_second_argument() {
+        let c = &mut init_context();
+        let empty = D(0);
+        let malformed_pair = T(&mut c.stack, &[D(0), D(1)]);
+        assert!(
+            matches!(
+                cmp_with_jet(c, gor_hip_jet, empty, malformed_pair),
+                Err(JetErr::Punt)
+            ),
+            "gor-hip(~, [0 1]) must punt cleanly so Hoon laziness is preserved"
+        );
+        assert!(
+            matches!(
+                cmp_with_jet(c, mor_hip_jet, empty, malformed_pair),
+                Err(JetErr::Punt)
+            ),
+            "mor-hip(~, [0 1]) must punt cleanly so Hoon laziness is preserved"
+        );
+    }
+
+    #[test]
+    fn hip_jets_punt_on_non_based_direct_and_list_digests() {
+        let c = &mut init_context();
+        let prime = nockchain_math::belt::PRIME;
+        let prime_atom = nockvm::noun::Atom::new(&mut c.stack, prime).as_noun();
+        let good = digest(&mut c.stack, [1, 2, 3, 4, 5]);
+        let bad_direct = T(&mut c.stack, &[prime_atom, D(2), D(3), D(4), D(5)]);
+        let bad_entry = T(&mut c.stack, &[D(1), D(2), prime_atom, D(4), D(5)]);
+        let bad_list = list(&mut c.stack, &[good, bad_entry]);
+
+        for bad in [bad_direct, bad_list] {
+            assert!(
+                matches!(cmp_with_jet(c, gor_hip_jet, bad, good), Err(JetErr::Punt)),
+                "gor-hip must punt on non-based digest limb"
+            );
+            assert!(
+                matches!(cmp_with_jet(c, gor_hip_jet, good, bad), Err(JetErr::Punt)),
+                "gor-hip must punt on non-based digest limb (rhs)"
+            );
+            assert!(
+                matches!(cmp_with_jet(c, mor_hip_jet, bad, good), Err(JetErr::Punt)),
+                "mor-hip must punt on non-based digest limb"
+            );
+            assert!(
+                matches!(cmp_with_jet(c, mor_hip_jet, good, bad), Err(JetErr::Punt)),
+                "mor-hip must punt on non-based digest limb (rhs)"
             );
         }
     }
@@ -3959,7 +4028,7 @@ mod tests {
             return Ok(());
         }
         if tree.is_atom() {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
 
         let [entry, left, right] = tree.uncell(space)?;
@@ -3978,7 +4047,7 @@ mod tests {
             return Ok(());
         }
         if tree.is_atom() {
-            return Err(BAIL_FAIL);
+            return Err(JetErr::Punt);
         }
 
         let [value, left, right] = tree.uncell(space)?;

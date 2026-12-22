@@ -369,7 +369,7 @@ mod tests {
             )
             .expect("bridge lock root"),
             my_eth_key: AtomBytes(vec![]),
-            my_nock_key: SchnorrSecretKey([Belt(0); 8]),
+            my_nock_key: SchnorrSecretKey([Belt::new_const(0); 8]),
         };
         let peers = derive_peer_endpoints(&config, 1);
         assert_eq!(peers.len(), 1);

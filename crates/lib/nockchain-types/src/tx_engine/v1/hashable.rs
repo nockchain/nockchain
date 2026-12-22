@@ -43,7 +43,7 @@ where
 
 /// Hashes a `%leaf` whose payload is a single based atom.
 pub fn hash_leaf_atom(atom: u64) -> Result<Hash, HashableEncodingError> {
-    let belt = Belt::try_from(&atom).map_err(|_| HashableEncodingError::LeafAtomNotBased(atom))?;
+    let belt = Belt::try_from(atom).map_err(|_| HashableEncodingError::LeafAtomNotBased(atom))?;
     Ok(hash_leaf_belt(belt))
 }
 
@@ -52,24 +52,23 @@ pub fn hash_leaf_atom(atom: u64) -> Result<Hash, HashableEncodingError> {
 /// `leaf-sequence(atom) = [atom]`, `dyck(atom) = ~`, so the hashed belt list is
 /// exactly `[1 atom]`.
 pub fn hash_leaf_belt(belt: Belt) -> Hash {
-    let mut input = vec![Belt(1), belt];
-    Hash::from_limbs(&tip5::hash::hash_varlen(&mut input))
+    let mut input = vec![Belt::new_const(1), belt];
+    Hash::try_from_limbs(&tip5::hash::hash_varlen(&mut input))
+        .expect("tip5 hash_varlen digest limbs must be based")
 }
 
 /// Hashes the canonical null leaf `%leaf ~`.
 pub fn hash_leaf_null() -> Hash {
-    hash_leaf_belt(Belt(0))
+    hash_leaf_belt(Belt::new_const(0))
 }
 
 /// Hashes a generic hashable pair by hashing the 10 child digest limbs.
 pub fn hash_pair(left: &Hash, right: &Hash) -> Hash {
-    let mut input = left
-        .to_array()
-        .into_iter()
-        .chain(right.to_array())
-        .map(Belt)
-        .collect::<Vec<_>>();
-    Hash::from_limbs(&tip5::hash::hash_10(&mut input))
+    let mut input = Vec::with_capacity(10);
+    input.extend_from_slice(&left.0);
+    input.extend_from_slice(&right.0);
+    Hash::try_from_limbs(&tip5::hash::hash_10(&mut input))
+        .expect("tip5 hash_10 digest limbs must be based")
 }
 
 /// Hashes a hashable `(unit noun)` where the payload is a based atom.
@@ -95,12 +94,14 @@ pub fn hash_list(items: &[Hash]) -> Hash {
             })
             .collect(),
     );
-    Hash::from_limbs(&hash_owned_based_noun_varlen(&noun))
+    Hash::try_from_limbs(&hash_owned_based_noun_varlen(&noun))
+        .expect("tip5 owned based noun digest limbs must be based")
 }
 
 /// Hashes an allocator-free owned based noun using tip5 noun-hash semantics.
 pub fn hash_owned_based_noun(noun: &OwnedBasedNoun) -> Hash {
-    Hash::from_limbs(&hash_owned_based_noun_varlen(noun))
+    Hash::try_from_limbs(&hash_owned_based_noun_varlen(noun))
+        .expect("tip5 owned based noun digest limbs must be based")
 }
 
 /// Hashes a `%mary` payload from its step, original array length, and
@@ -113,7 +114,8 @@ pub fn hash_mary(
     let step_hash = hash_leaf_atom(step)?;
     let len_hash = hash_leaf_atom(array_len)?;
     let mut belt_list = normalized_belts.to_vec();
-    let belts_hash = Hash::from_limbs(&tip5::hash::hash_varlen(&mut belt_list));
+    let belts_hash = Hash::try_from_limbs(&tip5::hash::hash_varlen(&mut belt_list))
+        .expect("tip5 hash_varlen digest limbs must be based");
     Ok(hash_pair(&step_hash, &hash_pair(&len_hash, &belts_hash)))
 }
 
@@ -160,7 +162,10 @@ mod tests {
         let space = allocator.noun_space();
         do_leaf_sequence(ten_cell, &mut leaf, &space)
             .expect("manual ten-cell leaf sequence should work");
-        let mut leaf_belt = leaf.into_iter().map(Belt).collect();
+        let mut leaf_belt: Vec<Belt> = leaf
+            .into_iter()
+            .map(|v| Belt::try_from(v).expect("leaf atom must be based"))
+            .collect();
         tip5::hash::hash_10(&mut leaf_belt).to_noun(allocator)
     }
 
@@ -279,7 +284,7 @@ mod tests {
 
     #[test]
     fn hash_hashable_hash_passthrough_matches_manual_spec() {
-        let expected_hash = Hash::from_limbs(&[7, 11, 13, 17, 19]);
+        let expected_hash = Hash::try_from_limbs(&[7, 11, 13, 17, 19]).expect("valid limbs");
 
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
         let payload = expected_hash.to_noun(&mut slab);
@@ -349,7 +354,7 @@ mod tests {
 
         let expected_space = expected_slab.noun_space();
         assert_eq!(
-            Hash::from_limbs(&actual),
+            Hash::try_from_limbs(&actual).expect("valid digest limbs"),
             digest_hash(expected, &expected_space)
         );
     }
@@ -357,9 +362,9 @@ mod tests {
     #[test]
     fn direct_hash_set_matches_hashable_tree_semantics() {
         let hashes = vec![
-            Hash::from_limbs(&[1, 2, 3, 4, 5]),
-            Hash::from_limbs(&[7, 11, 13, 17, 19]),
-            Hash::from_limbs(&[23, 29, 31, 37, 41]),
+            Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("valid limbs"),
+            Hash::try_from_limbs(&[7, 11, 13, 17, 19]).expect("valid limbs"),
+            Hash::try_from_limbs(&[23, 29, 31, 37, 41]).expect("valid limbs"),
         ];
         let zset = ZSet::try_from_items(hashes).expect("hash z-set should build");
 
@@ -409,8 +414,8 @@ mod tests {
 
     #[test]
     fn hash_pair_matches_manual_ten_cell() {
-        let left = Hash::from_limbs(&[2, 3, 5, 7, 11]);
-        let right = Hash::from_limbs(&[13, 17, 19, 23, 29]);
+        let left = Hash::try_from_limbs(&[2, 3, 5, 7, 11]).expect("valid limbs");
+        let right = Hash::try_from_limbs(&[13, 17, 19, 23, 29]).expect("valid limbs");
         let actual = hash_pair(&left, &right);
 
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
@@ -421,5 +426,14 @@ mod tests {
 
         let space = slab.noun_space();
         assert_eq!(actual, digest_hash(expected, &space));
+    }
+
+    #[test]
+    fn hash_leaf_atom_rejects_non_based_values() {
+        assert!(hash_leaf_atom(PRIME - 1).is_ok());
+        for bad in [PRIME, PRIME + 1, u64::MAX] {
+            let err = hash_leaf_atom(bad).expect_err("atom >= PRIME must fail");
+            assert!(matches!(err, super::HashableEncodingError::LeafAtomNotBased(v) if v == bad));
+        }
     }
 }

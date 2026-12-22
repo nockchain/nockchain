@@ -2,7 +2,7 @@ use nockapp::noun::slab::{NockJammer, NounSlab};
 use nockchain_math::belt::{based_check, Belt};
 use nockchain_math::noun_ext::NounMathExtHandle;
 use nockchain_math::owned_based_noun::{owned_based_noun_decode_error, OwnedBasedNoun};
-use nockchain_math::structs::{collect_zmap_entries_strict, HoonList};
+use nockchain_math::structs::collect_zmap_entries_strict;
 use nockchain_math::tip5;
 use nockchain_math::zoon::common::{dor_tip, lth_tip, DefaultTipHasher, OwnedZoonError};
 use nockchain_math::zoon::zmap::{self, ZMap};
@@ -109,7 +109,7 @@ fn ensure_u64_based(value: u64, field: &'static str) -> Result<(), V1NounEncodeE
 
 fn ensure_hash_based(hash: &Hash, field: &'static str) -> Result<(), V1NounEncodeError> {
     for belt in &hash.0 {
-        ensure_u64_based(belt.0, field)?;
+        ensure_u64_based(belt.as_u64(), field)?;
     }
     Ok(())
 }
@@ -124,7 +124,7 @@ fn ensure_pubkey_based(
     field: &'static str,
 ) -> Result<(), V1NounEncodeError> {
     for belt in pubkey.0.x.0.iter().chain(pubkey.0.y.0.iter()) {
-        ensure_u64_based(belt.0, field)?;
+        ensure_u64_based(belt.as_u64(), field)?;
     }
     Ok(())
 }
@@ -134,7 +134,7 @@ fn ensure_schnorr_sig_based(
     field: &'static str,
 ) -> Result<(), V1NounEncodeError> {
     for belt in sig.chal.iter().chain(sig.sig.iter()) {
-        ensure_u64_based(belt.0, field)?;
+        ensure_u64_based(belt.as_u64(), field)?;
     }
     Ok(())
 }
@@ -1049,11 +1049,13 @@ impl NounDecode for MerkleProof {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
         let cell = noun.in_space(space).as_cell()?;
         let root = Hash::from_noun(&cell.head().noun(), space)?;
-        let path_iter = HoonList::try_from(cell.tail().noun(), space)
-            .map_err(|_| NounDecodeError::Custom("merkle proof path must be a list".into()))?;
+        let path_items = nockchain_math::structs::collect_proper_list(cell.tail().noun(), space)
+            .map_err(|_| {
+                NounDecodeError::Custom("merkle proof path must be a proper list".into())
+            })?;
 
-        let mut path = Vec::new();
-        for entry in path_iter {
+        let mut path = Vec::with_capacity(path_items.len());
+        for entry in path_items {
             path.push(Hash::from_noun(&entry, space)?);
         }
 
@@ -1214,16 +1216,16 @@ impl SpendCondition {
                 LockPrimitive::Pkh(pkh) => ensure_u64_based(pkh.m, "pkh.m")?,
                 LockPrimitive::Tim(tim) => {
                     if let Some(min) = &tim.rel.min {
-                        ensure_u64_based(min.0 .0, "tim.rel.min")?;
+                        ensure_u64_based(min.0.as_u64(), "tim.rel.min")?;
                     }
                     if let Some(max) = &tim.rel.max {
-                        ensure_u64_based(max.0 .0, "tim.rel.max")?;
+                        ensure_u64_based(max.0.as_u64(), "tim.rel.max")?;
                     }
                     if let Some(min) = &tim.abs.min {
-                        ensure_u64_based(min.0 .0, "tim.abs.min")?;
+                        ensure_u64_based(min.0.as_u64(), "tim.abs.min")?;
                     }
                     if let Some(max) = &tim.abs.max {
-                        ensure_u64_based(max.0 .0, "tim.abs.max")?;
+                        ensure_u64_based(max.0.as_u64(), "tim.abs.max")?;
                     }
                 }
                 LockPrimitive::Hax(_) | LockPrimitive::Burn => {}
@@ -1252,11 +1254,11 @@ impl NounEncode for SpendCondition {
 
 impl NounDecode for SpendCondition {
     fn from_noun(noun: &Noun, space: &NounSpace) -> Result<Self, NounDecodeError> {
-        let iter = HoonList::try_from(*noun, space)
-            .map_err(|_| NounDecodeError::Custom("spend-condition must be a list".into()))?;
+        let items = nockchain_math::structs::collect_proper_list(*noun, space)
+            .map_err(|_| NounDecodeError::Custom("spend-condition must be a proper list".into()))?;
 
-        let mut primitives = Vec::new();
-        for entry in iter {
+        let mut primitives = Vec::with_capacity(items.len());
+        for entry in items {
             primitives.push(LockPrimitive::from_noun(&entry, space)?);
         }
 
@@ -1323,7 +1325,17 @@ impl NounDecode for LockPrimitive {
                 &cell.tail().noun(),
                 space,
             )?)),
-            "brn" => Ok(LockPrimitive::Burn),
+            "brn" => {
+                let tail = cell.tail().as_atom().map_err(|_| {
+                    NounDecodeError::Custom("burn lock primitive tail must be ~ (0)".into())
+                })?;
+                if tail.as_u64() != Ok(0) {
+                    return Err(NounDecodeError::Custom(
+                        "burn lock primitive tail must be ~ (0)".into(),
+                    ));
+                }
+                Ok(LockPrimitive::Burn)
+            }
             _ => Err(NounDecodeError::InvalidEnumVariant),
         }
     }
@@ -1467,7 +1479,10 @@ impl SpendCondition {
     pub fn coinbase_pkh(pkh: Hash, coinbase_relative_min: u64) -> Self {
         let lock_tim = LockTim {
             rel: TimelockRangeRelative::new(
-                Some(BlockHeightDelta(Belt(coinbase_relative_min))),
+                Some(BlockHeightDelta(
+                    Belt::try_from(coinbase_relative_min)
+                        .expect("coinbase_relative_min must be based"),
+                )),
                 None,
             ),
             abs: TimelockRangeAbsolute::none(),
@@ -1721,7 +1736,8 @@ impl HashHashable for NoteDataValue {
 
     fn hash_digest(&self) -> Result<Hash, Self::Error> {
         Ok(match self {
-            Self::Noun(noun) => Hash::from_limbs(&noun.hashable_noun_digest()),
+            Self::Noun(noun) => Hash::try_from_limbs(&noun.hashable_noun_digest())
+                .map_err(|err| RawTxIdError::Decode(err.to_string()))?,
             _ => {
                 let mut slab = NounSlab::<NockJammer>::new();
                 let noun = self.to_noun(&mut slab);
@@ -1836,7 +1852,8 @@ impl HashHashable for [HaxPreimage] {
         hax.try_fold_tree(
             || Ok(hash_leaf_null()),
             |hash, value, left, right| {
-                let value = Hash::from_limbs(&value.hashable_noun_digest());
+                let value = Hash::try_from_limbs(&value.hashable_noun_digest())
+                    .map_err(|err| RawTxIdError::Decode(err.to_string()))?;
                 let entry = hash_pair(hash, &value);
                 Ok(hash_hashable_tuple(&[entry, left, right]))
             },
@@ -1980,12 +1997,20 @@ mod tests {
     ) -> LockPrimitive {
         LockPrimitive::Tim(LockTim {
             rel: TimelockRangeRelative {
-                min: rel_min.map(|value| BlockHeightDelta(Belt(value))),
-                max: rel_max.map(|value| BlockHeightDelta(Belt(value))),
+                min: rel_min.map(|value| {
+                    BlockHeightDelta(Belt::try_from(value).expect("test rel_min must be based"))
+                }),
+                max: rel_max.map(|value| {
+                    BlockHeightDelta(Belt::try_from(value).expect("test rel_max must be based"))
+                }),
             },
             abs: TimelockRangeAbsolute {
-                min: abs_min.map(|value| BlockHeight(Belt(value))),
-                max: abs_max.map(|value| BlockHeight(Belt(value))),
+                min: abs_min.map(|value| {
+                    BlockHeight(Belt::try_from(value).expect("test abs_min must be based"))
+                }),
+                max: abs_max.map(|value| {
+                    BlockHeight(Belt::try_from(value).expect("test abs_max must be based"))
+                }),
             },
         })
     }
@@ -2072,7 +2097,7 @@ mod tests {
         };
         let mut raw_tx = RawTx {
             version: Version::V1,
-            id: Hash::from_limbs(&[0, 0, 0, 0, 0]),
+            id: Hash::try_from_limbs(&[0, 0, 0, 0, 0]).expect("valid limbs"),
             spends: super::Spends(spends),
         };
         raw_tx.id = raw_tx
@@ -2106,8 +2131,9 @@ mod tests {
         let bridge_withdrawal_lock_metadata =
             LockMetadata::Versioned(VersionedLockMetadata::BridgeWithdrawal {
                 root: address_a.clone(),
-                beid: (1..=32).map(Belt).collect(),
-                base_hash: Hash::from_limbs(&[0x11, 0x22, 0x33, 0x44, 0x55]),
+                beid: (1u32..=32).map(Belt::from_u32).collect(),
+                base_hash: Hash::try_from_limbs(&[0x11, 0x22, 0x33, 0x44, 0x55])
+                    .expect("valid limbs"),
                 base_batch_end: 57_600,
             });
 
@@ -2270,7 +2296,7 @@ mod tests {
                 Spend::Legacy(_) => None,
             })
             .expect("fixture raw tx should contain a witness signature");
-        witness_signature.signature.chal[0].0 += 1;
+        witness_signature.signature.chal[0] = witness_signature.signature.chal[0] + Belt::one();
 
         let mutated_id = mutated.compute_id_base58().expect("mutated raw tx id");
         assert_ne!(original_id, mutated_id);
@@ -2288,7 +2314,7 @@ mod tests {
             SpendCondition::new(vec![LockPrimitive::Burn]),
             0,
             MerkleProof {
-                root: Hash::from_limbs(&[1, 0, 0, 0, 0]),
+                root: Hash::try_from_limbs(&[1, 0, 0, 0, 0]).expect("valid limbs"),
                 path: vec![],
             },
         );
@@ -2299,7 +2325,9 @@ mod tests {
         let pkh = pkh_signature.to_noun(&mut slab);
 
         let mut hax = D(0);
-        let mut key = Hash::from_limbs(&[2, 0, 0, 0, 0]).to_noun(&mut slab);
+        let mut key = Hash::try_from_limbs(&[2, 0, 0, 0, 0])
+            .expect("valid limbs")
+            .to_noun(&mut slab);
         let mut value = PRIME.to_noun(&mut slab);
         hax = zmap::z_map_put(&mut slab, &hax, &mut key, &mut value, &DefaultTipHasher)
             .expect("witness hax z-map should encode");
@@ -2492,7 +2520,10 @@ mod tests {
     #[test]
     fn lock_tree_roundtrip_preserves_leaf_count() {
         fn pkh_with_value(value: u64) -> SpendCondition {
-            pkh_condition(1, vec![Hash::from_limbs(&[value, 0, 0, 0, 0])])
+            pkh_condition(
+                1,
+                vec![Hash::try_from_limbs(&[value, 0, 0, 0, 0]).expect("valid limbs")],
+            )
         }
 
         let lock = Lock::V4(LockV4 {
@@ -2521,7 +2552,7 @@ mod tests {
         use super::super::note::{NoteData, NoteDataEntry};
         use super::{PkhSignature, Seed, Seeds, Spend1, Spends};
 
-        let hash = Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let hash = Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("valid limbs");
         let make_tx = |key: &str| RawTx {
             version: Version::V1,
             id: hash.clone(),
@@ -2545,7 +2576,7 @@ mod tests {
                         lock_root: hash.clone(),
                         note_data: NoteData::new(vec![NoteDataEntry::new(
                             key.to_string(),
-                            OwnedBasedNoun::atom(Belt(7)),
+                            OwnedBasedNoun::atom(Belt::new_const(7)),
                         )]),
                         gift: Nicks(10),
                         parent_hash: hash.clone(),
@@ -2570,13 +2601,22 @@ mod tests {
 
         let make_seed = |n: u64| Seed {
             output_source: None,
-            lock_root: Hash::from_limbs(&[n, n + 1, n + 2, n + 3, n + 4]),
+            lock_root: Hash::try_from_limbs(&[n, n + 1, n + 2, n + 3, n + 4]).expect("valid limbs"),
             note_data: NoteData::new(vec![
-                NoteDataEntry::new("alpha".to_string(), OwnedBasedNoun::atom(Belt(n))),
-                NoteDataEntry::new("beta".to_string(), OwnedBasedNoun::atom(Belt(n + 100))),
+                NoteDataEntry::new(
+                    "alpha".to_string(),
+                    OwnedBasedNoun::atom(Belt::try_from(n).expect("seed n must be based")),
+                ),
+                NoteDataEntry::new(
+                    "beta".to_string(),
+                    OwnedBasedNoun::atom(
+                        Belt::try_from(n + 100).expect("seed n+100 must be based"),
+                    ),
+                ),
             ]),
             gift: Nicks(n as usize * 10 + 1),
-            parent_hash: Hash::from_limbs(&[n + 10, n + 11, n + 12, n + 13, n + 14]),
+            parent_hash: Hash::try_from_limbs(&[n + 10, n + 11, n + 12, n + 13, n + 14])
+                .expect("valid limbs"),
         };
 
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
@@ -2603,9 +2643,12 @@ mod tests {
         assert!(unsafe { slab.equals(&mut actual, &mut expected) });
 
         let make_spend = |n: u64, fee: usize| {
-            let root = Hash::from_limbs(&[n, 2, 3, 4, 5]);
+            let root = Hash::try_from_limbs(&[n, 2, 3, 4, 5]).expect("valid limbs");
             (
-                Name::new(root.clone(), Hash::from_limbs(&[9, 8, 7, 6, n])),
+                Name::new(
+                    root.clone(),
+                    Hash::try_from_limbs(&[9, 8, 7, 6, n]).expect("valid limbs"),
+                ),
                 Spend::Witness(Spend1 {
                     witness: Witness::new(
                         LockMerkleProof::new_stub(
@@ -2633,5 +2676,101 @@ mod tests {
             .expect("multi-spend z-map should encode");
         let mut expected_spends = spends.to_noun(&mut slab);
         assert!(unsafe { slab.equals(&mut actual_spends, &mut expected_spends) });
+    }
+
+    #[test]
+    fn v1_extra_hax_preimage_mutates_tx_id_without_changing_signature_digest() {
+        let transaction = sample_transaction_fixture();
+        let mut raw_tx = raw_tx_from_transaction_fixture(&transaction);
+        let original_id = raw_tx.compute_id().expect("original tx id");
+        let Spend::Witness(ref original_spend) = raw_tx.spends.0[0].1 else {
+            panic!("fixture spend must be v1 witness spend");
+        };
+        assert!(
+            !original_spend.witness.pkh_signature.0.is_empty(),
+            "fixture spend must have at least one pkh signature"
+        );
+        for entry in &original_spend.witness.pkh_signature.0 {
+            original_spend
+                .verify_pkh_signature(entry)
+                .expect("original fixture signature must verify");
+        }
+
+        let mut preimage_slab = NounSlab::<NockJammer>::new();
+        let preimage_atom = nockvm::noun::D(7);
+        let preimage_hash =
+            crate::tx_engine::v1::hashable::hash_leaf_digest(&mut preimage_slab, preimage_atom)
+                .expect("hash preimage atom");
+        let preimage_noun =
+            nockchain_math::owned_based_noun::OwnedBasedNoun::try_atom(7).expect("atom 7 is based");
+
+        let Spend::Witness(ref mut spend) = raw_tx.spends.0[0].1 else {
+            unreachable!();
+        };
+        spend.witness.hax.push(super::HaxPreimage {
+            hash: preimage_hash,
+            value: preimage_noun,
+        });
+
+        // Signature remains valid because witness.hax is outside sig-hash,
+        // while tx-id changes because witness.hax is inside compute-id.
+        // Fixing this requires a coordinated consensus activation.
+        for entry in &spend.witness.pkh_signature.0 {
+            spend
+                .verify_pkh_signature(entry)
+                .expect("signature must remain valid after unreferenced hax append");
+        }
+        let mutated_id = raw_tx.compute_id().expect("mutated tx id");
+        assert_ne!(mutated_id, original_id);
+    }
+
+    #[test]
+    fn strict_lock_merkle_and_hashable_decoders_reject_improper_shapes() {
+        use nockvm::ext::make_tas;
+        use nockvm::noun::T;
+
+        use super::hash_hashable;
+
+        let mut slab = NounSlab::<NockJammer>::new();
+        let non_list_atom = D(99);
+        let brn_tag = make_tas(&mut slab, "brn").as_noun();
+        let burn_valid = T(&mut slab, &[brn_tag, D(0)]);
+        let burn_bad_atom = T(&mut slab, &[brn_tag, D(1)]);
+        let bad_pair = T(&mut slab, &[D(1), D(2)]);
+        let burn_bad_cell = T(&mut slab, &[brn_tag, bad_pair]);
+        let improper_sc = T(&mut slab, &[burn_valid, D(42)]);
+        let root_hash = Hash::try_from_limbs(&[1, 2, 3, 4, 5])
+            .expect("valid limbs")
+            .to_noun(&mut slab);
+        let improper_mp_tail = T(&mut slab, &[root_hash, D(42)]);
+        let improper_mp = T(&mut slab, &[root_hash, improper_mp_tail]);
+        {
+            let space = slab.noun_space();
+            assert!(Lock::from_noun(&non_list_atom, &space).is_err());
+            assert!(SpendCondition::from_noun(&non_list_atom, &space).is_err());
+            assert!(SpendCondition::from_noun(&improper_sc, &space).is_err());
+            assert!(MerkleProof::from_noun(&improper_mp, &space).is_err());
+            assert_eq!(
+                LockPrimitive::from_noun(&burn_valid, &space).expect("canonical burn decodes"),
+                LockPrimitive::Burn
+            );
+            assert!(LockPrimitive::from_noun(&burn_bad_atom, &space).is_err());
+            assert!(LockPrimitive::from_noun(&burn_bad_cell, &space).is_err());
+        }
+
+        // hash_hashable rejects improper list tails and overflowing mary step*len without panicking.
+        let leaf_tag = make_tas(&mut slab, "leaf").as_noun();
+        let leaf = T(&mut slab, &[leaf_tag, D(7)]);
+        let list_tag = make_tas(&mut slab, "list").as_noun();
+        let improper_items = T(&mut slab, &[leaf, D(42)]);
+        let improper_list = T(&mut slab, &[list_tag, improper_items]);
+        assert!(hash_hashable(&mut slab, improper_list).is_err());
+
+        let huge_len = nockvm::noun::Atom::new(&mut slab, 1u64 << 63).as_noun();
+        let mary_tag = make_tas(&mut slab, "mary").as_noun();
+        let huge_array = T(&mut slab, &[huge_len, D(0)]);
+        let huge_mary = T(&mut slab, &[D(2), huge_array]);
+        let bad_mary = T(&mut slab, &[mary_tag, huge_mary]);
+        assert!(hash_hashable(&mut slab, bad_mary).is_err());
     }
 }

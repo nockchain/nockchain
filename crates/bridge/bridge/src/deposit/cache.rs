@@ -1166,7 +1166,13 @@ mod tests {
 
     fn test_proposal() -> NockDepositRequestData {
         NockDepositRequestData {
-            tx_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            tx_id: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             name: Name::new(zero_tip5_hash(), zero_tip5_hash()),
             recipient: EthAddress::ZERO,
             amount: 1000,
@@ -1438,7 +1444,7 @@ mod tests {
         // Each needs a unique nonce to avoid eviction (same nonce + different hash triggers eviction)
         for i in 0..3 {
             let mut proposal = test_proposal();
-            proposal.as_of = Tip5Hash([Belt(i as u64); 5]);
+            proposal.as_of = Tip5Hash([Belt::try_from(i as u64).expect("based"); 5]);
             proposal.nonce = i as u64 + 1;
             let proposal_hash = proposal.compute_proposal_hash();
             let deposit_id = DepositId::from_effect_payload(&proposal);

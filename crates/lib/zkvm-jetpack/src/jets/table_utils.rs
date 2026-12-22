@@ -1,11 +1,11 @@
-use nockvm::jets::util::BAIL_FAIL;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Noun, NounSpace};
 
 use crate::form::belt::Belt;
 use crate::form::felt::*;
 use crate::form::mary::*;
-use crate::form::structs::HoonList;
+use crate::form::noun_ext::NounMathExt;
+use crate::form::structs::collect_proper_list;
 
 pub const NUM_EXT_CHALS: u32 = 42;
 pub const NUM_MEGA_EXT_CHALS: u32 = 36;
@@ -121,16 +121,23 @@ pub fn init_mega_ext_chals_from_belts(chals: &[Belt]) -> Result<MegaExtChals, Je
 
 fn belts_from_noun(chals: Noun, space: &NounSpace, capacity: usize) -> Result<Vec<Belt>, JetErr> {
     let mut belts = Vec::<Belt>::with_capacity(capacity);
-    for b in HoonList::try_from(chals, space)?.into_iter() {
-        belts.push(Belt(b.in_space(space).as_atom()?.as_u64()?));
+    for b in collect_proper_list(chals, space).map_err(|_| JetErr::Punt)? {
+        belts.push(b.as_belt(space).map_err(|_| JetErr::Punt)?);
     }
     Ok(belts)
 }
 
 fn felts_from_belts(chals: &[Belt], capacity: usize) -> Result<Vec<Felt>, JetErr> {
+    let chunks = chals.chunks_exact(3);
+    if !chunks.remainder().is_empty() {
+        return Err(JetErr::Punt);
+    }
     let mut felts = Vec::<Felt>::with_capacity(capacity);
-    for trip in chals.chunks(3) {
-        felts.push(Felt::try_from(trip).map_err(|_| BAIL_FAIL)?);
+    for trip in chunks {
+        felts.push(Felt::new([trip[0], trip[1], trip[2]]));
+    }
+    if felts.len() < capacity {
+        return Err(JetErr::Punt);
     }
     Ok(felts)
 }
@@ -139,39 +146,33 @@ pub struct Row(pub usize);
 pub struct Col(pub usize);
 
 pub fn _write_belt(table: &mut MarySliceMut, b: Belt, row: &Row, col: &Col) {
-    table.dat[(row.0 * (table.step as usize)) + col.0] = b.0
+    table.dat[(row.0 * (table.step as usize)) + col.0] = b.as_u64()
 }
 
 pub fn write_pelt(table: &mut MarySliceMut, f: &Felt, row: &Row, col: &Col) {
-    table.dat[(row.0 * (table.step as usize)) + col.0] = f.0[0].0;
-    table.dat[(row.0 * (table.step as usize)) + col.0 + 1] = f.0[1].0;
-    table.dat[(row.0 * (table.step as usize)) + col.0 + 2] = f.0[2].0;
+    table.dat[(row.0 * (table.step as usize)) + col.0] = f[0].as_u64();
+    table.dat[(row.0 * (table.step as usize)) + col.0 + 1] = f[1].as_u64();
+    table.dat[(row.0 * (table.step as usize)) + col.0 + 2] = f[2].as_u64();
 }
 
-pub fn grab_pelt(row: &[u64], idx: usize) -> Felt {
-    //  TODO: see if we can/should remove the copy
-    let mut ret: Felt = Felt::zero();
-    ret.0[0] = Belt(row[idx]);
-    ret.0[1] = Belt(row[idx + 1]);
-    ret.0[2] = Belt(row[idx + 2]);
-    ret
+pub fn grab_pelt(row: &[Belt], idx: usize) -> Felt {
+    Felt::new([row[idx], row[idx + 1], row[idx + 2]])
 }
 
-pub fn grab_belt(row: &[u64], idx: usize) -> Belt {
-    Belt(row[idx])
+pub fn grab_belt(row: &[Belt], idx: usize) -> Belt {
+    row[idx]
 }
 
-pub fn read_pelt(row: &[u64], idx: usize, out: &mut [Belt]) {
-    out[0] = Belt(row[idx]);
-    out[1] = Belt(row[idx + 1]);
-    out[2] = Belt(row[idx + 2]);
+pub fn read_pelt(row: &[Belt], idx: usize, out: &mut [Belt]) {
+    out[0] = row[idx];
+    out[1] = row[idx + 1];
+    out[2] = row[idx + 2];
 }
 
-pub fn get_row<'a>(table: &'a MarySlice<'a>, num_u32: u32) -> &'a [u64] {
-    let num: usize = num_u32 as usize;
-    let step = table.step as usize;
-
-    &table.dat[(step * num)..(step * (num + 1))]
+pub fn get_row<'a>(table: &'a BeltMarySlice<'a>, num_u32: u32) -> &'a [Belt] {
+    table
+        .row(num_u32 as usize)
+        .expect("row index must be within validated BeltMarySlice bounds")
 }
 
 #[derive(Copy, Clone, Debug)]

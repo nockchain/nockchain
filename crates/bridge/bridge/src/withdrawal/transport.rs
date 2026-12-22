@@ -1968,7 +1968,7 @@ fn tip5_to_bytes(hash: &Tip5Hash) -> Vec<u8> {
 
 /// Converts raw gRPC hash bytes into a Tip5 hash.
 pub(crate) fn tip5_from_bytes(bytes: &[u8]) -> Result<Tip5Hash, BridgeError> {
-    Tip5Hash::from_be_limb_bytes(bytes)
+    Tip5Hash::try_from_be_limb_bytes(bytes)
         .map_err(|err| BridgeError::Runtime(format!("invalid tip5 bytes: {err}")))
 }
 
@@ -2508,7 +2508,7 @@ mod tests {
                 .expect("fixture note-data value should fit in an atom"),
         )]);
         Note::V1(NoteV1::new(
-            BlockHeight(Belt(origin_page)),
+            BlockHeight(Belt::try_from(origin_page).expect("based")),
             name,
             note_data,
             Nicks(1),
@@ -2517,8 +2517,14 @@ mod tests {
 
     fn snapshot_page(height: u64, block_id: u64, notes: Vec<(Name, Note)>) -> BalanceUpdate {
         BalanceUpdate {
-            height: BlockHeight(Belt(height)),
-            block_id: Tip5Hash([Belt(block_id), Belt(0), Belt(0), Belt(0), Belt(0)]),
+            height: BlockHeight(Belt::try_from(height).expect("based")),
+            block_id: Tip5Hash([
+                Belt::try_from(block_id).expect("based"),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+            ]),
             notes: Balance(notes),
         }
     }
@@ -2574,9 +2580,27 @@ mod tests {
 
     fn sample_node_pkhs() -> Vec<Tip5Hash> {
         vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
-            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
+                Belt::new_const(15),
+            ]),
+            Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25),
+            ]),
         ]
     }
 
@@ -2837,17 +2861,35 @@ mod tests {
     fn sample_request() -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(0xaa),
-            recipient: Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
+            recipient: Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
             amount: 123_456,
             base_batch_end: 777,
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         }
     }
 
     #[test]
     fn withdrawal_id_proto_roundtrip_preserves_trailing_zero_base_event_id() {
         let id = WithdrawalId {
-            as_of: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            as_of: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             base_event_id: sample_base_event_id_ending_in_zero(0x42),
         };
 
@@ -2861,7 +2903,7 @@ mod tests {
     #[test]
     fn withdrawal_id_from_proto_rejects_short_base_event_id() {
         let proto = ProtoWithdrawalId {
-            as_of: tip5_to_bytes(&Tip5Hash([Belt(1); 5])),
+            as_of: tip5_to_bytes(&Tip5Hash([Belt::new_const(1); 5])),
             base_event_id: vec![0x11; 31],
         };
 
@@ -2945,7 +2987,13 @@ mod tests {
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 42 + epoch,
-                block_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -2962,17 +3010,17 @@ mod tests {
             base_batch_end: request.base_batch_end,
             withdrawal_nonce: 1,
         };
-        let spend_condition = SpendCondition::simple_pkh(Tip5Hash([Belt(7); 5]));
+        let spend_condition = SpendCondition::simple_pkh(Tip5Hash([Belt::new_const(7); 5]));
         let lock = Lock::SpendCondition(spend_condition.clone());
         let lock_root = lock.hash().expect("bridge lock root");
         let name = Name::new(
             FirstName::from_lock_root(&lock_root)
                 .expect("first name")
                 .into_hash(),
-            Tip5Hash([Belt(8); 5]),
+            Tip5Hash([Belt::new_const(8); 5]),
         );
         let note = Note::V1(NoteV1::new(
-            BlockHeight(Belt(5)),
+            BlockHeight(Belt::new_const(5)),
             name.clone(),
             NoteData::new(vec![NoteDataEntry::lock(lock.clone())]),
             Nicks(200_000),
@@ -3025,8 +3073,20 @@ mod tests {
     fn append_cloned_input(transaction: &mut nockchain_types::v1::Transaction) -> Name {
         let nockchain_types::v1::Transaction::V1(transaction_v1) = transaction;
         let second_name = Name::new(
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
-            Tip5Hash([Belt(911), Belt(912), Belt(913), Belt(914), Belt(915)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
+            Tip5Hash([
+                Belt::new_const(911),
+                Belt::new_const(912),
+                Belt::new_const(913),
+                Belt::new_const(914),
+                Belt::new_const(915),
+            ]),
         );
         let (_, first_spend) = transaction_v1
             .spends
@@ -3433,7 +3493,7 @@ mod tests {
             nockchain_types::v1::SigHashable::sig_hash_digest(spend).expect("spend signature hash");
         let nonce = BigUint::from(123_456_789u64);
         let r_point = ch_scal_big(&biguint_to_ubig(&nonce), &A_GEN).expect("nonce point");
-        let mut hashable = vec![Belt(0); 6 * 4 + 5];
+        let mut hashable = vec![Belt::new_const(0); 6 * 4 + 5];
         hashable[0..6].copy_from_slice(&r_point.x.0);
         hashable[6..12].copy_from_slice(&r_point.y.0);
         hashable[12..18].copy_from_slice(&pubkey.0.x.0);
@@ -3452,8 +3512,10 @@ mod tests {
         let mut remaining = value.clone();
         std::array::from_fn(|_| {
             let rem = &remaining % &radix;
-            let belt =
-                Belt(u64::try_from(rem).expect("challenge remainder should fit into a belt"));
+            let belt = Belt::try_from(
+                u64::try_from(rem).expect("challenge remainder should fit into a belt"),
+            )
+            .expect("challenge remainder must be based");
             remaining /= &radix;
             belt
         })
@@ -3818,7 +3880,13 @@ mod tests {
         let proposal = sample_proposal(0);
         let mut blocking_request = sample_request();
         blocking_request.base_event_id = sample_base_event_id(0x88);
-        blocking_request.as_of = Tip5Hash([Belt(61), Belt(62), Belt(63), Belt(64), Belt(65)]);
+        blocking_request.as_of = Tip5Hash([
+            Belt::new_const(61),
+            Belt::new_const(62),
+            Belt::new_const(63),
+            Belt::new_const(64),
+            Belt::new_const(65),
+        ]);
         let mut blocking_proposal = sample_proposal(0);
         blocking_proposal.id = blocking_request.withdrawal_id();
         blocking_proposal.selected_inputs = proposal.selected_inputs.clone();
@@ -3906,7 +3974,13 @@ mod tests {
         let request = sample_request();
         let mut future_request = sample_request();
         future_request.base_event_id = sample_base_event_id(0xcc);
-        future_request.as_of = Tip5Hash([Belt(161), Belt(162), Belt(163), Belt(164), Belt(165)]);
+        future_request.as_of = Tip5Hash([
+            Belt::new_const(161),
+            Belt::new_const(162),
+            Belt::new_const(163),
+            Belt::new_const(164),
+            Belt::new_const(165),
+        ]);
         let proposal = sample_proposal_for_request(&future_request, 0);
 
         let node_pkhs = sample_node_pkhs();
@@ -3962,7 +4036,13 @@ mod tests {
         let stale_request = sample_request();
         let mut frontier_request = sample_request();
         frontier_request.base_event_id = sample_base_event_id(0xcc);
-        frontier_request.as_of = Tip5Hash([Belt(171), Belt(172), Belt(173), Belt(174), Belt(175)]);
+        frontier_request.as_of = Tip5Hash([
+            Belt::new_const(171),
+            Belt::new_const(172),
+            Belt::new_const(173),
+            Belt::new_const(174),
+            Belt::new_const(175),
+        ]);
         let stale_proposal = sample_proposal_for_request(&stale_request, 0);
 
         let node_pkhs = sample_node_pkhs();
@@ -4242,8 +4322,20 @@ mod tests {
         let base_proposal = sample_proposal(0);
         let mut replaced_inputs = base_proposal.clone();
         replaced_inputs.selected_inputs = vec![Name::new(
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
-            Tip5Hash([Belt(911), Belt(912), Belt(913), Belt(914), Belt(915)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
+            Tip5Hash([
+                Belt::new_const(911),
+                Belt::new_const(912),
+                Belt::new_const(913),
+                Belt::new_const(914),
+                Belt::new_const(915),
+            ]),
         )];
 
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) = open_transport(
@@ -4319,9 +4411,21 @@ mod tests {
         signed_proposal.selected_inputs = signed_proposal.transaction.normalized_input_names();
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
             signer_hash,
-            Tip5Hash([Belt(61), Belt(62), Belt(63), Belt(64), Belt(65)]),
+            Tip5Hash([
+                Belt::new_const(61),
+                Belt::new_const(62),
+                Belt::new_const(63),
+                Belt::new_const(64),
+                Belt::new_const(65),
+            ]),
         ];
         let sender_node_id = 1;
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
@@ -4407,9 +4511,21 @@ mod tests {
         ));
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
             signer_hash,
-            Tip5Hash([Belt(61), Belt(62), Belt(63), Belt(64), Belt(65)]),
+            Tip5Hash([
+                Belt::new_const(61),
+                Belt::new_const(62),
+                Belt::new_const(63),
+                Belt::new_const(64),
+                Belt::new_const(65),
+            ]),
         ];
         let sender_node_id = 1;
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
@@ -4455,8 +4571,16 @@ mod tests {
         base_proposal.selected_inputs = base_proposal.transaction.normalized_input_names();
         let signed_proposal = base_proposal.clone();
 
-        let node_pkhs =
-            vec![Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]), signer_hash];
+        let node_pkhs = vec![
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
+            signer_hash,
+        ];
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
             open_transport(0, 1, node_pkhs, WithdrawalFallbackPolicy::default()).await;
         transport
@@ -4507,8 +4631,20 @@ mod tests {
         signed_proposal.selected_inputs = signed_proposal.transaction.normalized_input_names();
 
         let node_pkhs = vec![
-            Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
-            Tip5Hash([Belt(51), Belt(52), Belt(53), Belt(54), Belt(55)]),
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
+            Tip5Hash([
+                Belt::new_const(51),
+                Belt::new_const(52),
+                Belt::new_const(53),
+                Belt::new_const(54),
+                Belt::new_const(55),
+            ]),
             signer_hash,
         ];
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
@@ -4561,8 +4697,16 @@ mod tests {
         );
         signed_proposal.selected_inputs = signed_proposal.transaction.normalized_input_names();
 
-        let node_pkhs =
-            vec![Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]), signer_hash];
+        let node_pkhs = vec![
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
+            signer_hash,
+        ];
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
             open_transport(0, 1, node_pkhs, WithdrawalFallbackPolicy::default()).await;
         transport
@@ -4615,11 +4759,19 @@ mod tests {
             &base_proposal.transaction,
             &mut signed_proposal.transaction,
             &signer_hash,
-            Belt(1),
+            Belt::new_const(1),
         );
 
-        let node_pkhs =
-            vec![Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]), signer_hash];
+        let node_pkhs = vec![
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
+            signer_hash,
+        ];
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
             open_transport(0, 1, node_pkhs, WithdrawalFallbackPolicy::default()).await;
         transport
@@ -4670,11 +4822,19 @@ mod tests {
         mutate_existing_signature(
             &base_proposal.transaction,
             &mut signed_proposal.transaction,
-            Belt(1),
+            Belt::new_const(1),
         );
 
-        let node_pkhs =
-            vec![Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]), signer_hash];
+        let node_pkhs = vec![
+            Tip5Hash([
+                Belt::new_const(41),
+                Belt::new_const(42),
+                Belt::new_const(43),
+                Belt::new_const(44),
+                Belt::new_const(45),
+            ]),
+            signer_hash,
+        ];
         let (transport, _withdrawal_state_store, runtime_task, _runtime, _dir) =
             open_transport(0, 1, node_pkhs, WithdrawalFallbackPolicy::default()).await;
         transport

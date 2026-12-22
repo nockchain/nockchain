@@ -5,8 +5,8 @@ use either::{Left, Right};
 use crate::interpreter::Context;
 use crate::jets::bits::util::met;
 use crate::jets::math::util::{gte_b, lte_b, lth_b};
-use crate::jets::util::{kick, slam, slam_with_space, slot, BAIL_FAIL};
-use crate::jets::Result;
+use crate::jets::util::{kick, slam, slam_with_space, slot};
+use crate::jets::{JetErr, Result};
 use crate::noun::{Cell, CellHandle, Noun, D, T};
 
 crate::gdb!();
@@ -485,7 +485,7 @@ pub fn jet_shim(context: &mut Context, subject: Noun) -> Result {
                 util::fail(context, p_tub)
             }
         } else {
-            Err(BAIL_FAIL)
+            Err(JetErr::Punt)
         }
     }
 }
@@ -529,8 +529,7 @@ pub fn jet_stew(context: &mut Context, subject: Noun) -> Result {
 
     let iq_tub = q_tub.in_space(&space).as_cell()?.head().as_atom()?.atom();
     if !iq_tub.is_direct() {
-        // Character cannot be encoded using 8 bytes = computibilty error
-        return Err(BAIL_FAIL);
+        return Err(JetErr::Punt);
     }
 
     loop {
@@ -547,8 +546,7 @@ pub fn jet_stew(context: &mut Context, subject: Noun) -> Result {
                 Left(atom) => match atom.as_either() {
                     Left(direct) => iq_tub.as_direct()?.data() == direct.data(),
                     Right(_) => {
-                        // Character cannot be encoded using 8 bytes = computibilty error
-                        return Err(BAIL_FAIL);
+                        return Err(JetErr::Punt);
                     }
                 },
                 Right(cell) => {
@@ -562,9 +560,7 @@ pub fn jet_stew(context: &mut Context, subject: Noun) -> Result {
                                 && lte_b(&mut context.stack, iq_tub, tpn_hel, &space)
                         }
                         _ => {
-                            // XX: Fixes jet mismatch in Vere
-                            // Character cannot be encoded using 8 bytes = computibilty error
-                            return Err(BAIL_FAIL);
+                            return Err(JetErr::Punt);
                         }
                     }
                 }

@@ -252,18 +252,18 @@ fn test_node_config(node_id: u64) -> NodeConfig {
         )
         .expect("bridge lock root"),
         my_eth_key: AtomBytes(vec![]),
-        my_nock_key: SchnorrSecretKey([Belt(0); 8]),
+        my_nock_key: SchnorrSecretKey([Belt::new_const(0); 8]),
     }
 }
 
 fn sample_proposal(nonce: u64) -> NockDepositRequestData {
     NockDepositRequestData {
-        tx_id: Tip5Hash([Belt(1 + nonce), Belt(2), Belt(3), Belt(4), Belt(5)]),
+        tx_id: Tip5Hash::try_from_limbs(&[1 + nonce, 2, 3, 4, 5]).expect("based"),
         name: Name::new(zero_tip5_hash(), zero_tip5_hash()),
         recipient: EthAddress([0x31; 20]),
         amount: 1_000,
         block_height: 100,
-        as_of: Tip5Hash([Belt(10_000 + nonce), Belt(0), Belt(0), Belt(0), Belt(0)]),
+        as_of: Tip5Hash::try_from_limbs(&[10_000 + nonce, 0, 0, 0, 0]).expect("based"),
         nonce,
     }
 }
