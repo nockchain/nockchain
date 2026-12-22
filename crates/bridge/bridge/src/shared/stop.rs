@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,7 @@ pub struct StopInfo {
 #[derive(Clone)]
 pub struct StopController {
     tx: watch::Sender<Option<StopInfo>>,
+    accept_stops_since_unix_secs: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -33,10 +35,30 @@ pub struct StopHandle {
     rx: watch::Receiver<Option<StopInfo>>,
 }
 
+const STARTUP_STOP_CLOCK_SKEW_SECS: u64 = 300;
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl StopController {
     pub fn new() -> (Self, StopHandle) {
         let (tx, rx) = watch::channel(None);
-        (Self { tx }, StopHandle { rx })
+        let accept_since = current_unix_secs().saturating_sub(STARTUP_STOP_CLOCK_SKEW_SECS);
+        (
+            Self {
+                tx,
+                accept_stops_since_unix_secs: Arc::new(AtomicU64::new(accept_since)),
+            },
+            StopHandle { rx },
+        )
+    }
+
+    pub fn accept_stops_since_unix_secs(&self) -> u64 {
+        self.accept_stops_since_unix_secs.load(Ordering::Acquire)
     }
 
     pub fn handle(&self) -> StopHandle {
@@ -58,7 +80,13 @@ impl StopController {
         })
     }
 
+    pub fn mark_recovered_now(&self) {
+        self.accept_stops_since_unix_secs
+            .store(current_unix_secs().saturating_add(1), Ordering::Release);
+    }
+
     pub fn clear(&self) {
+        self.mark_recovered_now();
         let _ = self.tx.send_replace(None);
     }
 }
@@ -90,21 +118,9 @@ pub(crate) async fn trigger_local_stop(
         "local stop requested"
     );
 
-    let last = match runtime.peek_stop_info().await {
-        Ok(v) => v,
-        Err(err) => {
-            warn!(
-                target: "bridge.stop",
-                error=%err,
-                "failed to peek stop-info while triggering local stop"
-            );
-            None
-        }
-    };
-
     let info = StopInfo {
         reason: reason.clone(),
-        last: last.clone(),
+        last: None,
         source: StopSource::Local,
         at: SystemTime::now(),
     };
@@ -123,8 +139,7 @@ pub(crate) async fn trigger_local_stop(
     info!(
         target: "bridge.stop",
         reason=%reason,
-        has_last = last.is_some(),
-        "local stop activated"
+        "local stop activated immediately; persisting kernel stop state asynchronously"
     );
 
     bridge_status.push_alert(
@@ -134,24 +149,62 @@ pub(crate) async fn trigger_local_stop(
         "local-stop".to_string(),
     );
 
-    if let Some(last) = last {
-        info!(
-            target: "bridge.stop",
-            "forwarding local stop cause to kernel"
-        );
-        if let Err(err) = runtime.send_stop(last).await {
+    tokio::spawn(async move {
+        let mut resolved_last = None;
+        for attempt in 1..=3u8 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), runtime.peek_stop_info())
+                .await
+            {
+                Ok(Ok(Some(last))) => {
+                    resolved_last = Some(last);
+                    break;
+                }
+                Ok(Ok(None)) => {
+                    info!(
+                        target: "bridge.stop",
+                        attempt,
+                        "no stop-info snapshot available yet while persisting local stop"
+                    );
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        target: "bridge.stop",
+                        attempt,
+                        error=%err,
+                        "failed to peek stop-info while persisting local stop"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        target: "bridge.stop",
+                        attempt,
+                        "timed out peeking stop-info while persisting local stop"
+                    );
+                }
+            }
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        if let Some(last) = resolved_last {
+            info!(
+                target: "bridge.stop",
+                "forwarding local stop cause to kernel"
+            );
+            if let Err(err) = runtime.send_stop(last).await {
+                warn!(
+                    target: "bridge.stop",
+                    error=%err,
+                    "failed to poke kernel with stop cause after local stop trigger"
+                );
+            }
+        } else {
             warn!(
                 target: "bridge.stop",
-                error=%err,
-                "failed to poke kernel with stop cause after local stop trigger"
+                "unable to resolve stop-info after bounded retries; kernel stop poke skipped while local halt remains active"
             );
         }
-    } else {
-        info!(
-            target: "bridge.stop",
-            "no stop-info snapshot available; skipping kernel stop poke"
-        );
-    }
+    });
 }
 
 /// Driver for stop effects, propagates stop state locally and to peers.
@@ -159,6 +212,7 @@ pub fn create_stop_driver(
     runtime: Arc<crate::shared::runtime::BridgeRuntimeHandle>,
     stop_controller: StopController,
     bridge_status: BridgeStatus,
+    signer: Arc<crate::shared::signing::BridgeSigner>,
     peers: Vec<crate::observability::health::PeerEndpoint>,
     self_node_id: u64,
 ) -> nockapp::driver::IODriverFn {
@@ -166,14 +220,14 @@ pub fn create_stop_driver(
     use noun_serde::NounDecode;
     use tracing::warn;
 
-    use crate::shared::ingress::proto::StopBroadcast;
-    use crate::shared::ingress::spawn_broadcast_stop_to_peers;
+    use crate::shared::ingress::{build_signed_stop_broadcast, spawn_broadcast_stop_to_peers};
     use crate::shared::types::{BridgeEffect, BridgeEffectVariant};
 
     make_driver(move |handle: NockAppHandle| {
         let runtime = runtime.clone();
         let stop_controller = stop_controller.clone();
         let bridge_status = bridge_status.clone();
+        let signer = signer.clone();
         let peers = peers.clone();
 
         async move {
@@ -228,17 +282,24 @@ pub fn create_stop_driver(
                     .unwrap_or_default()
                     .as_secs();
 
-                let msg = StopBroadcast {
-                    sender_node_id: self_node_id,
-                    reason: data.reason.clone(),
-                    last_base_hash: Some(data.last.base.base_hash.to_be_limb_bytes().to_vec()),
-                    last_base_height: Some(data.last.base.height),
-                    last_nock_hash: Some(data.last.nock.nock_hash.to_be_limb_bytes().to_vec()),
-                    last_nock_height: Some(data.last.nock.height),
+                match build_signed_stop_broadcast(
+                    &signer,
+                    self_node_id,
+                    data.reason.clone(),
+                    Some(&data.last),
                     timestamp,
-                };
-
-                spawn_broadcast_stop_to_peers(&peers, msg, "bridge.stop");
+                )
+                .await
+                {
+                    Ok(msg) => spawn_broadcast_stop_to_peers(&peers, msg, "bridge.stop"),
+                    Err(err) => {
+                        warn!(
+                            target: "bridge.stop",
+                            error = %err,
+                            "failed to sign outbound stop broadcast"
+                        );
+                    }
+                }
             }
         }
     })

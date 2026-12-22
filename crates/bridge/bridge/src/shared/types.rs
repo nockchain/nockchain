@@ -414,9 +414,9 @@ pub struct BridgeConstants {
     pub nicks_fee_per_nock: u64,
     /// Base blocks per chunk (default: 100)
     pub base_blocks_chunk: u64,
-    /// Base chain start height (default: 33_387_036)
+    /// Base chain start height (default: 39_694_000)
     pub base_start_height: u64,
-    /// Nockchain start height (default: 25)
+    /// Nockchain start height (default: 46_810)
     pub nockchain_start_height: u64,
 }
 

@@ -4,12 +4,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use futures::TryStreamExt;
 use nockapp_grpc::services::private_nockapp::client::PrivateNockAppGrpcClient;
 use nockchain_types::tx_engine::common::Name;
 use nockchain_types::tx_engine::v1::note::BalanceUpdate;
-use noun_serde::{NounDecode, NounEncode};
 use tracing::warn;
 use wallet_tx_builder::adapter::{
     normalize_balance_pages, NormalizeSnapshotError, NormalizedSnapshot,
@@ -125,21 +123,31 @@ impl BridgeNoteSnapshotSource for PrivateNockAppSnapshotSource {
             return Ok(Vec::new());
         }
 
-        let mut client = PrivateNockAppGrpcClient::connect(self.endpoint.clone())
+        let mut client = PrivateNockAppGrpcClient::connect_for_bridge_reader(self.endpoint.clone())
             .await
             .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
-        let mut request_index = 0i32;
         let mut pages = Vec::new();
 
         for first_name in &selectors.first_names {
-            if let Some(page) = fetch_private_balance_page(
-                &mut client, request_index, "balance-by-first-name", first_name,
-            )
-            .await?
+            let stream = client
+                .balance_by_first_name(first_name)
+                .await
+                .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
+            futures::pin_mut!(stream);
+            let before = pages.len();
+            while let Some(page) = stream
+                .try_next()
+                .await
+                .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?
             {
                 pages.push(page);
             }
-            request_index = request_index.wrapping_add(1);
+            // Even an empty balance must attest to a height and block ID.
+            if pages.len() == before {
+                return Err(BridgeError::EventMonitoring(
+                    "balance stream ended without snapshot metadata".into(),
+                ));
+            }
         }
 
         Ok(pages)
@@ -493,38 +501,6 @@ fn validate_selected_inputs_safe_in_snapshot(
     Ok(())
 }
 
-async fn fetch_private_balance_page(
-    client: &mut PrivateNockAppGrpcClient,
-    request_index: i32,
-    root: &str,
-    value: &str,
-) -> Result<Option<BalanceUpdate>, BridgeError> {
-    let mut path_slab = NounSlab::<NockJammer>::new();
-    let path_noun = vec![root.to_string(), value.to_string()].to_noun(&mut path_slab);
-    path_slab.set_root(path_noun);
-    let path_bytes = path_slab.jam().to_vec();
-
-    let response = client
-        .peek(request_index, path_bytes)
-        .await
-        .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
-
-    decode_private_balance_payload(response)
-}
-
-fn decode_private_balance_payload(response: Vec<u8>) -> Result<Option<BalanceUpdate>, BridgeError> {
-    let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let noun = slab
-        .cue_into(Bytes::from(response))
-        .map_err(|err| BridgeError::Runtime(format!("failed to cue balance response: {err}")))?;
-    let space = slab.noun_space();
-    let payload: Option<Option<BalanceUpdate>> =
-        Option::<Option<BalanceUpdate>>::from_noun(&noun, &space).map_err(|err| {
-            BridgeError::Runtime(format!("failed to decode private balance response: {err}"))
-        })?;
-    Ok(payload.flatten())
-}
-
 fn note_name_key(name: &Name) -> ([u64; 5], [u64; 5]) {
     (name.first.to_array(), name.last.to_array())
 }
@@ -702,14 +678,14 @@ mod tests {
             ),
             page(10, 100, vec![(name(2), note_v1(name(2), 10, 7, "k", 2))]),
         ];
-        let stable = vec![page(
-            10,
-            99,
-            vec![
-                (note.clone(), note_v1(note.clone(), 10, 5, "k", 1)),
-                (name(2), note_v1(name(2), 10, 7, "k", 2)),
-            ],
-        )];
+        let stable = vec![
+            page(
+                10,
+                99,
+                vec![(note.clone(), note_v1(note.clone(), 10, 5, "k", 1))],
+            ),
+            page(10, 99, vec![(name(2), note_v1(name(2), 10, 7, "k", 2))]),
+        ];
 
         let source = Arc::new(FakeSnapshotSource::new(vec![Ok(drift), Ok(stable)]));
         let service =

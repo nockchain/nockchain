@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,8 +49,10 @@ struct CountingBaseContract {
     reconcile_calls: Arc<AtomicUsize>,
     submitted_nonces: Arc<Mutex<Vec<u64>>>,
     last_nonce: u64,
+    last_observed_nonce: Arc<AtomicU64>,
     fail_get_last_nonce: bool,
     scripted_last_nonce: Arc<Mutex<VecDeque<Result<u64, BridgeError>>>>,
+    scripted_confirmed_nonce: Arc<Mutex<VecDeque<Result<u64, BridgeError>>>>,
     scripted_processed: Arc<Mutex<VecDeque<Result<bool, BridgeError>>>>,
     scripted_submit: Arc<Mutex<VecDeque<Result<DepositSubmissionResult, BridgeError>>>>,
     scripted_reconciliation: Arc<Mutex<VecDeque<Result<DepositReconciliation, BridgeError>>>>,
@@ -64,8 +66,10 @@ impl CountingBaseContract {
             reconcile_calls: Arc::new(AtomicUsize::new(0)),
             submitted_nonces: Arc::new(Mutex::new(Vec::new())),
             last_nonce,
+            last_observed_nonce: Arc::new(AtomicU64::new(last_nonce)),
             fail_get_last_nonce: false,
             scripted_last_nonce: Arc::new(Mutex::new(VecDeque::new())),
+            scripted_confirmed_nonce: Arc::new(Mutex::new(VecDeque::new())),
             scripted_processed: Arc::new(Mutex::new(VecDeque::new())),
             scripted_submit: Arc::new(Mutex::new(VecDeque::new())),
             scripted_reconciliation: Arc::new(Mutex::new(VecDeque::new())),
@@ -86,6 +90,16 @@ impl CountingBaseContract {
         self.scripted_last_nonce
             .lock()
             .expect("scripted_last_nonce lock poisoned")
+            .extend(responses);
+    }
+
+    fn script_confirmed_nonce_responses(
+        &self,
+        responses: impl IntoIterator<Item = Result<u64, BridgeError>>,
+    ) {
+        self.scripted_confirmed_nonce
+            .lock()
+            .expect("scripted_confirmed_nonce lock poisoned")
             .extend(responses);
     }
 
@@ -159,21 +173,36 @@ impl BaseContractPort for CountingBaseContract {
 
     async fn get_last_deposit_nonce(&self) -> Result<u64, BridgeError> {
         self.get_last_nonce_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(response) = self
+        let result = if let Some(response) = self
             .scripted_last_nonce
             .lock()
             .expect("scripted_last_nonce lock poisoned")
             .pop_front()
         {
-            return response;
-        }
-        if self.fail_get_last_nonce {
+            response
+        } else if self.fail_get_last_nonce {
             Err(BridgeError::BaseBridgeQuery(
                 "simulated nonce query error".to_string(),
             ))
         } else {
             Ok(self.last_nonce)
+        };
+        if let Ok(nonce) = result {
+            self.last_observed_nonce.store(nonce, Ordering::SeqCst);
         }
+        result
+    }
+
+    async fn get_confirmed_last_deposit_nonce(&self) -> Result<u64, BridgeError> {
+        if let Some(response) = self
+            .scripted_confirmed_nonce
+            .lock()
+            .expect("scripted_confirmed_nonce lock poisoned")
+            .pop_front()
+        {
+            return response;
+        }
+        Ok(self.last_observed_nonce.load(Ordering::SeqCst))
     }
 
     async fn is_deposit_processed(&self, _tx_id: &Tip5Hash) -> Result<bool, BridgeError> {
@@ -480,12 +509,16 @@ async fn posting_tick_replay_submits_ready_proposals_in_nonce_order() {
     let deposit_id_1 = seed_ready_proposal(&proposal_cache, 1);
     let deposit_id_2 = seed_ready_proposal(&proposal_cache, 2);
     let base_contract = Arc::new(CountingBaseContract::with_last_nonce(0));
-    base_contract.script_last_nonce_responses([Ok(0), Ok(1), Ok(2)]);
+    base_contract.script_last_nonce_responses([Ok(0), Ok(1), Ok(1), Ok(2)]);
     base_contract.script_reconciliation_responses([
         Ok(DepositReconciliation::default()),
         Ok(DepositReconciliation {
+            confirmed_nonce: 1,
+            receipts: HashMap::from([confirmed_receipt(1)]),
+        }),
+        Ok(DepositReconciliation {
             confirmed_nonce: 2,
-            receipts: HashMap::from([confirmed_receipt(1), confirmed_receipt(2)]),
+            receipts: HashMap::from([confirmed_receipt(2)]),
         }),
     ]);
     base_contract.script_submit_responses([
@@ -510,6 +543,8 @@ async fn posting_tick_replay_submits_ready_proposals_in_nonce_order() {
     assert!(!proposal_cache.is_confirmed(&deposit_id_1));
     assert!(!proposal_cache.is_confirmed(&deposit_id_2));
 
+    // Nonce 1 is included at tip (last_chain_nonce=1) but still unconfirmed
+    // (confirmed_nonce=0): posting must wait before submitting nonce 2.
     let tick2 = posting_tick_once(
         &context,
         &mut state,
@@ -518,33 +553,57 @@ async fn posting_tick_replay_submits_ready_proposals_in_nonce_order() {
         },
     )
     .await;
-    assert_eq!(tick2.ready_proposals, 1);
-    assert_eq!(tick2.submitted, 1);
-    assert_eq!(base_contract.get_last_nonce_calls(), 2);
-    assert_eq!(base_contract.submit_calls(), 2);
     assert_eq!(tick2.not_confirmed, 1);
+    assert_eq!(tick2.submitted, 0);
+    assert_eq!(base_contract.get_last_nonce_calls(), 2);
+    assert_eq!(base_contract.submit_calls(), 1);
     assert!(!proposal_cache.is_confirmed(&deposit_id_1));
     assert!(!proposal_cache.is_confirmed(&deposit_id_2));
 
+    // Once nonce 1 reaches Base confirmation depth, reconciliation confirms it
+    // and posting advances to submit nonce 2.
     let tick3 = posting_tick_once(
         &context,
         &mut state,
         PostingTickInput {
-            now: now + Duration::from_secs(2),
+            now: now + Duration::from_secs(15),
         },
     )
     .await;
-    assert_eq!(tick3.ready_proposals, 0);
-    assert_eq!(tick3.submitted, 0);
-    assert_eq!(tick3.reconciled, 2);
+    assert_eq!(tick3.reconciled, 1);
+    assert_eq!(tick3.ready_proposals, 1);
+    assert_eq!(tick3.submitted, 1);
+    assert_eq!(base_contract.get_last_nonce_calls(), 3);
+    assert_eq!(base_contract.submit_calls(), 2);
+    assert!(proposal_cache.is_confirmed(&deposit_id_1));
+    assert!(!proposal_cache.is_confirmed(&deposit_id_2));
+
+    let tick4 = posting_tick_once(
+        &context,
+        &mut state,
+        PostingTickInput {
+            now: now + Duration::from_secs(30),
+        },
+    )
+    .await;
+    assert_eq!(tick4.ready_proposals, 0);
+    assert_eq!(tick4.submitted, 0);
+    assert_eq!(tick4.reconciled, 1);
     assert_eq!(*base_contract.submitted_nonces.lock().unwrap(), vec![1, 2]);
     assert!(proposal_cache.is_confirmed(&deposit_id_1));
     assert!(proposal_cache.is_confirmed(&deposit_id_2));
-    let tick4 = posting_tick_once(&context, &mut state, PostingTickInput { now }).await;
-    assert_eq!(tick4.submitted, 0);
+    let tick5 = posting_tick_once(
+        &context,
+        &mut state,
+        PostingTickInput {
+            now: now + Duration::from_secs(31),
+        },
+    )
+    .await;
+    assert_eq!(tick5.submitted, 0);
     assert_eq!(
         base_contract.get_last_nonce_calls(),
-        3,
+        4,
         "no chain nonce query should happen when every proposal is confirmed"
     );
 }
@@ -709,10 +768,28 @@ async fn posting_tick_elects_proposer_from_next_nonce_not_stale_ready_proposal()
         }
     }
 
+    let mut proposal_1 = sample_proposal(1);
+    proposal_1.block_height = stale_height;
+    let proposal_1_hash = proposal_1.compute_proposal_hash();
+
     let base = Arc::new(CountingBaseContract::with_last_nonce(1));
-    // Nonce 1 is included on Base but not yet past confirmation depth -> remains Ready in cache
-    // ahead of nonce 2 in `ready_proposals()`.
-    base.script_reconciliation_responses([Ok(DepositReconciliation::default())]);
+    // First tick: nonce 1 is included on Base but not yet past confirmation depth ->
+    // posting must wait instead of submitting nonce 2 prematurely.
+    // Second tick: nonce 1 reaches confirmation depth -> posting confirms it and
+    // elects the proposer from next_nonce (nonce 2).
+    base.script_reconciliation_responses([
+        Ok(DepositReconciliation::default()),
+        Ok(DepositReconciliation {
+            confirmed_nonce: 1,
+            receipts: HashMap::from([(
+                proposal_1_hash,
+                ConfirmedDepositReceipt {
+                    tx_hash: B256::repeat_byte(11),
+                    block_number: 201,
+                },
+            )]),
+        }),
+    ]);
     base.script_submit_responses([Ok(DepositSubmissionResult {
         tx_hash: B256::repeat_byte(2).to_string(),
         block_number: 202,
@@ -725,15 +802,21 @@ async fn posting_tick_elects_proposer_from_next_nonce_not_stale_ready_proposal()
         PostingTickConfig::new(120),
     );
     let mut state = PostingTickState::default();
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let unconfirmed = posting_tick_once(&posting, &mut state, PostingTickInput { now }).await;
+    assert_eq!(unconfirmed.not_confirmed, 1);
+    assert_eq!(unconfirmed.submitted, 0);
+
     let outcome = posting_tick_once(
         &posting,
         &mut state,
         PostingTickInput {
-            now: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            now: now + Duration::from_secs(15),
         },
     )
     .await;
 
+    assert_eq!(outcome.reconciled, 1);
     assert_eq!(outcome.submitted, 1);
     assert_eq!(*base.submitted_nonces.lock().unwrap(), vec![2]);
 }
@@ -1199,4 +1282,116 @@ async fn signing_tick_sqlite_count_error_triggers_local_stop_without_runtime_pee
     assert_eq!(outcome.initial_broadcasts, 0);
     assert_eq!(base_contract.get_last_nonce_calls(), 1);
     assert!(stop_probe.is_stopped());
+}
+
+#[tokio::test]
+async fn signing_tick_waits_while_latest_chain_nonce_is_unconfirmed() {
+    let dir = TempDir::new().expect("tempdir");
+    let deposit_log = Arc::new(
+        DepositLog::open(dir.path().join("deposit-log.sqlite"))
+            .await
+            .expect("open deposit log"),
+    );
+    for nonce in [1u64, 2u64] {
+        seed_deposit_log_from_proposal(&deposit_log, &sample_proposal(nonce)).await;
+    }
+
+    let base_contract = Arc::new(CountingBaseContract::with_last_nonce(1));
+    // Tick 1: tip has nonce 1, confirmed depth still at 0 -> must not sign nonce 2.
+    // Tick 2: confirmed depth reaches 1 -> signs nonce 2.
+    base_contract.script_confirmed_nonce_responses([Ok(0), Ok(1)]);
+
+    let (runtime, runtime_handle) = BridgeRuntime::new(Arc::new(NoopCauseBuilder));
+    let _runtime = runtime;
+    let runtime_handle = Arc::new(runtime_handle);
+    let nonce_epoch = NonceEpochConfig {
+        base: 0,
+        start_height: 0,
+        start_tx_id: None,
+    };
+    let proposal_cache = Arc::new(ProposalCache::new());
+    let signer = Arc::new(
+        BridgeSigner::new(format!("0x{}", TEST_PRIVATE_KEY)).expect("valid test signer key"),
+    );
+    let mut valid_addresses = HashSet::new();
+    valid_addresses.insert(signer.address());
+    let bridge_status = test_bridge_status();
+    let (stop_controller, stop) = StopController::new();
+
+    let context = SigningTickContext::new(
+        SigningTickPorts::new(
+            runtime_handle,
+            base_contract.clone(),
+            deposit_log,
+            proposal_cache.clone(),
+        ),
+        SigningTickNodeState::new(signer, valid_addresses, Vec::new(), 0, HashMap::new()),
+        SigningTickControl::new(bridge_status, stop_controller, stop)
+            .with_local_stop_mode(SigningLocalStopMode::LocalTriggerOnly),
+        SigningTickConfig::new(
+            &nonce_epoch,
+            bridge::core::loop_policy::SigningLoopPolicy::default(),
+        ),
+    );
+    let mut state = SigningTickState::new(SystemTime::now());
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    let deposit_2_id = DepositId::from_effect_payload(&sample_proposal(2));
+    let waiting = signing_tick_once(
+        &context,
+        &mut state,
+        SigningTickInput {
+            now,
+            tip_height: Some(500),
+        },
+    )
+    .await;
+    assert_eq!(
+        waiting.initial_broadcasts, 0,
+        "signing must wait while nonce 1 is below Base confirmation depth"
+    );
+    assert!(
+        proposal_cache
+            .get_state(&deposit_2_id)
+            .expect("cache lookup")
+            .is_none(),
+        "nonce 2 must not be signed or cached while nonce 1 is unconfirmed"
+    );
+
+    // Within the 10s confirmation poll throttle window, signing stays throttled
+    // without consuming the next RPC response.
+    let throttled = signing_tick_once(
+        &context,
+        &mut state,
+        SigningTickInput {
+            now: now + Duration::from_secs(1),
+            tip_height: Some(500),
+        },
+    )
+    .await;
+    assert_eq!(
+        throttled.initial_broadcasts, 0,
+        "signing must stay throttled within the 10s confirmation poll interval"
+    );
+
+    let confirmed = signing_tick_once(
+        &context,
+        &mut state,
+        SigningTickInput {
+            now: now + Duration::from_secs(10),
+            tip_height: Some(500),
+        },
+    )
+    .await;
+    assert_eq!(
+        confirmed.initial_broadcasts, 1,
+        "signing should advance to nonce 2 once nonce 1 is confirmed"
+    );
+    assert!(
+        proposal_cache
+            .get_state(&deposit_2_id)
+            .expect("cache lookup")
+            .is_some(),
+        "signing should advance to nonce 2 once nonce 1 is confirmed"
+    );
 }

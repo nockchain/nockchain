@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use backon::Retryable;
-use nockapp::noun::slab::{NockJammer, NounSlab};
+use nockapp::noun::slab::{CueError, NockJammer, NounSlab};
 use nockapp::{Bytes, ToBytes};
 use nockapp_grpc::services::private_nockapp::client::PrivateNockAppGrpcClient;
 use nockchain_types::tx_engine::common::{BlockId, Page, TxId};
@@ -157,7 +157,7 @@ async fn connect_private_nockapp(
     with_nock_grpc_timeout(
         "private nockapp gRPC connect",
         request_timeout,
-        PrivateNockAppGrpcClient::connect(endpoint),
+        PrivateNockAppGrpcClient::connect_for_bridge_reader(endpoint),
     )
     .await
 }
@@ -196,16 +196,35 @@ fn is_nock_grpc_timeout_error(err: &BridgeError) -> bool {
     )
 }
 
-fn is_nock_grpc_response_too_large_error(err: &BridgeError) -> bool {
-    matches!(
-        err,
-        BridgeError::EventMonitoring(message)
-            if message.contains(NOCK_GRPC_RESPONSE_TOO_LARGE_MARKER)
-    )
+enum BatchResponse<T> {
+    Decoded(T),
+    TooLarge,
 }
 
-fn reduced_batch_end(start: u64, end: u64) -> u64 {
-    start.saturating_add(end.saturating_sub(start) / 2)
+fn decode_batch_response<T>(
+    response: Result<Vec<u8>, BridgeError>,
+    decode: impl FnOnce(Vec<u8>) -> Result<T, BridgeError>,
+) -> Result<BatchResponse<T>, BridgeError> {
+    let bytes = match response {
+        Err(BridgeError::EventMonitoring(message))
+            if message.contains(NOCK_GRPC_RESPONSE_TOO_LARGE_MARKER) =>
+        {
+            return Ok(BatchResponse::TooLarge);
+        }
+        other => other?,
+    };
+    match decode(bytes) {
+        Err(BridgeError::NockResponseCue(
+            CueError::NodeLimitExceeded { .. }
+            | CueError::DepthLimitExceeded { .. }
+            | CueError::LogicalNodeLimitExceeded { .. },
+        )) => Ok(BatchResponse::TooLarge),
+        other => other.map(BatchResponse::Decoded),
+    }
+}
+
+fn reduced_batch_end(start: u64, end: u64) -> Option<u64> {
+    (end > start).then(|| start + (end - start) / 2)
 }
 
 pub async fn bootstrap_blockchain_constants(
@@ -289,8 +308,7 @@ fn format_blockchain_constants_difference(
 fn decode_blockchain_constants_response(
     bytes: Vec<u8>,
 ) -> Result<BlockchainConstants, BridgeError> {
-    let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let noun = slab.cue_into(Bytes::from(bytes)).map_err(|err| {
+    let (slab, noun) = cue_response(bytes).map_err(|err| {
         BridgeError::Runtime(format!(
             "failed to cue blockchain-constants response: {err}"
         ))
@@ -485,35 +503,34 @@ impl NockGrpcSource {
                 Bytes::from(range_end.to_bytes()?),
             ];
             let range_bytes = jam_path(&range_path)?;
-            match peek_private_nockapp(client, "block range peek", range_bytes, request_timeout)
-                .await
-            {
-                Ok(response) => break decode_block_range_response(response)?,
-                Err(err) if is_nock_grpc_response_too_large_error(&err) && range_end > start => {
-                    let requested_end = range_end;
-                    range_end = reduced_batch_end(start, range_end);
+            let response =
+                peek_private_nockapp(client, "block range peek", range_bytes, request_timeout)
+                    .await;
+            match decode_batch_response(response, decode_block_range_response)? {
+                BatchResponse::Decoded(blocks) => break blocks,
+                BatchResponse::TooLarge => {
+                    let Some(reduced_end) = reduced_batch_end(start, range_end) else {
+                        warn!(
+                            target: "bridge.nock-watcher",
+                            height = start,
+                            "single-block range exceeded response limits; falling back to individual peeks"
+                        );
+                        return Ok(Self::fetch_single_block_from_client(
+                            client, start, request_timeout,
+                        )
+                        .await?
+                        .into_iter()
+                        .collect());
+                    };
                     warn!(
                         target: "bridge.nock-watcher",
                         start,
-                        requested_end,
-                        reduced_end = range_end,
-                        "nock block range response exceeded gRPC limit; retrying a smaller range"
+                        requested_end = range_end,
+                        reduced_end,
+                        "nock block range exceeded response limits; retrying a smaller range"
                     );
+                    range_end = reduced_end;
                 }
-                Err(err) if is_nock_grpc_response_too_large_error(&err) => {
-                    warn!(
-                        target: "bridge.nock-watcher",
-                        height = start,
-                        "single-block range response exceeded gRPC limit; falling back to individual peeks"
-                    );
-                    return Ok(Self::fetch_single_block_from_client(
-                        client, start, request_timeout,
-                    )
-                    .await?
-                    .into_iter()
-                    .collect());
-                }
-                Err(err) => return Err(err),
             }
         };
 
@@ -585,28 +602,27 @@ impl NockGrpcSource {
         request_timeout: Duration,
     ) -> Result<Vec<(TxId, Tx)>, BridgeError> {
         let path = vec![Bytes::from("block-transactions"), Bytes::from(block_id.to_base58())];
-        match peek_private_nockapp(
+        let response = peek_private_nockapp(
             client,
             "block transactions peek",
             jam_path(&path)?,
             request_timeout,
         )
-        .await
-        {
-            Ok(response) => decode_block_transactions_response(response),
-            Err(err) if is_nock_grpc_response_too_large_error(&err) => {
+        .await;
+        match decode_batch_response(response, decode_block_transactions_response)? {
+            BatchResponse::Decoded(txs) => Ok(txs),
+            BatchResponse::TooLarge => {
                 warn!(
                     target: "bridge.nock-watcher",
                     block_id = %block_id.to_base58(),
                     txs_count = tx_ids.len(),
-                    "block transaction map exceeded gRPC limit; fetching transactions individually"
+                    "block transaction map exceeded response limits; fetching transactions individually"
                 );
                 Self::fetch_transactions_individually_from_client(
                     client, block_id, tx_ids, request_timeout,
                 )
                 .await
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1323,11 +1339,16 @@ fn jam_path(path: &[Bytes]) -> Result<Vec<u8>, BridgeError> {
     Ok(slab.jam().to_vec())
 }
 
+const NOCK_RPC_CUE_MAX_NODES: usize = 4_000_000;
+const NOCK_RPC_CUE_MAX_DEPTH: usize = 65_536;
+const NOCK_RPC_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
+
 fn cue_response(bytes: Vec<u8>) -> Result<(NounSlab<NockJammer>, nockapp::Noun), BridgeError> {
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let noun = slab
-        .cue_into(Bytes::from(bytes))
-        .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
+    let mut remaining_nodes = NOCK_RPC_CUE_MAX_NODES;
+    let noun = slab.cue_into_with_node_and_logical_budget(
+        &bytes, &mut remaining_nodes, NOCK_RPC_CUE_MAX_DEPTH, NOCK_RPC_CUE_MAX_LOGICAL_NODES,
+    )?;
     Ok((slab, noun))
 }
 
@@ -1899,13 +1920,71 @@ mod tests {
             "gRPC status error: Error, decoded message length too large: found 20 bytes, the limit is: 10 bytes"
                 .to_string(),
         );
-        let unrelated = BridgeError::EventMonitoring("connection unavailable".to_string());
+        assert!(matches!(
+            decode_batch_response(Err(oversized), decode_block_range_response),
+            Ok(BatchResponse::TooLarge)
+        ));
+        assert!(matches!(
+            decode_batch_response(
+                Err(BridgeError::EventMonitoring(
+                    "connection unavailable".into()
+                )),
+                decode_block_transactions_response,
+            ),
+            Err(BridgeError::EventMonitoring(_))
+        ));
+        assert_eq!(reduced_batch_end(100, 163), Some(131));
+        assert_eq!(reduced_batch_end(100, 101), Some(100));
+        assert_eq!(reduced_batch_end(100, 100), None);
+    }
 
-        assert!(is_nock_grpc_response_too_large_error(&oversized));
-        assert!(!is_nock_grpc_response_too_large_error(&unrelated));
-        assert_eq!(reduced_batch_end(100, 163), 131);
-        assert_eq!(reduced_batch_end(100, 101), 100);
-        assert_eq!(reduced_batch_end(100, 100), 100);
+    #[test]
+    fn range_and_transaction_map_fall_back_on_logical_cue_limit() {
+        // Shared subtrees keep the jam small while exceeding the expanded node budget.
+        let mut slab = NounSlab::<NockJammer>::new();
+        let mut noun = nockvm::noun::D(0);
+        for _ in 0..26 {
+            noun = nockvm::noun::T(&mut slab, &[noun, noun]);
+        }
+        slab.set_root(noun);
+        let jam = slab.jam();
+        assert!(matches!(
+            decode_batch_response(Ok(jam.to_vec()), decode_block_range_response),
+            Ok(BatchResponse::TooLarge)
+        ));
+        assert!(matches!(
+            decode_batch_response(Ok(jam.to_vec()), decode_block_transactions_response),
+            Ok(BatchResponse::TooLarge)
+        ));
+        assert!(matches!(
+            decode_block_transaction_response(jam.to_vec()),
+            Err(BridgeError::NockResponseCue(
+                CueError::LogicalNodeLimitExceeded {
+                    max_logical_nodes: NOCK_RPC_CUE_MAX_LOGICAL_NODES
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn batch_fallback_only_handles_cue_budget_errors() {
+        for limit in [
+            CueError::NodeLimitExceeded { max_nodes: 1 },
+            CueError::DepthLimitExceeded { max_depth: 1 },
+        ] {
+            assert!(matches!(
+                decode_batch_response(Ok(Vec::new()), |_| Err::<(), _>(limit.into())),
+                Ok(BatchResponse::TooLarge)
+            ));
+        }
+        assert!(matches!(
+            decode_batch_response(Ok(Vec::new()), decode_block_range_response),
+            Err(BridgeError::NockResponseCue(CueError::TruncatedBuffer))
+        ));
+        assert!(matches!(
+            decode_batch_response(Ok(vec![2]), decode_block_transactions_response),
+            Err(BridgeError::EventMonitoring(_))
+        ));
     }
 
     #[test]

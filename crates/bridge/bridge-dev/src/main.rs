@@ -3046,6 +3046,7 @@ async fn spawn_node(
     // Supplied values, even empty ones, remain authoritative.
     if [
         "NOCKCHAIN_PRIVATE_GRPC_AUTH_TOKEN", "NOCKCHAIN_PRIVATE_GRPC_MINER_TOKEN",
+        "NOCKCHAIN_PRIVATE_GRPC_BRIDGE_READER_TOKEN",
         "NOCKCHAIN_ALLOW_UNAUTHENTICATED_PRIVATE_GRPC",
     ]
     .iter()

@@ -760,7 +760,7 @@ impl BridgeRuntimeHandle {
             return Ok(None);
         };
 
-        let slab = cue_bytes(bytes)?;
+        let slab = cue_local_kernel_bytes(bytes)?;
         let noun = unsafe { slab.root() };
         let space = slab.noun_space();
         let decoded = T::from_noun(noun, &space).map_err(|err| {
@@ -1213,7 +1213,28 @@ fn make_event_id(kind: BridgeEventKind, material: &[u8]) -> EventId {
     }
 }
 
+const BRIDGE_CUE_MAX_NODES: usize = 4_000_000;
+const BRIDGE_CUE_MAX_DEPTH: usize = 65_536;
+const BRIDGE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
+
 fn cue_bytes(bytes: Vec<u8>) -> Result<NounSlab<NockJammer>, BridgeError> {
+    let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = BRIDGE_CUE_MAX_NODES;
+    let noun = slab
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, BRIDGE_CUE_MAX_DEPTH, BRIDGE_CUE_MAX_LOGICAL_NODES,
+        )
+        .map_err(|err| BridgeError::Runtime(err.to_string()))?;
+    slab.set_root(noun);
+    Ok(slab)
+}
+
+/// Decodes a response produced by the trusted local in-process bridge kernel.
+/// Hashchain and unsettled-list peeks return right-skewed Hoon `(list ...)` nouns
+/// whose depth grows linearly with list length (`len + ~7`), so enforcing a 65,536
+/// depth cap here would deterministically break backfill/recovery once history
+/// exceeds ~65k entries.
+fn cue_local_kernel_bytes(bytes: Vec<u8>) -> Result<NounSlab<NockJammer>, BridgeError> {
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
     let noun = slab
         .cue_into(Bytes::from(bytes))
@@ -2840,6 +2861,27 @@ mod tests {
         assert!(!hold);
 
         responder.await.expect("responder task failed");
+        Ok(())
+    }
+
+    #[test]
+    fn cue_local_kernel_bytes_handles_lists_deeper_than_65536() -> Result<(), BridgeError> {
+        let mut src: NounSlab<NockJammer> = NounSlab::new();
+        let mut list = nockvm::noun::D(0);
+        for i in 0..70_000u64 {
+            list = nockvm::noun::T(&mut src, &[nockvm::noun::D(i), list]);
+        }
+        src.set_root(list);
+        let jammed = src.jam().to_vec();
+
+        assert!(
+            cue_bytes(jammed.clone()).is_err(),
+            "bounded cue_bytes enforces the 65,536 depth cap"
+        );
+        let decoded = cue_local_kernel_bytes(jammed)?;
+        let space = decoded.noun_space();
+        let root = unsafe { decoded.root() };
+        assert!(root.in_space(&space).as_cell().is_ok());
         Ok(())
     }
 }

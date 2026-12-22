@@ -505,6 +505,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         confirmed_base_height = initial_confirmed_base_height,
         "sequencer base height watcher initialized; starting withdrawal sequencer service"
     );
+    let minimum_event_nicks = bridge_constants
+        .minimum_event_nocks
+        .checked_mul(65_536)
+        .ok_or_else(|| {
+            BridgeError::Config(format!(
+                "minimum_event_nocks ({}) overflows nicks when multiplied by 65536",
+                bridge_constants.minimum_event_nocks
+            ))
+        })?;
+    let (_, bridge_lock_root) = bridge::shared::config::derive_bridge_spend_authority_from_pkhs(
+        bridge_constants.min_signers,
+        withdrawal_node_pkhs.iter().cloned(),
+    )?;
     let base_withdrawal_verifier = Arc::new(
         bridge::withdrawal::sequencer::base_verifier::SequencerBaseRpcWithdrawalVerifier::connect(
             verifier_base_ws_url,
@@ -512,7 +525,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             base_height_tracker.clone(),
             bridge_constants.base_blocks_chunk,
         )
-        .await?,
+        .await?
+        .with_minimum_event_nicks(minimum_event_nicks)
+        .with_base_start_height(bridge_constants.base_start_height)
+        .with_bridge_lock_root(bridge_lock_root),
     )
         as Arc<dyn bridge::withdrawal::sequencer::base_verifier::SequencerBaseWithdrawalVerifier>;
 

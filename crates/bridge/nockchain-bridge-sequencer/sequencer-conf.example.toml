@@ -39,8 +39,8 @@ total_signers = 5
 minimum_event_nocks = 1000000
 nicks_fee_per_nock = 195
 base_blocks_chunk = 100
-base_start_height = 33387036
-nockchain_start_height = 25
+base_start_height = 39694000
+nockchain_start_height = 46810
 
 # All 5 bridge signer public facts.
 # The standalone sequencer does not need bridge private keys or peer ingress IPs.

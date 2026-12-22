@@ -7,7 +7,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use nockapp::NounAllocator;
 use noun_serde::{NounDecode, NounEncode};
 use prost::Message;
 use thiserror::Error;
@@ -6692,9 +6692,15 @@ pub(crate) fn jam_transaction(
 pub(crate) fn cue_transaction(
     bytes: Vec<u8>,
 ) -> Result<nockchain_types::v1::Transaction, BridgeError> {
+    const STORE_CUE_MAX_NODES: usize = 4_000_000;
+    const STORE_CUE_MAX_DEPTH: usize = 65_536;
+    const STORE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = STORE_CUE_MAX_NODES;
     let noun = slab
-        .cue_into(Bytes::from(bytes))
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, STORE_CUE_MAX_DEPTH, STORE_CUE_MAX_LOGICAL_NODES,
+        )
         .map_err(|err| BridgeError::Runtime(format!("failed to cue transaction jam: {err}")))?;
     let space = slab.noun_space();
     nockchain_types::v1::Transaction::from_noun(&noun, &space)
@@ -6709,9 +6715,15 @@ fn jam_selected_inputs(inputs: &[nockchain_types::v1::Name]) -> Result<Vec<u8>, 
 }
 
 fn cue_selected_inputs(bytes: Vec<u8>) -> Result<Vec<nockchain_types::v1::Name>, BridgeError> {
+    const STORE_CUE_MAX_NODES: usize = 4_000_000;
+    const STORE_CUE_MAX_DEPTH: usize = 65_536;
+    const STORE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = STORE_CUE_MAX_NODES;
     let noun = slab
-        .cue_into(Bytes::from(bytes))
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, STORE_CUE_MAX_DEPTH, STORE_CUE_MAX_LOGICAL_NODES,
+        )
         .map_err(|err| BridgeError::Runtime(format!("failed to cue selected inputs jam: {err}")))?;
     let space = slab.noun_space();
     Vec::<nockchain_types::v1::Name>::from_noun(&noun, &space)

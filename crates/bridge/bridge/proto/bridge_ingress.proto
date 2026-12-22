@@ -256,6 +256,7 @@ message StopBroadcast {
   optional bytes last_nock_hash = 5;   // 40 bytes (5 uint64 limbs)
   optional uint64 last_nock_height = 6;
   uint64 timestamp = 7;       // Unix timestamp
+  bytes signature = 8;        // 65-byte canonical ECDSA signature over stop digest
 }
 
 message StopBroadcastResponse {

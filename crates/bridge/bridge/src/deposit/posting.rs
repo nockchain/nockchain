@@ -15,8 +15,68 @@ use crate::shared::ingress::proto::DepositConfirmationBroadcast;
 use crate::shared::types::NodeConfig;
 
 const SUBMIT_DEPOSIT_TIMEOUT_SECS: u64 = 60;
-const RECONCILE_POLL_INTERVAL_SECS: u64 = 10;
-const RECONCILE_MAX_BACKOFF_SECS: u64 = 60;
+pub(super) const RECONCILE_POLL_INTERVAL_SECS: u64 = 10;
+pub(super) const RECONCILE_MAX_BACKOFF_SECS: u64 = 60;
+
+/// Shared poll throttle and exponential RPC error backoff for Base
+/// confirmation-depth checks (`get_confirmed_last_deposit_nonce`) used by both
+/// deposit posting and deposit signing ticks.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ConfirmedNonceCheckThrottle {
+    last_checked_at: Option<u64>,
+    last_checked_tip: Option<u64>,
+    backoff_secs: u64,
+    consecutive_errors: u32,
+    last_check_unavailable: bool,
+}
+
+impl ConfirmedNonceCheckThrottle {
+    pub(super) fn reset(&mut self) {
+        self.last_checked_at = None;
+        self.last_checked_tip = None;
+        self.backoff_secs = 0;
+        self.consecutive_errors = 0;
+        self.last_check_unavailable = false;
+    }
+
+    pub(super) fn should_query(&self, now_secs: u64, tip_nonce: u64) -> bool {
+        let Some(last_at) = self.last_checked_at else {
+            return true;
+        };
+        if self.last_checked_tip != Some(tip_nonce) {
+            return true;
+        }
+        let interval = self.backoff_secs;
+        interval == 0 || now_secs.saturating_sub(last_at) >= interval
+    }
+
+    pub(super) fn last_check_unavailable(&self) -> bool {
+        self.last_check_unavailable
+    }
+
+    pub(super) fn clear_errors(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
+    pub(super) fn record_error(&mut self, now_secs: u64, tip_nonce: u64) -> u64 {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        self.last_checked_at = Some(now_secs);
+        self.last_checked_tip = Some(tip_nonce);
+        self.backoff_secs = RECONCILE_POLL_INTERVAL_SECS
+            .saturating_mul(1u64 << self.consecutive_errors.saturating_sub(1).min(3))
+            .min(RECONCILE_MAX_BACKOFF_SECS);
+        self.last_check_unavailable = true;
+        self.backoff_secs
+    }
+
+    pub(super) fn record_mismatch(&mut self, now_secs: u64, tip_nonce: u64, unavailable: bool) {
+        self.consecutive_errors = 0;
+        self.last_checked_at = Some(now_secs);
+        self.last_checked_tip = Some(tip_nonce);
+        self.backoff_secs = RECONCILE_POLL_INTERVAL_SECS;
+        self.last_check_unavailable = unavailable;
+    }
+}
 
 fn system_time_secs(now: SystemTime) -> u64 {
     now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -177,6 +237,7 @@ pub struct PostingTickState {
     last_reconcile_unavailable: bool,
     active_gap: Option<u64>,
     last_cursor_gaps: usize,
+    confirmed_check: ConfirmedNonceCheckThrottle,
 }
 
 impl PostingTickState {
@@ -529,7 +590,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
         state: &mut PostingTickState,
         input: PostingTickInput,
     ) -> PostingTickOutcome {
-        use tracing::{debug, error, info};
+        use tracing::{debug, error, info, warn};
 
         use crate::shared::proposer::active_proposer;
 
@@ -540,6 +601,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
             Ok(true) => {}
             Ok(false) => {
                 state.reset_reconciliation_throttle();
+                state.confirmed_check.reset();
                 return outcome;
             }
             Err(err) => {
@@ -572,6 +634,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
             }
         };
         let mut first_gap = None;
+        let mut observed_confirmed_nonce: Option<u64> = None;
         let candidate_hashes: Vec<[u8; 32]> = candidates
             .iter()
             .map(|candidate| candidate.proposal_hash)
@@ -621,6 +684,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                 debug!(target: "bridge.posting", "Base deposit cursor advanced during reconciliation");
                 return outcome;
             }
+            observed_confirmed_nonce = Some(reconciliation.confirmed_nonce);
             let mut remaining_hashes = Vec::new();
             for candidate in candidates {
                 let nonce = candidate.proposal.nonce;
@@ -715,7 +779,7 @@ impl<B: BaseContractPort> PostingTickContext<B> {
             }
             state.last_reported_gap = first_gap;
         }
-        if first_gap.is_some() {
+        if first_gap.is_some() || outcome.not_confirmed > 0 {
             return outcome;
         }
 
@@ -776,6 +840,76 @@ impl<B: BaseContractPort> PostingTickContext<B> {
                 })
                 .collect::<Vec<_>>(),
         );
+
+        let will_submit = decisions
+            .iter()
+            .any(|decision| matches!(decision, PostingCandidateDecision::Submit { .. }));
+        if will_submit && last_chain_nonce > 0 {
+            let confirmed_chain_nonce = match observed_confirmed_nonce {
+                Some(nonce) => {
+                    state.confirmed_check.reset();
+                    nonce
+                }
+                None => {
+                    if !state
+                        .confirmed_check
+                        .should_query(now_secs, last_chain_nonce)
+                    {
+                        outcome.settlement_unavailable =
+                            state.confirmed_check.last_check_unavailable();
+                        return outcome;
+                    }
+                    match self
+                        .ports
+                        .base_bridge
+                        .get_confirmed_last_deposit_nonce()
+                        .await
+                    {
+                        Ok(nonce) => {
+                            state.confirmed_check.clear_errors();
+                            nonce
+                        }
+                        Err(err) => {
+                            outcome.settlement_unavailable = true;
+                            let backoff_secs = state
+                                .confirmed_check
+                                .record_error(now_secs, last_chain_nonce);
+                            warn!(
+                                target: "bridge.posting",
+                                error = %err,
+                                backoff_secs,
+                                "failed to query confirmed lastDepositNonce from Base; waiting before posting"
+                            );
+                            return outcome;
+                        }
+                    }
+                }
+            };
+            if confirmed_chain_nonce != last_chain_nonce {
+                let stale_replica = confirmed_chain_nonce > last_chain_nonce;
+                state
+                    .confirmed_check
+                    .record_mismatch(now_secs, last_chain_nonce, stale_replica);
+                if stale_replica {
+                    outcome.settlement_unavailable = true;
+                    warn!(
+                        target: "bridge.posting",
+                        confirmed_chain_nonce,
+                        last_chain_nonce,
+                        "Base RPC tip behind confirmed deposit cursor (stale replica); waiting before posting"
+                    );
+                } else {
+                    debug!(
+                        target: "bridge.posting",
+                        confirmed_chain_nonce,
+                        last_chain_nonce,
+                        "waiting for latest on-chain deposit to reach Base confirmation depth before posting next nonce"
+                    );
+                }
+                return outcome;
+            }
+            state.confirmed_check.reset();
+        }
 
         for ((deposit_id, proposal_state), decision) in ready_proposals.into_iter().zip(decisions) {
             let proposal_hash = proposal_state.proposal_hash;

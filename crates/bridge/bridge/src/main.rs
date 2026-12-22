@@ -351,6 +351,12 @@ fn withdrawal_planner_config(
     bridge_constants: &BridgeConstants,
     blockchain_constants: &BlockchainConstants,
 ) -> Result<WithdrawalAssemblyPlannerConfig, BridgeError> {
+    if !nockchain_math::belt::based_check(blockchain_constants.bythos_phase) {
+        return Err(BridgeError::Config(format!(
+            "blockchain-constants bythos_phase is not based: {}",
+            blockchain_constants.bythos_phase
+        )));
+    }
     Ok(WithdrawalAssemblyPlannerConfig {
         spend_authority_lock_root: bridge_lock_root.clone(),
         spend_authority_spend_condition: spend_authority_spend_condition.clone(),
@@ -720,6 +726,7 @@ async fn main() -> Result<(), BridgeError> {
         app.poke(start_wire, start_slab)
             .await
             .map_err(|e| BridgeError::NockappTask(format!("Start poke failed: {}", e)))?;
+        stop_controller.mark_recovered_now();
         info!("sent %start poke to kernel");
     }
 
@@ -1000,6 +1007,7 @@ async fn main() -> Result<(), BridgeError> {
         runtime_handle.clone(),
         stop_controller.clone(),
         bridge_status.clone(),
+        bridge_signer.clone(),
         peers.clone(),
         node_config.node_id,
     );

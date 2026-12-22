@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use nockapp::NounAllocator;
 use noun_serde::{NounDecode, NounEncode};
 use tokio::sync::Mutex;
 use tonic::Response;
@@ -493,6 +493,24 @@ impl WithdrawalProposalTransport {
         commit_certificate: &WithdrawalCommitCertificate,
     ) -> Result<CanonicalWithdrawalProposalBroadcastResponse, BridgeError> {
         let proposal_hash = proposal.proposal_hash()?;
+        if sender_node_id == self.local_node_id {
+            return Ok(CanonicalWithdrawalProposalBroadcastResponse {
+                accepted: false,
+                status: "invalid_sender".to_string(),
+                proposal_hash,
+                error: "cannot ingest canonicalized withdrawal proposal from self".to_string(),
+            });
+        }
+        if let Err(err) = self.verify_commit_certificate(
+            proposal, &proposal_hash, commit_certificate, self.min_signers,
+        ) {
+            return Ok(CanonicalWithdrawalProposalBroadcastResponse {
+                accepted: false,
+                status: "invalid_commit_certificate".to_string(),
+                proposal_hash,
+                error: err.to_string(),
+            });
+        }
         if !self
             .sequencer_frontier_allows_withdrawal(&proposal.id)
             .await?
@@ -522,9 +540,6 @@ impl WithdrawalProposalTransport {
                 });
             }
         };
-        self.verify_commit_certificate(
-            proposal, &proposal_hash, commit_certificate, self.min_signers,
-        )?;
         self.record_peer_canonical_at_sequencer(proposal, commit_certificate)
             .await
             .map_err(|err| match err {
@@ -1541,13 +1556,22 @@ fn jam_proposal(proposal: &WithdrawalProposalData) -> Result<Vec<u8>, BridgeErro
     Ok(slab.jam().to_vec())
 }
 
+const PROPOSAL_CUE_MAX_NODES: usize = 1_000_000;
+const PROPOSAL_CUE_MAX_DEPTH: usize = 65_536;
+const PROPOSAL_CUE_MAX_LOGICAL_NODES: usize = 16_000_000;
+
 /// Cues a jammed withdrawal proposal received over gRPC back into the typed
 /// Rust envelope.
 fn cue_proposal(bytes: &[u8]) -> Result<WithdrawalProposalData, BridgeError> {
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let noun = slab.cue_into(Bytes::from(bytes.to_vec())).map_err(|err| {
-        BridgeError::Runtime(format!("failed to cue withdrawal proposal jam: {err}"))
-    })?;
+    let mut remaining_nodes = PROPOSAL_CUE_MAX_NODES;
+    let noun = slab
+        .cue_into_with_node_and_logical_budget(
+            bytes, &mut remaining_nodes, PROPOSAL_CUE_MAX_DEPTH, PROPOSAL_CUE_MAX_LOGICAL_NODES,
+        )
+        .map_err(|err| {
+            BridgeError::Runtime(format!("failed to cue withdrawal proposal jam: {err}"))
+        })?;
     let space = slab.noun_space();
     WithdrawalProposalData::from_noun(&noun, &space).map_err(|err| {
         BridgeError::Runtime(format!("failed to decode withdrawal proposal noun: {err}"))
@@ -5488,5 +5512,26 @@ mod tests {
                 (handoff_sender != excluded_sender).then_some((handoff_index, handoff_sender))
             })
             .expect("handoff assembler")
+    }
+
+    #[test]
+    fn cue_proposal_rejects_dag_bomb_and_tip5_from_bytes_rejects_non_based_limbs() {
+        let mut dag: NounSlab<NockJammer> = NounSlab::new();
+        let mut node = nockvm::noun::D(0);
+        for _ in 0..30 {
+            node = nockvm::noun::T(&mut dag, &[node, node]);
+        }
+        dag.set_root(node);
+        let bomb = dag.jam();
+        assert!(bomb.len() < 1024);
+        assert!(cue_proposal(bomb.as_ref()).is_err());
+
+        let mut bad_bytes = [0u8; 40];
+        bad_bytes[0..8].copy_from_slice(&nockchain_math::belt::PRIME.to_be_bytes());
+        assert!(tip5_from_bytes(&bad_bytes).is_err());
+        bad_bytes[0..8].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(tip5_from_bytes(&bad_bytes).is_err());
+        bad_bytes[0..8].copy_from_slice(&(nockchain_math::belt::PRIME - 1).to_be_bytes());
+        assert!(tip5_from_bytes(&bad_bytes).is_ok());
     }
 }

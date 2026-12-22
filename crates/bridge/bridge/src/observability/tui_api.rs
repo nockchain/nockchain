@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hex::encode as hex_encode;
+use tokio::sync::Semaphore;
 use tokio::time::{interval, MissedTickBehavior};
 use tonic::{Request, Response, Status};
 
@@ -59,6 +60,8 @@ use proto::{
 };
 
 const WITHDRAWAL_TUI_QUEUE_LIMIT: usize = 21;
+const MAX_TUI_DEPOSIT_LOG_LIMIT: usize = 500;
+const MAX_CONCURRENT_UNCACHED_TUI_SNAPSHOTS: usize = 4;
 
 #[derive(Clone)]
 pub struct WithdrawalTuiSource {
@@ -74,6 +77,7 @@ pub struct BridgeTuiService {
     deposit_log: Arc<DepositLog>,
     nonce_epoch: NonceEpochConfig,
     snapshot_cache: Arc<RwLock<Option<CachedSnapshot>>>,
+    uncached_deposit_log_semaphore: Arc<Semaphore>,
 }
 
 impl BridgeTuiService {
@@ -122,6 +126,9 @@ impl BridgeTuiService {
             deposit_log,
             nonce_epoch,
             snapshot_cache,
+            uncached_deposit_log_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_UNCACHED_TUI_SNAPSHOTS,
+            )),
         })
     }
 }
@@ -137,17 +144,17 @@ impl BridgeTui for BridgeTuiService {
         metrics.tui_snapshot_requests.increment();
 
         let request = request.into_inner();
-        let view = request
+        let mut view = request
             .deposit_log_view
             .map(deposit_log_view_from_proto)
             .unwrap_or_default();
-        let alert_limit = request
+        let raw_alert_limit = request
             .alert_view
             .map(alert_view_from_proto)
             .unwrap_or(ALERT_HISTORY_CAPACITY);
         metrics
             .tui_snapshot_alert_limit_requested
-            .swap(alert_limit as f64);
+            .swap(raw_alert_limit as f64);
         metrics.tui_snapshot_limit_requested.swap(view.limit as f64);
         metrics
             .tui_snapshot_offset_requested
@@ -158,6 +165,8 @@ impl BridgeTui for BridgeTuiService {
         if view.limit > 10_000 {
             metrics.tui_snapshot_limit_over_10000.increment();
         }
+        view.limit = view.limit.min(MAX_TUI_DEPOSIT_LOG_LIMIT);
+        let alert_limit = raw_alert_limit.min(ALERT_HISTORY_CAPACITY);
 
         let cached = self
             .snapshot_cache
@@ -178,17 +187,42 @@ impl BridgeTui for BridgeTuiService {
             .tui_snapshot_to_response_time
             .add_timing(&to_response_started.elapsed());
         if !snapshot.deposit_log.covers(view) {
+            let Ok(_permit) = self
+                .uncached_deposit_log_semaphore
+                .clone()
+                .try_acquire_owned()
+            else {
+                metrics
+                    .tui_snapshot_response_time
+                    .add_timing(&started.elapsed());
+                return Err(Status::resource_exhausted(
+                    "deposit log snapshot concurrency limit reached; retry",
+                ));
+            };
             metrics.tui_snapshot_uncached_requests.increment();
             let uncached_started = Instant::now();
-            match self.deposit_log.snapshot(&self.nonce_epoch, view).await {
-                Ok(snapshot) => {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                self.deposit_log.snapshot(&self.nonce_epoch, view),
+            )
+            .await
+            {
+                Ok(Ok(snapshot)) => {
                     response.deposit_log = Some(deposit_log_snapshot_to_proto(&snapshot));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     tracing::warn!(
                         target: "bridge.tui",
                         error=%err,
                         "failed to load deposit log page"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        target: "bridge.tui",
+                        offset = view.offset,
+                        limit = view.limit,
+                        "timed out loading uncached deposit log page"
                     );
                 }
             }
@@ -234,11 +268,12 @@ impl CachedDepositLog {
     }
 
     fn covers(&self, view: DepositLogView) -> bool {
-        if self.total_count == 0 {
+        let total = usize::try_from(self.total_count).unwrap_or(usize::MAX);
+        if total == 0 || view.limit == 0 || view.offset >= total {
             return true;
         }
 
-        let end = view.offset.saturating_add(view.limit);
+        let end = view.offset.saturating_add(view.limit).min(total);
         end <= self.rows.len()
     }
 

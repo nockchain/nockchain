@@ -1053,6 +1053,17 @@ impl BaseContractPort for BaseBridge {
         BaseBridge::get_last_deposit_nonce(self).await
     }
 
+    async fn get_confirmed_last_deposit_nonce(&self) -> Result<u64, BridgeError> {
+        reconcile_receipts(
+            &self.provider(),
+            self.inbox_contract_address(),
+            self.deposit_confirmation_depth(),
+            &[],
+        )
+        .await
+        .map(|reconciliation| reconciliation.confirmed_nonce)
+    }
+
     async fn is_deposit_processed(&self, tx_id: &Tip5Hash) -> Result<bool, BridgeError> {
         BaseBridge::is_deposit_processed(self, tx_id).await
     }

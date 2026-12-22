@@ -175,6 +175,9 @@
           %burn-for-withdrawal
         ?:  (lth amount.content.i.txs (mul minimum-event-nocks.constants.state nicks-per-nock:t))
           ret
+        ?:  =(lock-root.content.i.txs bridge-lock-root.config.state)
+          ~>  %slog.[0 leaf+"bridge: ignoring self-addressed %burn-for-withdrawal targeting bridge lock root"]
+          ret
         :_  deposit-settlements.ret
         ::  convert base-event-id to blist for z-map compatibility
         %+  ~(put z-by withdrawals.ret)

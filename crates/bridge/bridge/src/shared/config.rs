@@ -259,11 +259,11 @@ pub struct BridgeConstantsToml {
     #[serde(default = "default_base_blocks_chunk")]
     pub base_blocks_chunk: u64,
 
-    /// Base chain start height (default: 33_387_036)
+    /// Base chain start height (default: 39_694_000)
     #[serde(default = "default_base_start_height")]
     pub base_start_height: u64,
 
-    /// Nockchain start height (default: 25)
+    /// Nockchain start height (default: 46_810)
     #[serde(default = "default_nockchain_start_height")]
     pub nockchain_start_height: u64,
 }
@@ -285,10 +285,10 @@ fn default_base_blocks_chunk() -> u64 {
     100
 }
 fn default_base_start_height() -> u64 {
-    33_387_036
+    39_694_000
 }
 fn default_nockchain_start_height() -> u64 {
-    25
+    46_810
 }
 fn default_true() -> bool {
     true

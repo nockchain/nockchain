@@ -49,6 +49,13 @@ pub trait BaseContractPort: Send + Sync {
 
     async fn get_last_deposit_nonce(&self) -> Result<u64, BridgeError>;
 
+    /// Returns the last deposit nonce settled at or below Base confirmation depth.
+    /// Defaults to `get_last_deposit_nonce` for lightweight test doubles; live
+    /// Base implementations override this with a confirmed-depth query.
+    async fn get_confirmed_last_deposit_nonce(&self) -> Result<u64, BridgeError> {
+        self.get_last_deposit_nonce().await
+    }
+
     async fn is_deposit_processed(&self, tx_id: &Tip5Hash) -> Result<bool, BridgeError>;
 
     /// Check nonce-ordered candidates against a single confirmed Base view.

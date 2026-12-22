@@ -58,6 +58,10 @@ impl BaseContractPort for CountingBaseContract {
         Ok(0)
     }
 
+    async fn get_confirmed_last_deposit_nonce(&self) -> Result<u64, BridgeError> {
+        Ok(0)
+    }
+
     async fn is_deposit_processed(&self, _tx_id: &Tip5Hash) -> Result<bool, BridgeError> {
         self.is_processed_calls.fetch_add(1, Ordering::SeqCst);
         Ok(false)
