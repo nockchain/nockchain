@@ -422,4 +422,24 @@ mod tests {
         let space = slab.noun_space();
         assert_eq!(actual, digest_hash(expected, &space));
     }
+
+    #[test]
+    fn hash_leaf_atom_rejects_non_based_atoms() {
+        assert!(hash_leaf_atom(0).is_ok());
+        assert!(hash_leaf_atom(1).is_ok());
+        assert!(hash_leaf_atom(PRIME - 1).is_ok());
+
+        assert!(matches!(
+            hash_leaf_atom(PRIME),
+            Err(HashableEncodingError::LeafAtomNotBased(v)) if v == PRIME
+        ));
+        assert!(matches!(
+            hash_leaf_atom(PRIME + 1),
+            Err(HashableEncodingError::LeafAtomNotBased(v)) if v == PRIME + 1
+        ));
+        assert!(matches!(
+            hash_leaf_atom(u64::MAX),
+            Err(HashableEncodingError::LeafAtomNotBased(v)) if v == u64::MAX
+        ));
+    }
 }
