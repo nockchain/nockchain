@@ -147,7 +147,6 @@ pub fn markdown() -> IODriverFn {
                             continue;
                         };
                         let sanitized = sanitize_terminal_text(&text);
-                        tracing::debug!("Markdown text: {}", sanitized);
 
                         println!("{}", skin.term_text(&sanitized));
                     }

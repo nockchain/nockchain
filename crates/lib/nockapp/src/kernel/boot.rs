@@ -1764,6 +1764,59 @@ INSERT INTO events (
 
     #[tokio::test(flavor = "current_thread")]
     #[cfg_attr(miri, ignore)]
+    async fn idempotent_noop_poke_does_not_grow_durable_event_log() {
+        let temp = TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("idempotent-noop-dedup");
+
+        let mut app = setup_test_app(&data_dir).await;
+        poke_inc(&app).await;
+        assert_counter_state(&mut app, 1).await;
+        assert_eq!(app.kernel.serf.event_number.load(Ordering::SeqCst), 1);
+
+        // Send state-preserving no-op pokes and verify neither event_num nor
+        // the durable SQLite event log advances while state stays intact.
+        for i in 0u64..16 {
+            let mut poke_slab = NounSlab::new();
+            let cause = T(&mut poke_slab, &[D(tas!(b"noop")), D(i)]);
+            poke_slab.set_root(cause);
+            app.kernel
+                .poke(SystemWire.to_wire(), poke_slab)
+                .await
+                .expect("noop poke should succeed");
+        }
+
+        assert_counter_state(&mut app, 1).await;
+        assert_eq!(
+            app.kernel.serf.event_number.load(Ordering::SeqCst),
+            1,
+            "state-preserving no-op pokes must not advance event_num"
+        );
+        let mut event_log = crate::event_log::EventLog::open(crate::event_log::EventLogConfig {
+            path: data_dir.join("event-log.sqlite3"),
+            rotating_retention: false,
+        })
+        .expect("open event log");
+        let replayed = event_log.replay_events_after(0).expect("read events");
+        assert_eq!(
+            replayed.len(),
+            1,
+            "durable SQLite event log must not grow on idempotent state-unchanged pokes"
+        );
+
+        stop_app(&mut app).await;
+        drop(app);
+
+        // Restart from persisted PMA/SQLite and verify state and next event work cleanly.
+        let mut restarted = setup_test_app(&data_dir).await;
+        assert_counter_state(&mut restarted, 1).await;
+        poke_inc(&restarted).await;
+        assert_counter_state(&mut restarted, 2).await;
+        stop_app(&mut restarted).await;
+        drop(restarted);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
     async fn fresh_boot_with_committed_event_log_replays_from_zero() {
         let temp = TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("fresh-replay-from-event-log");

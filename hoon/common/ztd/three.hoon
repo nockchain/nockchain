@@ -1084,14 +1084,14 @@
       =*  rng  +>.$
       =/  sponge  ~(. sponge spo)
       =/  [q=@ r=@]  (dvr n rate)
-      =|  output=(list belt)
+      =|  rev=(list belt)
       |-
       =^  out  sponge
         (squeeze:sponge)
       =.  spo  sponge:sponge
       ?:  =(q 0)
-        [(weld output (scag r out)) rng]
-      $(q (dec q), output (weld output out))
+        [(flop (weld (flop (scag r out)) rev)) rng]
+      $(q (dec q), rev (weld (flop out) rev))
     ::
     ++  felt
       ~%  %felt  +  ~

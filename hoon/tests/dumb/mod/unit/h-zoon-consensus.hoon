@@ -600,12 +600,8 @@
   =^  effects=(list effect)  rejected
     (~(poke inner:dumb state) submission)
   =/  checkpoint-rejected=?
-    %+  lien  effects
-    |=  eff=effect
-    ?&  ?=([%liar-block-id *] eff)
-        =(digest.pag p.eff)
-        =(%checkpoint-match-failed cause.eff)
-    ==
+    .=  effects
+    ~[[%track %add digest.pag %peer] [%liar-block-id digest.pag %checkpoint-match-failed]]
   ;:  weld
     direct-checks
     (expect-eq !>(%.y) !>(checkpoint-rejected))

@@ -605,4 +605,59 @@
           (~(proof-version-valid-at-height dcon con der constants) %4 v5-start)
       ==
 ::
+++  test-consensus-repair-extra-excluded-txs
+  =/  con=consensus-state  *consensus-state
+  =/  bogus=tx-id:t  *tx-id:t
+  =.  excluded-txs.con  (~(put h-in excluded-txs.con) bogus)
+  ?>  =(`%extra-excluded-txs ~(apt dcon con der constants))
+  =/  repaired
+    (mule |.(~(check-and-repair dcon con der constants)))
+  ?>  ?=(%& -.repaired)
+  (expect-eq !>(~) !>(~(apt dcon p.repaired der constants)))
+::
+::  Upgrade/boot repair-orphaned-claims calls release-orphan-claims on already-
+::  released orphaned blocks whose non-canonical tx may already sit in
+::  excluded-txs.c. Evicting it from raw-txs.c must also delete it from
+::  excluded-txs.c so ++apt remains ~ (no %extra-excluded-txs boot crash).
+++  test-consensus-release-orphan-evicts-noncanonical-from-excluded
+  =/  con=consensus-state  *consensus-state
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  proof=lock-merkle-proof-stub:v1:t  [tim-sc 1 [*hash:t ~]]
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  sed=seed:v1:t
+    :*  output-source=`[*hash:t %.n]
+        lock-root=*hash:t
+        note-data=*note-data:v1:t
+        gift=1
+        parent-hash=*hash:t
+    ==
+  =/  nam=nname:t  [*hash:t *hash:t ~]
+  =/  raw=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by *spends:v1:t) nam [%1 [wit (~(put z-in *seeds:v1:t) sed) 1]]))
+  =/  pag=page:v1:t  *page:v1:t
+  =.  tx-ids.pag  (~(put z-in *(z-set tx-id:t)) id.raw)
+  =.  pag  pag(digest (compute-digest:page:t pag))
+  =/  lp=local-page:t  (to-local-page:page:t pag)
+  =/  bid=block-id:t  ~(digest get:local-page:t lp)
+  =/  tip=page:v1:t  *page:v1:t
+  =.  tip  tip(digest (compute-digest:page:t tip))
+  =/  tip-lp=local-page:t  (to-local-page:page:t tip)
+  =/  tip-id=block-id:t  ~(digest get:local-page:t tip-lp)
+  =.  blocks.con  (~(put h-by blocks.con) tip-id tip-lp)
+  =.  blocks.con  (~(put h-by blocks.con) bid lp)
+  =.  heaviest-block.con  `tip-id
+  =.  raw-txs.con  (~(put h-by raw-txs.con) id.raw [raw 0])
+  =.  excluded-txs.con  (~(put h-in excluded-txs.con) id.raw)
+  =.  spent-by.con  (~(put h-ju spent-by.con) nam id.raw)
+  ?>  =(~ ~(apt dcon con der constants))
+  =/  after=consensus-state
+    (~(release-orphan-claims dcon con der constants) bid)
+  ;:  weld
+    (expect-eq !>(~) !>(~(apt dcon after der constants)))
+    (expect-eq !>(%.n) !>((~(has h-by raw-txs.after) id.raw)))
+    (expect-eq !>(%.n) !>((~(has h-in excluded-txs.after) id.raw)))
+    (expect-eq !>(%.n) !>((~(has h-by spent-by.after) nam)))
+  ==
+::
 --

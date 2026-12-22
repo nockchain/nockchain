@@ -108,6 +108,10 @@
   ++  check-pow-puzzle
     |=  [pow=proof:sp pag=page:t]
     ^-  ?
+    ?.  ?&  =(0 read-index.pow)
+            =(~ hashes.pow)
+        ==
+      %.n
     ?:  =((lent objects.pow) 0)
       %.n
     =/  puzzle  (snag 0 objects.pow)
@@ -1090,7 +1094,15 @@
       =/  txs=(list heavy-tx)
         %+  turn  ~(tap z-in ~(tx-ids get:page:t page))
         |=  =tx-id:t
-        [tx-id (got-raw-tx:con tx-id)]
+        =/  raw=(unit raw-tx:t)  (get-raw-tx:con tx-id)
+        ?^  raw
+          [tx-id u.raw]
+        =/  stored=tx:t  (~(got h-bi txs.c.k) u.block-id tx-id)
+        :-  tx-id
+        ?-  -.stored
+          %0  raw-tx.stored
+          %1  raw-tx.stored
+        ==
       `[page-number u.block-id page txs]
     ::
     ++  heaviest-chain-blocks-range
@@ -1208,6 +1220,13 @@
       ~/  %heard-block
       |=  [wir=wire now=@da pag=page:t eny=@]
       ^-  [(list effect:dk) kernel-state:dk]
+      ::  Reject pages whose parent or digest carries non-based field limbs
+      ::  before any h-by lookup (including height-0 genesis) hashes them.
+      ?.  ?&  (based:block-id:t ~(parent get:page:t pag))
+              (based:block-id:t ~(digest get:page:t pag))
+          ==
+        :_  k
+        (liar-effect wir %page-hash-not-based)
       ?:  =(*page-number:t ~(height get:page:t pag))
         ::  heard genesis block
         ~>  %slog.[0 leaf+"heard-block: Heard genesis block"]
@@ -1230,6 +1249,31 @@
           `k
         :_  k
         (missing-parent-effects ~(digest get:page:t pag) ~(height get:page:t pag) u.peer-id)
+      ::  Once a realnet node has synced at or past harden-phase, pre-harden
+      ::  history is finalized by dense checkpoints; reject checkpoint
+      ::  mismatches (tracking libp2p sender before %liar-block-id, only after
+      ::  check-digest) and ignore other unseen pre-harden blocks without
+      ::  running PoW or retaining state.
+      ?:  ?&  ?=(^ genesis-seal.c.k)
+              =(realnet-genesis-msg:dk msg-hash.u.genesis-seal.c.k)
+              (gte ~(height get:local-page:t (~(got h-by blocks.c.k) u.heaviest-block.c.k)) harden-phase:page:t)
+              (lth ~(height get:page:t pag) harden-phase:page:t)
+              !(check-duplicate-block ~(digest get:page:t pag))
+          ==
+        ?.  %-  checkpoint-digest-valid:con
+            [~(height get:page:t pag) ~(digest get:page:t pag) genesis-seal.c.k]
+          ?.  (check-digest:page:t pag)
+            :_  k
+            (liar-effect wir %page-digest-invalid)
+          =/  block-effs=(list effect:dk)
+            =/  =(pole)  wir
+            ?.  ?=([%poke %libp2p ver=@ typ=?(%gossip %response) %peer-id =peer-id:dk *] pole)
+              ~
+            [%track %add ~(digest get:page:t pag) peer-id.pole]~
+          :_  k
+          %+  snoc  block-effs
+          [%liar-block-id ~(digest get:page:t pag) %checkpoint-match-failed]
+        `k
       ::  if we don't have parent and block claims to be heaviest
       ::  request ancestors to catch up or handle reorg
       ?.  (~(has h-by blocks.c.k) ~(parent get:page:t pag))
@@ -1369,6 +1413,9 @@
         ::  either oldest is genesis OR we must have received exactly 24 ids
         :_  k
         [[%liar-peer u.peer-id %less-than-24-parent-hashes]~]
+      ?.  (levy ids based:block-id:t)
+        :_  k
+        [[%liar-peer u.peer-id %elder-hash-not-based]~]
       ::
       =/  log-message
         %^  cat  3
@@ -1380,9 +1427,9 @@
         =/  height  (dec (add oldest ids-lent))
         |-
         ?~  ids  ~
-        ?:  =(height 0)  ~
         ?:  (~(has h-by blocks.c.k) i.ids)
           `[i.ids height]
+        ?:  =(height 0)  ~
         $(ids t.ids, height (dec height))
       ?~  latest-known
         ?:  =(oldest *page-number:t)
@@ -1520,7 +1567,328 @@
     ++  check-pow
       ~/  %check-pow
       |=  pag=page:t
-      (verify-page-pow constants.k pag eny)
+      (fall (mole |.((verify-page-pow constants.k pag eny))) %.n)
+    ::
+    ::  Compute per-lock-root canonical output sources and jam bit-weights in O(N)
+    ::  using the exact +build-outputs rule (tx-engine-1.hoon), depending only on
+    ::  stripped seeds and immutable sources already present in the transaction.
+    ++  build-output-sources-v1
+      |=  sps=spends:v1:t
+      ^-  (z-map hash:t [src=source:t weight=@ud])
+      =/  [grouped=(z-map hash:t seeds:v1:t) reused=(z-set hash:t)]
+        %+  roll  ~(tap z-by sps)
+        |=  $:  [* sp=spend:v1:t]
+                acc=[g=(z-map hash:t seeds:v1:t) r=(z-set hash:t)]
+            ==
+        =/  signed=?
+          ?-  -.sp
+            %0  ?=(^ signature.+.sp)
+            %1  ?=(^ pkh.witness.+.sp)
+          ==
+        =/  seds=(list seed:v1:t)
+          ?-  -.sp
+            %0  ~(tap z-in seeds.+.sp)
+            %1  ~(tap z-in seeds.+.sp)
+          ==
+        %+  roll  seds
+        |=  [s=seed:v1:t a=_acc]
+        =/  s0=seed:v1:t  s(output-source ~)
+        =/  prev=seeds:v1:t  (fall (~(get z-by g.a) lock-root.s0) *seeds:v1:t)
+        =/  ng=(z-map hash:t seeds:v1:t)
+          (~(put z-by g.a) lock-root.s0 (~(put z-in prev) s0))
+        =/  nr=(z-set hash:t)  r.a
+        =?  nr  &(signed ?=(^ output-source.s))
+          (~(put z-in nr) p.u.output-source.s)
+        =.  nr
+          %+  roll  ~(tap z-by note-data.s)
+          |=  [[* v=*] rr=_nr]
+          ?:  ?=([[a=@ b=@ c=@ d=@ e=@] f=?] v)
+            =/  mh=(unit hash:t)  ((soft hash:t) -.v)
+            ?~  mh  rr
+            (~(put z-in rr) u.mh)
+          ?:  ?=([a=@ b=@ c=@ d=@ e=@] v)
+            =/  mh=(unit hash:t)  ((soft hash:t) v)
+            ?~  mh  rr
+            (~(put z-in rr) u.mh)
+          rr
+        [ng nr]
+      %-  ~(urn z-by grouped)
+      |=  [* seds=seeds:v1:t]
+      ^-  [src=source:t weight=@ud]
+      =/  src=source:t  [(hash:seeds:v1:t seds) %.n]
+      =/  weight=@ud
+        ?:  (~(has z-in reused) p.src)
+          20
+        (met 0 (jam [~ src]))
+      [src weight]
+    ::
+    ::  Deterministically canonicalize unhashed output-source fields on a
+    ::  signature-free spend's seeds in strict O(N) via an exact bottom-up
+    ::  Tree DP over the 8 treap boundary states (root, leftmost, rightmost) in
+    ::  {0,1}^3, weighted by actual jam bit-size (with backref awareness).
+    ::  Confluent across all 2^N valid same-tx-id variants.
+    ++  canonicalize-seeds-v1
+      |=  $:  seds=seeds:v1:t
+              protected=(z-set seed:v1:t)
+              src-map=(z-map hash:t [src=source:t weight=@ud])
+          ==
+      ^-  seeds:v1:t
+      |^
+      ?.  %+  lien  ~(tap z-in seds)
+          |=  s=seed:v1:t
+          ?&  ?=(^ output-source.s)
+              !(~(has z-in protected) s(output-source ~))
+          ==
+        seds
+      =/  target=hash:t  (hash:seeds:v1:t seds)
+      =/  all-stripped=seeds:v1:t
+        %-  ~(gas z-in *seeds:v1:t)
+        %+  turn  ~(tap z-in seds)
+        |=  s=seed:v1:t
+        ?:  |(?=(@ output-source.s) (~(has z-in protected) s(output-source ~)))
+          s
+        s(output-source ~)
+      ?:  =(target (hash:seeds:v1:t all-stripped))
+        all-stripped
+      =/  raw-tr=(tree seed:v1:t)
+        =/  tr=seeds:v1:t  seds
+        |-  ^-  (tree seed:v1:t)
+        ?@  tr  ~
+        [n.tr $(tr l.tr) $(tr r.tr)]
+      =/  root-sts=(list dp-st)  (dp raw-tr)
+      =/  best=(unit dp-st)  (pick-min root-sts)
+      ?~  best  seds
+      =/  res=(unit seeds:v1:t)  ((soft seeds:v1:t) tr.u.best)
+      ?~  res  seds
+      ?:  =(target (hash:seeds:v1:t u.res))
+        u.res
+      seds
+      ::
+      +$  dp-cand  [bit=? w=@ud sed=seed:v1:t t=@ d=@]
+      +$  dp-st    [cost=@ud tr=(tree seed:v1:t) rt=dp-cand lm=dp-cand rm=dp-cand]
+      ++  mk-cand
+        |=  [bit=? w=@ud sed=seed:v1:t]
+        ^-  dp-cand
+        :*  bit
+            w
+            sed
+            (digest-to-atom:tip5:zeke (tip sed))
+            (digest-to-atom:tip5:zeke (double-tip sed))
+        ==
+      ++  gor-c
+        |=  [a=dp-cand b=dp-cand]
+        ^-  ?
+        ?&  !=(sed.a sed.b)
+            ?:  =(t.a t.b)
+              (dor-tip sed.a sed.b)
+            (lth t.a t.b)
+        ==
+      ++  mor-c
+        |=  [a=dp-cand b=dp-cand]
+        ^-  ?
+        ?&  !=(sed.a sed.b)
+            ?:  =(d.a d.b)
+              (dor-tip sed.a sed.b)
+            (lth d.a d.b)
+        ==
+      ++  pick-min
+        |=  sts=(list dp-st)
+        ^-  (unit dp-st)
+        %+  roll  sts
+        |=  [s=dp-st best=(unit dp-st)]
+        ?~  best  `s
+        ?:  (lth cost.s cost.u.best)  `s
+        best
+      ++  pick-left
+        |=  [lsts=(list dp-st) c=dp-cand lm-b=?]
+        ^-  (unit dp-st)
+        %+  roll  lsts
+        |=  [sl=dp-st best=(unit dp-st)]
+        ?.  ?&(=(bit.lm.sl lm-b) (mor-c c rt.sl) (gor-c rm.sl c))
+          best
+        ?~  best  `sl
+        ?:  (lth cost.sl cost.u.best)  `sl
+        best
+      ++  pick-right
+        |=  [rsts=(list dp-st) c=dp-cand rm-b=?]
+        ^-  (unit dp-st)
+        %+  roll  rsts
+        |=  [sr=dp-st best=(unit dp-st)]
+        ?.  ?&(=(bit.rm.sr rm-b) (mor-c c rt.sr) (gor-c c lm.sr))
+          best
+        ?~  best  `sr
+        ?:  (lth cost.sr cost.u.best)  `sr
+        best
+      ++  combine-node
+        |=  $:  cands=(list dp-cand)
+                has-l=?
+                has-r=?
+                lsts=(list dp-st)
+                rsts=(list dp-st)
+            ==
+        ^-  (list dp-st)
+        =|  out=(list dp-st)
+        |-
+        ?~  cands  (flop out)
+        =/  c=dp-cand  i.cands
+        =/  c-cost=@ud  w.c
+        ?.  has-l
+          ?.  has-r
+            $(cands t.cands, out [[c-cost [sed.c ~ ~] c c c] out])
+          =/  br0=(unit dp-st)  (pick-right rsts c %.n)
+          =/  br1=(unit dp-st)  (pick-right rsts c %.y)
+          =?  out  ?=(^ br0)
+            [[(add c-cost cost.u.br0) [sed.c ~ tr.u.br0] c c rm.u.br0] out]
+          =?  out  ?=(^ br1)
+            [[(add c-cost cost.u.br1) [sed.c ~ tr.u.br1] c c rm.u.br1] out]
+          $(cands t.cands)
+        ?.  has-r
+          =/  bl0=(unit dp-st)  (pick-left lsts c %.n)
+          =/  bl1=(unit dp-st)  (pick-left lsts c %.y)
+          =?  out  ?=(^ bl0)
+            [[(add c-cost cost.u.bl0) [sed.c tr.u.bl0 ~] c lm.u.bl0 c] out]
+          =?  out  ?=(^ bl1)
+            [[(add c-cost cost.u.bl1) [sed.c tr.u.bl1 ~] c lm.u.bl1 c] out]
+          $(cands t.cands)
+        =/  bl0=(unit dp-st)  (pick-left lsts c %.n)
+        =/  bl1=(unit dp-st)  (pick-left lsts c %.y)
+        =/  br0=(unit dp-st)  (pick-right rsts c %.n)
+        =/  br1=(unit dp-st)  (pick-right rsts c %.y)
+        =?  out  &(?=(^ bl0) ?=(^ br0))
+          [[:(add c-cost cost.u.bl0 cost.u.br0) [sed.c tr.u.bl0 tr.u.br0] c lm.u.bl0 rm.u.br0] out]
+        =?  out  &(?=(^ bl0) ?=(^ br1))
+          [[:(add c-cost cost.u.bl0 cost.u.br1) [sed.c tr.u.bl0 tr.u.br1] c lm.u.bl0 rm.u.br1] out]
+        =?  out  &(?=(^ bl1) ?=(^ br0))
+          [[:(add c-cost cost.u.bl1 cost.u.br0) [sed.c tr.u.bl1 tr.u.br0] c lm.u.bl1 rm.u.br0] out]
+        =?  out  &(?=(^ bl1) ?=(^ br1))
+          [[:(add c-cost cost.u.bl1 cost.u.br1) [sed.c tr.u.bl1 tr.u.br1] c lm.u.bl1 rm.u.br1] out]
+        $(cands t.cands)
+      ++  dp
+        |=  tr=(tree seed:v1:t)
+        ^-  (list dp-st)
+        ?~  tr  ~
+        =/  cur=seed:v1:t  n.tr
+        =/  has-l=?  ?=(^ l.tr)
+        =/  has-r=?  ?=(^ r.tr)
+        =/  lsts=(list dp-st)  $(tr l.tr)
+        =/  rsts=(list dp-st)  $(tr r.tr)
+        =/  s0=seed:v1:t  cur(output-source ~)
+        =/  cands=(list dp-cand)
+          ?:  (~(has z-in protected) s0)
+            ~[(mk-cand ?=(^ output-source.cur) 0 cur)]
+          =/  msrc=(unit [src=source:t weight=@ud])
+            (~(get z-by src-map) lock-root.cur)
+          ?~  msrc
+            ~[(mk-cand %.n 0 s0)]
+          ~[(mk-cand %.n 0 s0) (mk-cand %.y weight.u.msrc cur(output-source `src.u.msrc))]
+        (combine-node cands has-l has-r lsts rsts)
+      --
+    ::
+    ::  Verify without signature verification that a strictly smaller v1 variant
+    ::  differs from an already-validated stored tx ONLY in signature-free spend
+    ::  seeds (keeping every signed spend, witness, and fee identical).
+    ++  is-valid-unsigned-shrink
+      |=  [raw=raw-tx:t stored=raw-tx:t]
+      ^-  ?
+      ?.  &(?=(@ -.raw) ?=(@ -.stored))
+        %.n
+      ?.  =(~(key z-by spends.raw) ~(key z-by spends.stored))
+        %.n
+      %+  levy  ~(tap z-by spends.raw)
+      |=  [nam=nname:t sp=spend:v1:t]
+      ^-  ?
+      =/  ssp=spend:v1:t  (~(got z-by spends.stored) nam)
+      ?.  =(-.sp -.ssp)  %.n
+      ?-  -.sp
+          %0
+        ?>  ?=(%0 -.ssp)
+        ?:  |(?=(^ signature.+.sp) ?=(^ signature.+.ssp))
+          =(sp ssp)
+        ?&  =(fee.+.sp fee.+.ssp)
+            (validate-without-signatures:spend:v1:t sp)
+        ==
+      ::
+          %1
+        ?>  ?=(%1 -.ssp)
+        ?:  |(?=(^ pkh.witness.+.sp) ?=(^ pkh.witness.+.ssp))
+          =(sp ssp)
+        ?&  =(witness.+.sp witness.+.ssp)
+            =(fee.+.sp fee.+.ssp)
+            (validate-without-signatures:spend:v1:t sp)
+        ==
+      ==
+    ::
+    ::  Deterministically canonicalize unhashed, un-signed v1 payload fields in
+    ::  O(N) (output-source on signature-free spends and stub-LMP axis > 1 on
+    ::  fund notes), preserving tx-id, non-increasing size, and output validity.
+    ++  canonicalize-raw-tx
+      |=  raw=raw-tx:t
+      ^-  raw-tx:t
+      ?^  -.raw
+        raw
+      ?.  (has-malleable-noncanonical:con raw)
+        raw
+      =/  src-map=(z-map hash:t [src=source:t weight=@ud])
+        (build-output-sources-v1 spends.raw)
+      ::  For multi-spend txs, collect stripped seeds appearing more than once
+      ::  across spends in O(N) so pre-126,000 cross-spend dedup pairs keep
+      ::  their output-source without shielding unrelated spends.
+      =/  protected=(z-set seed:v1:t)
+        ?.  (gth ~(wyt z-by spends.raw) 1)
+          *(z-set seed:v1:t)
+        =<  protected
+        %+  roll  ~(tap z-by spends.raw)
+        |=  $:  [* sp=spend:v1:t]
+                acc=[seen=(z-set seed:v1:t) protected=(z-set seed:v1:t)]
+            ==
+        =/  seds=(list seed:v1:t)
+          ?-  -.sp
+            %0  ~(tap z-in seeds.+.sp)
+            %1  ~(tap z-in seeds.+.sp)
+          ==
+        %+  roll  seds
+        |=  [s=seed:v1:t a=_acc]
+        =/  s0=seed:v1:t  s(output-source ~)
+        ?:  (~(has z-in seen.a) s0)
+          [seen.a (~(put z-in protected.a) s0)]
+        [(~(put z-in seen.a) s0) protected.a]
+      =/  canon-spends=spends:v1:t
+        %-  ~(urn z-by spends.raw)
+        |=  [nam=nname:t sp=spend:v1:t]
+        ^-  spend:v1:t
+        ?-  -.sp
+            %0
+          ?^  signature.+.sp  sp
+          =/  new-seeds=seeds:v1:t
+            (canonicalize-seeds-v1 seeds.+.sp protected src-map)
+          ?:  =(new-seeds seeds.+.sp)  sp
+          [%0 signature.+.sp new-seeds fee.+.sp]
+        ::
+            %1
+          =/  sen=spend-1:v1:t  +.sp
+          =.  seeds.sen
+            ?^  pkh.witness.sen  seeds.sen
+            (canonicalize-seeds-v1 seeds.sen protected src-map)
+          =.  lmp.witness.sen
+            =/  proof=lock-merkle-proof:t  lmp.witness.sen
+            ?@  -.proof  proof
+            ?.  =(-.nam fund-note-firstname:t)
+              proof
+            ?.  (gth axis.proof 1)  proof
+            proof(axis 1)
+          [%1 sen]
+        ==
+      ?:  =(canon-spends spends.raw)
+        raw
+      =/  cand=raw-tx:t  raw(spends canon-spends)
+      ?.  =(~(id get:raw-tx:t raw) (compute-id:raw-tx:t cand))
+        raw
+      ?.  (lte ~(size get:raw-tx:t cand) ~(size get:raw-tx:t raw))
+        raw
+      =/  built=tx:t  (new:tx:t cand 0)
+      ?.  (validate:outputs:t ~(outputs get:tx:t built))
+        raw
+      cand
     ::
     ++  heard-tx
       ~/  %heard-tx
@@ -1544,7 +1912,12 @@
       ::
       ::  check tx-id. this is faster than calling validate:raw-tx (which also checks the id)
       ::  so we do it first
-      =/  computed-id=hash:t  (compute-id:raw-tx:t raw)
+      =/  computed-res=(unit hash:t)
+        (mole |.((compute-id:raw-tx:t raw)))
+      ?~  computed-res
+        :_  k
+        (liar-effect wir %tx-id-invalid)
+      =/  computed-id=hash:t  u.computed-res
       =/  claimed-id=hash:t  ~(id get:raw-tx:t raw)
       ?.  =(computed-id claimed-id)
         =/  log-message
@@ -1565,11 +1938,55 @@
         `k
       ::
       =/  id-b58  (to-b58:hash:t computed-id)
+      =/  cur-height=page-number:t
+        get-cur-height:con
+      =/  cand-height=page-number:t
+        +(cur-height)
       ::  check if we already have raw-tx before expensive spend verification
       ?:  (has-raw-tx:con computed-id)
         =/  stored=raw-tx:t  (got-raw-tx:con computed-id)
         ?.  =(raw stored)
-          ~>  %slog.[1 'heard-tx: Ignoring variant payload for known tx-id']
+          ::  Only allow the deterministic canonical form of a non-canonical
+          ::  malleable stored tx (not yet in any accepted block) to replace it
+          ::  when strictly smaller. Canonical stored txs (including all signed
+          ::  spends and bridge txs) short-circuit in O(N) without jamming
+          ::  stored or verifying signatures.
+          ?.  ?&  (has-malleable-noncanonical:con stored)
+                  !(in-accepted-block:con computed-id)
+              ==
+            ~>  %slog.[1 'heard-tx: Ignoring variant payload for known tx-id']
+            `k
+          ?:  (gte tx-size ~(size get:raw-tx:t stored))
+            ~>  %slog.[1 'heard-tx: Ignoring non-shrinking variant payload for known tx-id']
+            `k
+          =/  cand-res=(unit raw-tx:t)  (mole |.((canonicalize-raw-tx stored)))
+          ?~  cand-res
+            ~>  %slog.[1 'heard-tx: Ignoring variant payload after canonicalization failure']
+            `k
+          ?:  =(raw u.cand-res)
+            =.  c.k  (replace-raw-tx:con raw)
+            ~>  %slog.[1 'heard-tx: Replaced stored non-canonical tx with smaller valid canonical variant']
+            `k
+          ::  Fallback for exotic jam-backref variants: monotonically shrink
+          ::  pending/legacy non-canonical stored txs when all signed spends,
+          ::  witnesses, and fees match identically (zero Schnorr verification)
+          ::  and outputs remain consensus-valid.
+          =/  shrink-ok=(unit ?)
+            %-  mole
+            |.
+            ?&  (is-valid-unsigned-shrink raw stored)
+                (validate:outputs:t ~(outputs get:tx:t (new:tx:t raw cand-height)))
+            ==
+          ?.  =(`%.y shrink-ok)
+            ~>  %slog.[1 'heard-tx: Ignoring non-matching variant payload for known tx-id']
+            `k
+          =/  next-res=(unit raw-tx:t)  (mole |.((canonicalize-raw-tx raw)))
+          =/  next=raw-tx:t  (fall next-res raw)
+          ?:  (gte ~(size get:raw-tx:t next) ~(size get:raw-tx:t stored))
+            ~>  %slog.[1 'heard-tx: Ignoring non-shrinking fallback variant for known tx-id']
+            `k
+          =.  c.k  (replace-raw-tx:con next)
+          ~>  %slog.[1 'heard-tx: Replaced stored non-canonical tx with smaller valid unsigned variant']
           `k
         ::  Duplicate txs are never re-added to the mempool. Peer-origin
         ::  duplicates emit only %seen; echoing them would create gossip loops.
@@ -1591,10 +2008,6 @@
         ?.  re-gossip  seen
         [[%gossip [%local %local-resend ~] %0 %heard-tx stored] seen]
       ::
-      =/  cur-height=page-number:t
-        get-cur-height:con
-      =/  cand-height=page-number:t
-        +(cur-height)
       ::  A transaction explicitly requested by a pending block must bypass
       ::  heaviest-tip pre-filters (including v0 cutover and next-height fee
       ::  gating) so competing or boundary-height pending blocks cannot
@@ -1613,20 +2026,8 @@
         ~>  %slog.[1 'heard-tx: v0 transaction cannot be mined at next height, discarding']
         `k
       ::
-      ::  reject v1 transactions that cannot pass the same minimum-fee gate
-      ::  used at block inclusion (checked at cand-height, the next block).
-      ::  Retaining them would lock their inputs and repeatedly re-gossip
-      ::  transactions that can never be mined.
-      =/  fee-valid=?
-        ?:  is-needed  %.y
-        ?^  -.raw
-          %.y
-        (meets-min-fee:spends:t [spends.raw cand-height])
-      ?.  fee-valid
-        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
-        `k
-      ::
-      ::  cheap read-only balance/spent pre-filters before spend validation
+      ::  cheap read-only balance/spent/canonical pre-filters before
+      ::  fee-word counting and spend validation
       ?.  ?:(is-needed %.y (inputs-in-heaviest-balance:con raw))
         ::  input(s) in tx not in balance, discard tx
         ~>  %slog.[1 'heard-tx: Inputs not in heaviest balance, discarding transaction']
@@ -1635,30 +2036,68 @@
         ::  inputs present in spent-by, discard tx
         ~>  %slog.[1 'heard-tx: Inputs present in spent-by, discarding transaction']
         `k
+      ::  Reject non-canonical malleable payloads (un-signed output-source or
+      ::  fund-note stub axis != 1) from mempool admission so honest miners and
+      ::  P2P caches only carry canonical bodies; pending blocks (is-needed=%.y)
+      ::  still accept and O(N)-canonicalize all consensus-valid transactions.
+      ?:  ?:(is-needed %.n (has-malleable-noncanonical:con raw))
+        ~>  %slog.[1 'heard-tx: Rejecting non-canonical malleable transaction from mempool']
+        `k
       ::
-      =/  body-valid=?
+      ::  reject v1 transactions that cannot pass the same minimum-fee gate
+      ::  used at block inclusion (checked at cand-height, the next block).
+      ::  Guarded with mole so merged note-data leaf-limit exits emit liar-peer
+      ::  rather than crashing ++poke.
+      =/  fee-res=(unit ?)
+        ?:  is-needed  `%.y
+        ?^  -.raw
+          `%.y
+        (mole |.((meets-min-fee:spends:t [spends.raw cand-height])))
+      ?~  fee-res
+        :_  k
+        (liar-effect wir %tx-invalid)
+      ?.  u.fee-res
+        ~>  %slog.[1 'heard-tx: Transaction fee below minimum, discarding']
+        `k
+      ::
+      =/  body-res=(unit ?)
+        %-  mole
+        |.
         ?^  -.raw
           (validate:raw-tx:t raw)
         ::  Basedness, ID, and cheap admission pre-filters were checked above;
         ::  validate the v1 spends once.
         (validate:spends:v1:t spends.raw)
-      ?.  body-valid
+      ?~  body-res
+        :_  k
+        (liar-effect wir %tx-invalid)
+      ?.  u.body-res
         ~>  %slog.[1 'heard-tx: Transaction invalid, discarding']
         `k
       ::  Merged output sources depend only on the body's seeds, not the
       ::  input balance, activation height, or output origin-page.
-      =/  outputs-valid=?
+      =/  outputs-res=(unit ?)
+        %-  mole
+        |.
         ?^  -.raw
           %.y
         =/  built=tx:t  (new:tx:t raw cand-height)
         (validate:outputs:t ~(outputs get:tx:t built))
-      ?.  outputs-valid
+      ?~  outputs-res
+        :_  k
+        (liar-effect wir %tx-invalid)
+      ?.  u.outputs-res
         ~>  %slog.[1 'heard-tx: Transaction outputs invalid, discarding']
         `k
-      ::
-      ~>  %slog.[0 (cat 3 'heard-tx: Raw transaction id: ' id-b58)]
-      ::
+      ::  Canonicalize unhashed, un-signed v1 fields only after validating the
+      ::  original body and outputs (and only on is-needed=%.y, since mempool
+      ::  admission already rejects non-canonical malleable bodies).
       ?:  is-needed
+        =/  canon-res=(unit raw-tx:t)  (mole |.((canonicalize-raw-tx raw)))
+        ?~  canon-res
+          :_  k
+          (liar-effect wir %tx-invalid)
+        =.  raw  u.canon-res
         ::  pending blocks are waiting on tx
         ::  Body-local validation precedes all shared-ID state changes.
         =^  work  c.k  (add-raw-tx:con raw)
@@ -1667,7 +2106,9 @@
       ::  no pending blocks waiting on tx; inputs already verified in balance and unspent
       ::  for v1 transactions, validate against current context so
       ::  timelocks and lock requirements are enforced at receipt
-      =/  ctx-valid=(reason:t ~)
+      =/  ctx-res=(unit (reason:t ~))
+        %-  mole
+        |.
         ?^  -.raw
           [%.y ~]
         %-  validate-with-context:spends:t
@@ -1677,8 +2118,11 @@
             max-size.data.constants.k
             bythos-phase.constants.k
         ==
-      ?.  ?=(%.y -.ctx-valid)
-        ~>  %slog.[1 (cat 3 'heard-tx: Transaction context invalid: ' +.ctx-valid)]
+      ?~  ctx-res
+        :_  k
+        (liar-effect wir %tx-invalid)
+      ?.  ?=(%.y -.u.ctx-res)
+        ~>  %slog.[1 (cat 3 'heard-tx: Transaction context invalid: ' +.u.ctx-res)]
         `k
       ::
       =^  work  c.k
@@ -1701,7 +2145,11 @@
         %+  roll  work
         |=  [bid=block-id:t effs=(list effect:dk) k=_k]
         =.  ^k  k
-        =/  pag=page:t  page:(~(got h-by pending-blocks.c.k) bid)
+        =/  pending=(unit [=page:t heard-at=@])
+          (~(get h-by pending-blocks.c.k) bid)
+        ?~  pending
+          [effs k]
+        =/  pag=page:t  page.u.pending
         ::  Validate pending promotion under the current consensus rules.
         ?.  (check-pow pag)
           =.  c.k  (reject-pending-block:con bid)
@@ -1875,7 +2323,8 @@
       ::  to the mempool; accepted block records remain available for a reorg back.
       =?  c.k  is-reorg
         ?~  old-heavy  c.k
-        (release-orphaned-branch:con u.old-heavy heaviest-chain.d.k)
+        =.  c.k  (release-orphaned-branch:con u.old-heavy heaviest-chain.d.k)
+        (reclaim-canonical-branch:con u.old-heavy)
       ::
       ::  Garbage collect pending blocks and excluded transactions.
       ::  Garbage collection only runs when we receive a new heaviest
@@ -2083,11 +2532,12 @@
             [~ k]
           ?:  %+  check-target:mine  dig.pv.command
               ~(target get:page:t candidate-block.m.k)
-            =.  m.k  (set-pow:min prf.pv.command)
-            =.  m.k  set-digest:min
+            =/  zk-mining=mining-state:dk  (set-pow:min prf.pv.command)
+            =/  zk-miner  ~(. dumb-miner zk-mining d.k constants.k)
+            =.  zk-mining  set-digest:zk-miner
             ::  Synthesize a `/poke/zk-pow-miner` wire — the block was
             ::  produced by the zk-pow-miner puzzle path.
-            =^  heard-block-effs  k  (heard-block /poke/zk-pow-miner now candidate-block.m.k eny)
+            =^  heard-block-effs  k  (heard-block /poke/zk-pow-miner now candidate-block.zk-mining eny)
             :_  k
             heard-block-effs
           [~ k]
@@ -2102,8 +2552,8 @@
             ~>  %slog.[0 'do-pow: %ai-pow pre-activation; rejected']
             [~ k]
           ::  An unverified artifact cannot change the shared ZK candidate. Build the
-          ::  deterministic AI-targeted variant locally, validate it, then publish it
-          ::  as the candidate only after the certificate has verified.
+          ::  deterministic AI-targeted variant locally, validate it, then submit it
+          ::  without mutating the shared candidate-block.
           =/  ai-candidate=page:t
             (build-ai-candidate:con candidate-block.m.k shares.m.k)
           =/  ai-mining=mining-state:dk
@@ -2116,10 +2566,9 @@
             [~ k]
           =/  ai-miner-with-pow  ~(. dumb-miner ai-mining d.k constants.k)
           =.  ai-mining  set-digest:ai-miner-with-pow
-          =.  candidate-block.m.k  candidate-block.ai-mining
           ::  Synthesize a `/poke/ai-pow-miner` wire — the block was produced by the
           ::  ai-pow-miner puzzle path.
-          =^  heard-block-effs  k  (heard-block /poke/ai-pow-miner now candidate-block.m.k eny)
+          =^  heard-block-effs  k  (heard-block /poke/ai-pow-miner now candidate-block.ai-mining eny)
           :_  k
           heard-block-effs
         ==

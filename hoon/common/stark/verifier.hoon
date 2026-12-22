@@ -57,9 +57,13 @@
             (proof-arrays-valid proof)
         ==
     ?>  =(~ hashes.proof)
+    ?>  =(0 read-index.proof)
     =^  puzzle  proof
       =^(c proof ~(pull proof-stream proof) ?>(?=(%puzzle -.c) c^proof))
-    =/  [s=* f=*]  (puzzle-nock commitment.puzzle nonce.puzzle len.puzzle)
+    ?>  ?&  (gth len.puzzle 0)
+            (lte len.puzzle (bex 16))
+            =(0 (dis len.puzzle (dec len.puzzle)))
+        ==
     ::
     ::  get computation in raw noun form
     ?>  (based-noun p.puzzle)
@@ -81,6 +85,12 @@
       =^(h proof ~(pull proof-stream proof) ?>(?=(%heights -.h) p.h^proof))
     =/  num-tables  (lent heights)
     ?>  =(num-tables (lent core-table-names:nock-common))
+    ?>  %+  levy  heights
+        |=  h=@
+        ?&  (gth h 0)
+            (lte h (bex 26))
+            =(0 (dis h (dec h)))
+        ==
     ::~&  table-heights+heights
     ::
     =/  c  constraints
@@ -107,6 +117,7 @@
       ==
     =/  actual-num-proof-items=@ud  (lent objects.proof)
     ?>  =(expected-num-proof-items actual-num-proof-items)
+    =/  [s=* f=*]  (puzzle-nock commitment.puzzle nonce.puzzle len.puzzle)
     ::
     ::  get merkle root of base tables
     =^  base-root   proof
