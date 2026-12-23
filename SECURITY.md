@@ -13,7 +13,7 @@ Program scope and rules: https://nockchain.org/bug-bounty
 
 The Nock Community Co. (NCC) runs this program. Impersonators target bounty reporters, so check every message against these rules:
 
-- **Only inside your existing advisory thread.** We only contact you inside the private advisory thread you opened on https://github.com/nockchain/nockchain. The account that posts there for NCC is @lufa23.
+- **Only inside your existing advisory thread.** We only contact you inside the private advisory thread you opened on https://github.com/nockchain/nockchain. The account that posts there for NCC from now on is @lufa23.
 - **No DMs, no cold outreach.** We never message you first on Telegram, X, or Discord, and we never cold-email you. Anyone claiming to be @nockchain or @lufa23 on another platform is fake.
 - **Check GitHub directly, not email links.** GitHub sends automated emails when we comment, and attackers spoof those. Do not click links in emails. Open your existing thread on https://github.com/nockchain/nockchain in your browser. Ignore invitations to new advisories on other repositories.
 - **Official public channels.** Announcements come only from https://nockchain.org, https://github.com/nockchain/nockchain, https://x.com/nockchain, and https://t.me/nockchainproject. Even those accounts never DM you about a report or award.
