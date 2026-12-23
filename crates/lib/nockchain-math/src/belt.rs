@@ -274,7 +274,9 @@ impl TryFrom<&u64> for Belt {
 
     #[inline(always)]
     fn try_from(f: &u64) -> Result<Self, Self::Error> {
-        based!(*f);
+        if !based_check(*f) {
+            return Err(());
+        }
         Ok(Belt(*f))
     }
 }
@@ -485,4 +487,20 @@ pub fn bpow(mut a: u64, mut b: u64) -> u64 {
         }
     }
     reduce((c as u128) * (a as u128))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_from_u64_ref_accepts_based_and_rejects_non_based() {
+        assert_eq!(Belt::try_from(&0u64), Ok(Belt(0)));
+        assert_eq!(Belt::try_from(&1u64), Ok(Belt(1)));
+        assert_eq!(Belt::try_from(&(PRIME - 1)), Ok(Belt(PRIME - 1)));
+
+        assert_eq!(Belt::try_from(&PRIME), Err(()));
+        assert_eq!(Belt::try_from(&(PRIME + 1)), Err(()));
+        assert_eq!(Belt::try_from(&u64::MAX), Err(()));
+    }
 }
