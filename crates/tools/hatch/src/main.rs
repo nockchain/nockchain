@@ -295,7 +295,6 @@ pub fn hoon_parser<'src>(
     hoon_no_trace: impl ParserExt<'src, Hoon>,
     hoon_wide_with_trace: impl ParserExt<'src, Hoon>,
     hoon_wide_no_trace: impl ParserExt<'src, Hoon>,
-    wer: Path,
     linemap: Arc<LineMap>,
 ) -> impl Parser<'src, &'src str, Hoon, Err<'src>> {
     let parsers = vec![
@@ -386,14 +385,6 @@ pub fn hoon_parser<'src>(
             dot_runes_tall(hoon.clone(), spec.clone()),
             dot_runes_wide(hoon_wide.clone(), spec_wide.clone())
         ),
-        just('/') // skip imports...
-            .ignore_then(fas_runes_tall(
-                hoon.clone(),
-                hoon_wide.clone(),
-                wer.clone(),
-                linemap.clone(),
-            ))
-            .boxed(),
         hoon_wide.clone().boxed(),
         noun_tall(hoon.clone()).boxed(),
     ];
@@ -460,7 +451,6 @@ pub fn parser<'src>(
         hoon_no_trace.clone(),
         hoon_wide.clone(),
         hoon_wide_no_trace.clone(),
-        wer.clone(),
         linemap.clone(),
     )
     .map_with(wrap_hoon_with_trace(wer.clone(), linemap.clone()))
@@ -478,7 +468,6 @@ pub fn parser<'src>(
         hoon_no_trace.clone(),
         hoon_wide.clone(),
         hoon_wide_no_trace.clone(),
-        wer.clone(),
         linemap.clone(),
     )
     .map_with(wrap_hoon_with_docs(linemap.clone()))
@@ -527,12 +516,18 @@ pub fn parser<'src>(
     spec_wide_no_trace.define(spec_wide_no_trace_body);
 
     let hoon = if bug { hoon } else { hoon_no_trace };
-
     hoon.separated_by(gap())
         .at_least(1)
         .collect::<Vec<Hoon>>()
         .map(|hoons| Hoon::TisSig(hoons))
-        .delimited_by(gap().or_not(), gap().or_not())
+        .delimited_by(
+            any()
+                .repeated()
+                .exactly(linemap.import_header_chars())
+                .then_ignore(gap().or_not())
+                .then_ignore(nonempty_import_prefix().not()),
+            gap().or_not(),
+        )
         .boxed()
 }
 
