@@ -7,6 +7,13 @@
 #include <cstring>
 #include <new>
 
+// Set to 0 to build the original warp-spread kernel with the direct MDS
+// evaluation; 1 (the default) builds the register-resident kernel with the
+// cyclic-convolution MDS from nockchain-math's own Tip5 reference.
+#ifndef ZK_POW_V5_FAST_MDS
+#define ZK_POW_V5_FAST_MDS 1
+#endif
+
 namespace {
 
 constexpr uint64_t kPrime = 0xffffffff00000001ULL;
@@ -35,10 +42,12 @@ __constant__ uint8_t kLookupTable[256] = {
     15,  222, 82,  115, 70,  210, 27,  41,  1,   170, 40,  131, 192, 229, 248, 255,
 };
 
+#if !ZK_POW_V5_FAST_MDS
 __constant__ uint16_t kMdsFirstColumn[kStateSize] = {
     61402, 1108,  28750, 33823, 7454,  43244, 53865, 12034,
     56951, 27521, 41351, 40901, 12021, 59689, 26798, 17845,
 };
+#endif  // !ZK_POW_V5_FAST_MDS
 
 __constant__ uint64_t kRoundConstants[kRounds][kStateSize] = {
     {6813007285744613222ULL, 9538108458283805344ULL, 8266796718228611711ULL,
@@ -114,6 +123,7 @@ __device__ __forceinline__ uint64_t demontify(uint64_t value) {
   return mont_mul(value, 1);
 }
 
+#if !ZK_POW_V5_FAST_MDS
 __device__ __forceinline__ uint64_t reduce_small_u128(uint64_t low,
                                                        uint64_t high) {
   const uint64_t folded = high * 0xffffffffULL;
@@ -126,6 +136,8 @@ __device__ __forceinline__ uint64_t reduce_small_u128(uint64_t low,
   }
   return result;
 }
+
+#endif  // !ZK_POW_V5_FAST_MDS
 
 __device__ __forceinline__ uint64_t lookup_sbox(uint64_t value,
                                                 const uint8_t *table) {
@@ -144,6 +156,7 @@ __device__ __forceinline__ uint64_t pow7(uint64_t value) {
   return mont_mul(value, mont_mul(square, fourth));
 }
 
+#if !ZK_POW_V5_FAST_MDS
 __device__ __forceinline__ uint64_t subgroup_shuffle(uint32_t mask,
                                                       uint64_t value,
                                                       int source_lane) {
@@ -193,6 +206,8 @@ __device__ __forceinline__ uint64_t pair_hash(uint64_t left,
   return permute(state, lane, mask, lookup);
 }
 
+#endif  // !ZK_POW_V5_FAST_MDS
+
 __device__ __forceinline__ uint64_t nonce_limb(const uint64_t start[5],
                                                 uint64_t increment,
                                                 int requested_limb) {
@@ -225,6 +240,7 @@ __device__ __forceinline__ uint64_t nonce_limb(const uint64_t start[5],
   return value;
 }
 
+#if !ZK_POW_V5_FAST_MDS
 __device__ __forceinline__ void absorb_word(uint64_t &state, uint64_t word,
                                              int &position, int lane,
                                              uint32_t mask,
@@ -343,6 +359,364 @@ __device__ __forceinline__ bool digest_meets_target(uint64_t digest,
   return comparison <= 0;
 }
 
+
+#endif  // !ZK_POW_V5_FAST_MDS
+
+#if ZK_POW_V5_FAST_MDS
+
+// ---------------------------------------------------------------------------
+// Faster mixing layer, one nonce per thread.
+//
+// The code above evaluates the MDS matrix directly: 16 full 64x64 multiplies
+// per output lane per round, with the state spread over 16 threads, so each
+// round also costs 16 warp shuffles per lane.
+//
+// nockchain-math's own Tip5 reference (crates/lib/nockchain-math/src/tip5/mod.rs,
+// `mds_cyclomul_add`) instead splits the state into 32-bit halves and evaluates
+// each half as a 16-point cyclic convolution by Karatsuba
+// (`poly_mul_mod_x16_minus_1`). That needs about 90 small integer multiplies per
+// round instead of 256 wide ones, and no modular multiply in the mixing layer at
+// all. The convolution needs the whole state at once, so this path keeps all 16
+// state elements in one thread's registers and the warp shuffles disappear too.
+//
+// Build with -DZK_POW_V5_FAST_MDS=0 to use the original path.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void sbox_layer_state(uint64_t *s,
+                                                  const uint8_t *lookup) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) s[i] = lookup_sbox(s[i], lookup);
+#pragma unroll
+  for (int i = 4; i < kStateSize; ++i) s[i] = pow7(s[i]);
+}
+
+typedef struct { int64_t re, im; } cplx;
+
+__device__ __forceinline__ cplx cmul(cplx f, cplx g) {
+    int64_t a = f.re * g.re;
+    int64_t b = f.im * g.im;
+    int64_t c = (f.re + f.im) * (g.re + g.im);
+    cplx r; r.re = a - b; r.im = c - a - b; return r;
+}
+__device__ __forceinline__ cplx cadd(cplx a, cplx b) { cplx r; r.re = a.re + b.re; r.im = a.im + b.im; return r; }
+__device__ __forceinline__ cplx csub3(cplx a, cplx b, cplx c) {
+    cplx r; r.re = a.re - b.re - c.re; r.im = a.im - b.im - c.im; return r;
+}
+
+// f, g of length 2 -> product of length 3
+__device__ __forceinline__ void int_karatsuba_1(const int64_t *f, const int64_t *g, int64_t *out) {
+    int64_t a = f[0] * g[0];
+    int64_t c = f[1] * g[1];
+    int64_t b = (f[0] + f[1]) * (g[0] + g[1]) - a - c;
+    out[0] = a; out[1] = b; out[2] = c;
+}
+
+// f, g of length 4 -> product of length 7
+__device__ __forceinline__ void int_karatsuba_3(const int64_t *f, const int64_t *g, int64_t *out) {
+    int64_t a0[2] = {f[2], f[3]}, a1[2] = {f[0], f[1]};
+    int64_t b0[2] = {g[2], g[3]}, b1[2] = {g[0], g[1]};
+    int64_t m0[3], m2[3], mid[3], m1[3];
+    int64_t sa[2] = {a0[0] + a1[0], a0[1] + a1[1]};
+    int64_t sb[2] = {b0[0] + b1[0], b0[1] + b1[1]};
+    int_karatsuba_1(a0, b0, m0);
+    int_karatsuba_1(a1, b1, m2);
+    int_karatsuba_1(sa, sb, mid);
+    #pragma unroll
+    for (int i = 0; i < 3; i++) m1[i] = mid[i] - m0[i] - m2[i];
+    out[0] = m2[0]; out[1] = m2[1]; out[2] = m2[2] + m1[0]; out[3] = m1[1];
+    out[4] = m1[2] + m0[0]; out[5] = m0[1]; out[6] = m0[2];
+}
+
+__device__ __forceinline__ void poly_mul_x4_plus_1(const int64_t *f, const int64_t *g, int64_t *out) {
+    int64_t p[7];
+    int_karatsuba_3(f, g, p);
+    out[0] = p[0] - p[4]; out[1] = p[1] - p[5]; out[2] = p[2] - p[6]; out[3] = p[3];
+}
+
+__device__ __forceinline__ void poly_mul_x4_minus_1(const int64_t *f, const int64_t *g, int64_t *out) {
+    int64_t p[7];
+    int_karatsuba_3(f, g, p);
+    out[0] = p[0] + p[4]; out[1] = p[1] + p[5]; out[2] = p[2] + p[6]; out[3] = p[3];
+}
+
+__device__ __forceinline__ void poly_mul_x8_minus_1(const int64_t *f, const int64_t *g, int64_t *out) {
+    int64_t fm[4], fp[4], gm[4], gp[4], p0[4], p1[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        fm[i] = f[i] - f[i + 4]; fp[i] = f[i] + f[i + 4];
+        gm[i] = g[i] - g[i + 4]; gp[i] = g[i] + g[i + 4];
+    }
+    poly_mul_x4_plus_1(fm, gm, p0);
+    poly_mul_x4_minus_1(fp, gp, p1);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        out[i] = (p0[i] + p1[i]) >> 1;
+        out[i + 4] = (-p0[i] + p1[i]) >> 1;
+    }
+}
+
+__device__ __forceinline__ void poly_mul_x8_plus_1(const int64_t *f, const int64_t *g, int64_t *out) {
+    cplx cf[4], cg[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        cf[i].re = f[i]; cf[i].im = -f[i + 4];
+        cg[i].re = g[i]; cg[i].im = -g[i + 4];
+    }
+    // complex_karatsuba_3
+    cplx a0[2] = {cf[2], cf[3]}, a1[2] = {cf[0], cf[1]};
+    cplx b0[2] = {cg[2], cg[3]}, b1[2] = {cg[0], cg[1]};
+    cplx sa[2] = {cadd(a0[0], a1[0]), cadd(a0[1], a1[1])};
+    cplx sb[2] = {cadd(b0[0], b1[0]), cadd(b0[1], b1[1])};
+    cplx m0[3], m2[3], mid[3], m1[3], p[7];
+    m0[0] = cmul(a0[0], b0[0]); m0[2] = cmul(a0[1], b0[1]);
+    m0[1] = csub3(cmul(cadd(a0[0], a0[1]), cadd(b0[0], b0[1])), m0[0], m0[2]);
+    m2[0] = cmul(a1[0], b1[0]); m2[2] = cmul(a1[1], b1[1]);
+    m2[1] = csub3(cmul(cadd(a1[0], a1[1]), cadd(b1[0], b1[1])), m2[0], m2[2]);
+    mid[0] = cmul(sa[0], sb[0]); mid[2] = cmul(sa[1], sb[1]);
+    mid[1] = csub3(cmul(cadd(sa[0], sa[1]), cadd(sb[0], sb[1])), mid[0], mid[2]);
+    #pragma unroll
+    for (int i = 0; i < 3; i++) m1[i] = csub3(mid[i], m0[i], m2[i]);
+    p[0] = m2[0]; p[1] = m2[1]; p[2] = cadd(m2[2], m1[0]); p[3] = m1[1];
+    p[4] = cadd(m1[2], m0[0]); p[5] = m0[1]; p[6] = m0[2];
+    out[0] = p[0].re + p[4].im;
+    out[1] = p[1].re + p[5].im;
+    out[2] = p[2].re + p[6].im;
+    out[3] = p[3].re;
+    out[4] = p[4].re - p[0].im;
+    out[5] = p[5].re - p[1].im;
+    out[6] = p[6].re - p[2].im;
+    out[7] = -p[3].im;
+}
+
+// 16-point cyclic convolution of the constant MDS column with `g`.
+__device__ __forceinline__ void cyclomul_mds(const int64_t *g, int64_t *out) {
+    // kMdsFirstColumn[i] +/- kMdsFirstColumn[i + 8], folded at compile time.
+    constexpr int64_t fa[8] = {118353, 28629, 70101, 74724, 19475, 102933, 80663, 29879};
+    constexpr int64_t fs[8] = {4451, -26413, -12601, -7078, -4567, -16445, 27067, -5811};
+    int64_t ga[8], gs[8], p0[8], p1[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        ga[i] = g[i] + g[i + 8];
+        gs[i] = g[i] - g[i + 8];
+    }
+    poly_mul_x8_minus_1(fa, ga, p0);
+    poly_mul_x8_plus_1(fs, gs, p1);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        out[i] = (p0[i] + p1[i]) >> 1;
+        out[i + 8] = (p0[i] - p1[i]) >> 1;
+    }
+}
+
+__device__ __forceinline__ void mds_add_state(uint64_t *s, const uint64_t *rc) {
+    int64_t hi[kStateSize], lo[kStateSize], hr[kStateSize], lr[kStateSize];
+    #pragma unroll
+    for (int i = 0; i < kStateSize; i++) {
+        hi[i] = (int64_t)(s[i] >> 32);
+        lo[i] = (int64_t)(s[i] & 0xffffffffULL);
+    }
+    cyclomul_mds(hi, hr);
+    cyclomul_mds(lo, lr);
+    #pragma unroll
+    for (int i = 0; i < kStateSize; i++) {
+        uint64_t h = (uint64_t)hr[i];
+        s[i] = field_add(rc[i] + (uint64_t)lr[i] + (h >> 32) * 0xffffffffULL, h << 32);
+    }
+}
+
+__device__ __forceinline__ void permute_state(uint64_t *s,
+                                               const uint8_t *lookup) {
+#pragma unroll 1
+  for (int round = 0; round < kRounds; ++round) {
+    sbox_layer_state(s, lookup);
+    mds_add_state(s, kRoundConstants[round]);
+  }
+}
+
+__device__ __forceinline__ void nonce_add_device(const uint64_t start[5],
+                                                  uint64_t increment,
+                                                  uint64_t *out) {
+#pragma unroll
+  for (int limb = 0; limb < 5; ++limb) {
+    out[limb] = nonce_limb(start, increment, limb);
+  }
+}
+
+__device__ __forceinline__ void absorb_word_state(uint64_t *state,
+                                                   uint64_t word,
+                                                   int *position,
+                                                   const uint8_t *lookup) {
+  // Written with an unrolled compare so the sponge state stays in registers;
+  // a run-time index would push the whole array into local memory.
+#pragma unroll
+  for (int lane = 0; lane < kRate; ++lane) {
+    if (lane == *position) state[lane] = word;
+  }
+  ++(*position);
+  if (*position == kRate) {
+    permute_state(state, lookup);
+    *position = 0;
+  }
+}
+
+__device__ __forceinline__ void pair_hash_state(const uint64_t *left,
+                                                 uint64_t *state,
+                                                 const uint8_t *lookup) {
+  uint64_t s[kStateSize];
+#pragma unroll
+  for (int i = 0; i < 5; ++i) s[i] = left[i];
+#pragma unroll
+  for (int i = 0; i < 5; ++i) s[5 + i] = state[i];
+#pragma unroll
+  for (int i = kRate; i < kStateSize; ++i) s[i] = kMontOne;
+  permute_state(s, lookup);
+#pragma unroll
+  for (int i = 0; i < kStateSize; ++i) state[i] = s[i];
+}
+
+// The v5 digest of one nonce, with the whole state in this thread's registers.
+// `leaves` points at this thread's 64-entry slice of shared memory.
+__device__ __forceinline__ void v5_digest_state(const ZkPowV5Job *job,
+                                                 const uint64_t *nonce,
+                                                 uint64_t *digest,
+                                                 uint64_t *leaves,
+                                                 const uint8_t *lookup) {
+  uint64_t rng[kStateSize];
+#pragma unroll
+  for (int i = 0; i < kStateSize; ++i) rng[i] = 0;
+#pragma unroll
+  for (int i = 0; i < 5; ++i) {
+    rng[i] = montify(job->commitment[i]);
+    rng[5 + i] = montify(nonce[i]);
+  }
+  permute_state(rng, lookup);
+#pragma unroll
+  for (int i = 0; i < kRate; ++i) rng[i] = (i == 0) ? kMontOne : 0;
+  permute_state(rng, lookup);
+
+  uint32_t produced = 0;
+  while (produced < job->pow_len) {
+    const uint32_t remaining = job->pow_len - produced;
+    const int count = static_cast<int>(remaining < kRate ? remaining : kRate);
+    // The original stores demontify(rng[i]) and absorbs montify(leaf) later;
+    // those two cancel exactly, so the leaf is kept in Montgomery form.
+    for (int i = 0; i < count; ++i) leaves[produced + i] = rng[i];
+    produced += count;
+    permute_state(rng, lookup);
+  }
+
+  uint64_t prod[kStateSize];
+#pragma unroll
+  for (int i = 0; i < kStateSize; ++i) prod[i] = 0;
+  int position = 0;
+  absorb_word_state(prod, montify(static_cast<uint64_t>(job->pow_len) + 1),
+                    &position, lookup);
+  for (uint32_t remaining = job->pow_len; remaining > 0; --remaining) {
+    absorb_word_state(prod, leaves[remaining - 1], &position, lookup);
+  }
+  absorb_word_state(prod, 0, &position, lookup);
+  for (uint32_t i = 0; i < job->pow_len; ++i) {
+    absorb_word_state(prod, 0, &position, lookup);
+    absorb_word_state(prod, kMontOne, &position, lookup);
+  }
+#pragma unroll
+  for (int lane = 0; lane < kRate; ++lane) {
+    if (lane >= position) prod[lane] = (lane == position) ? kMontOne : 0;
+  }
+  permute_state(prod, lookup);
+
+  uint64_t left[5];
+#pragma unroll
+  for (int i = 0; i < 5; ++i) left[i] = montify(job->length_hash[i]);
+  pair_hash_state(left, prod, lookup);
+#pragma unroll
+  for (int i = 0; i < 5; ++i) left[i] = montify(nonce[i]);
+  pair_hash_state(left, prod, lookup);
+#pragma unroll
+  for (int i = 0; i < 5; ++i) left[i] = montify(job->commitment[i]);
+  pair_hash_state(left, prod, lookup);
+#pragma unroll
+  for (int i = 0; i < 5; ++i) left[i] = montify(job->puzzle_tag_hash[i]);
+  pair_hash_state(left, prod, lookup);
+
+#pragma unroll
+  for (int i = 5; i < kStateSize; ++i) prod[i] = (i == 5) ? kMontOne : 0;
+  permute_state(prod, lookup);
+
+#pragma unroll
+  for (int i = 0; i < 5; ++i) left[i] = montify(job->pow_tag_hash[i]);
+  pair_hash_state(left, prod, lookup);
+
+#pragma unroll
+  for (int i = 0; i < 5; ++i) digest[i] = demontify(prod[i]);
+}
+
+__device__ __forceinline__ bool digest_meets_target_state(
+    const uint64_t *digest, const ZkPowV5Job *job) {
+  for (int limb = 4; limb >= 0; --limb) {
+    if (digest[limb] < job->target[limb]) return true;
+    if (digest[limb] > job->target[limb]) return false;
+  }
+  return true;
+}
+
+// One nonce per thread: `threads_per_block` attempts per block, and each
+// thread needs its own 64-word leaf buffer in shared memory.
+constexpr uint32_t kThreadsPerAttempt = 1;
+constexpr uint32_t kLeafSlotsPerThread = 64;
+constexpr uint32_t kLookupBytes = 256;
+
+__device__ __forceinline__ uint8_t *shared_lookup(uint64_t *base) {
+  uint8_t *lookup = reinterpret_cast<uint8_t *>(base + blockDim.x * kLeafSlotsPerThread);
+  for (uint32_t index = threadIdx.x; index < kLookupBytes; index += blockDim.x) {
+    lookup[index] = kLookupTable[index];
+  }
+  __syncthreads();
+  return lookup;
+}
+
+__global__ void search_kernel(const ZkPowV5Job *job,
+                              const uint64_t *start_nonce, uint64_t attempts,
+                              uint64_t *winner) {
+  extern __shared__ uint64_t shared_leaves[];
+  const uint8_t *lookup = shared_lookup(shared_leaves);
+  uint64_t *leaves = shared_leaves + threadIdx.x * kLeafSlotsPerThread;
+
+  uint64_t attempt = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (; attempt < attempts; attempt += stride) {
+    uint64_t nonce[5];
+    uint64_t digest[5];
+    nonce_add_device(start_nonce, attempt, nonce);
+    v5_digest_state(job, nonce, digest, leaves, lookup);
+    if (digest_meets_target_state(digest, job)) {
+      atomicMin(reinterpret_cast<unsigned long long *>(winner),
+                static_cast<unsigned long long>(attempt));
+    }
+  }
+}
+
+__global__ void digest_kernel(const ZkPowV5Job *job, const uint64_t *nonce,
+                              uint64_t *digest_output) {
+  extern __shared__ uint64_t shared_leaves[];
+  const uint8_t *lookup = shared_lookup(shared_leaves);
+  if (threadIdx.x != 0) {
+    return;
+  }
+  uint64_t digest[5];
+  v5_digest_state(job, nonce, digest, shared_leaves, lookup);
+#pragma unroll
+  for (int limb = 0; limb < 5; ++limb) {
+    digest_output[limb] = digest[limb];
+  }
+}
+
+#else
+
+constexpr uint32_t kThreadsPerAttempt = 16;
+constexpr uint32_t kLeafSlotsPerThread = 0;
+constexpr uint32_t kLookupBytes = 0;
+
 __global__ void search_kernel(const ZkPowV5Job *job,
                               const uint64_t *start_nonce, uint64_t attempts,
                               uint64_t *winner) {
@@ -389,6 +763,8 @@ __global__ void digest_kernel(const ZkPowV5Job *job,
   }
 }
 
+#endif  // ZK_POW_V5_FAST_MDS
+
 void add_nonce_host(const uint64_t start[5], uint64_t increment,
                     uint64_t output[5]) {
   unsigned __int128 carry = increment;
@@ -401,6 +777,20 @@ void add_nonce_host(const uint64_t start[5], uint64_t increment,
 }
 
 int check(cudaError_t error) { return static_cast<int>(error); }
+
+// Bytes of dynamic shared memory one block needs: a leaf buffer per thread
+// plus the shared S-box table. Zero for the original kernel, which keeps the
+// table in statically declared shared memory.
+size_t shared_bytes(uint32_t threads_per_block) {
+#if ZK_POW_V5_FAST_MDS
+  return static_cast<size_t>(threads_per_block) * kLeafSlotsPerThread *
+             sizeof(uint64_t) +
+         kLookupBytes;
+#else
+  (void)threads_per_block;
+  return 0;
+#endif
+}
 
 }  // namespace
 
@@ -462,9 +852,27 @@ extern "C" int zk_pow_cuda_session_create(uint32_t device,
   if (error != cudaSuccess) {
     return check(error);
   }
+  // Each thread needs a leaf buffer in shared memory, so lower the block size
+  // until the block fits in what this device allows.
+  while (shared_bytes(threads_per_block) > properties.sharedMemPerBlockOptin &&
+         threads_per_block > 32) {
+    threads_per_block -= 32;
+  }
+  const size_t shared = shared_bytes(threads_per_block);
+  if (shared > properties.sharedMemPerBlockOptin) {
+    return check(cudaErrorLaunchOutOfResources);
+  }
+  if (shared > properties.sharedMemPerBlock) {
+    error = cudaFuncSetAttribute(search_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(shared));
+    if (error != cudaSuccess) {
+      return check(error);
+    }
+  }
   int active_blocks = 0;
   error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &active_blocks, search_kernel, threads_per_block, 0);
+      &active_blocks, search_kernel, threads_per_block, shared);
   if (error != cudaSuccess) {
     return check(error);
   }
@@ -542,17 +950,19 @@ extern "C" int zk_pow_cuda_search(ZkPowCudaSession *session,
                           session->stream);
   if (error != cudaSuccess) return check(error);
 
-  const uint64_t attempts_per_block = session->threads_per_block / 16;
+  const uint64_t attempts_per_block =
+      session->threads_per_block / kThreadsPerAttempt;
   const uint64_t needed_blocks =
       (attempts + attempts_per_block - 1) / attempts_per_block;
   const uint64_t resident_blocks = static_cast<uint64_t>(session->multiprocessors) *
                                    session->blocks_per_sm;
+  const size_t shared = shared_bytes(session->threads_per_block);
   const uint32_t blocks = static_cast<uint32_t>(
       std::max<uint64_t>(1, std::min(needed_blocks, resident_blocks)));
 
   error = cudaEventRecord(session->started, session->stream);
   if (error != cudaSuccess) return check(error);
-  search_kernel<<<blocks, session->threads_per_block, 0, session->stream>>>(
+  search_kernel<<<blocks, session->threads_per_block, shared, session->stream>>>(
       session->device_job, session->device_nonce, attempts,
       session->device_winner);
   error = cudaGetLastError();
@@ -599,7 +1009,13 @@ extern "C" int zk_pow_cuda_digest(ZkPowCudaSession *session,
   error = cudaMemcpyAsync(session->device_nonce, nonce, sizeof(uint64_t) * 5,
                           cudaMemcpyHostToDevice, session->stream);
   if (error != cudaSuccess) return check(error);
-  digest_kernel<<<1, 256, 0, session->stream>>>(
+#if ZK_POW_V5_FAST_MDS
+  const uint32_t digest_threads = 32;
+#else
+  const uint32_t digest_threads = 256;
+#endif
+  digest_kernel<<<1, digest_threads, shared_bytes(digest_threads),
+                  session->stream>>>(
       session->device_job, session->device_nonce, session->device_digest);
   error = cudaGetLastError();
   if (error != cudaSuccess) return check(error);

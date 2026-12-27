@@ -16,7 +16,13 @@ use crate::v5::{decode_digest_slab, nonce_slab, V5Job};
 use crate::worker::{MineResult, SerfWorker, Worker, WorkerError, WorkerId};
 
 const DEFAULT_BLOCKS_PER_SM: u32 = 12;
-const DEFAULT_THREADS_PER_BLOCK: u32 = 512;
+// One nonce per thread, and each thread keeps its 64-word leaf buffer in
+// shared memory (512 bytes), so a block is bounded by shared memory rather
+// than by registers: 128 threads need 64 KiB. Measured fastest of 32, 64,
+// 128, 160, 192, 256 and 512 on an RTX 3060. Devices that allow less shared
+// memory per block get a smaller block; zk_pow_cuda_session_create lowers it
+// to what fits.
+const DEFAULT_THREADS_PER_BLOCK: u32 = 128;
 
 #[derive(Debug, Error)]
 pub enum CudaError {

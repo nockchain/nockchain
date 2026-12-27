@@ -146,7 +146,7 @@ impl Default for CudaConfig {
             prover_count: 1,
             batch_size: 262_144,
             blocks_per_sm: 12,
-            threads_per_block: 512,
+            threads_per_block: 128,
         }
     }
 }

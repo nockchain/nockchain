@@ -34,7 +34,7 @@ struct Args {
     blocks_per_sm: u32,
 
     /// CUDA threads per block. Must be a multiple of 32.
-    #[arg(long, default_value = "512")]
+    #[arg(long, default_value = "128")]
     threads_per_block: u32,
 }
 

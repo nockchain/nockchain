@@ -76,7 +76,7 @@ struct Args {
 
     /// CUDA threads per block. Must be a multiple of 32.
     #[cfg(feature = "cuda")]
-    #[arg(long, default_value = "512")]
+    #[arg(long, default_value = "128")]
     cuda_threads_per_block: u32,
 
     /// Deadline in milliseconds for connect, setup, and poke acknowledgements.
