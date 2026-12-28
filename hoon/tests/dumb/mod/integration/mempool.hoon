@@ -473,6 +473,25 @@
   ?>  (~(has z-in:zoon (filter-heard-tx-effects:h accepted)) honest)
   (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
 ::::
+++  test-v1-mempool-peer-duplicate-early-seen
+  =+  [nockchain raw]=(setup-v1-spendable-tx 256)
+  =/  id=tx-id:t  ~(id get:raw-tx:t raw)
+  =^  first=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] nockchain)
+  ?>  (~(check-excluded k-by:h nockchain) id)
+  ?>  (~(has z-in:zoon (filter-heard-tx-effects:h first)) raw)
+  =/  before  ~(con k-by:h nockchain)
+  =^  dup=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] nockchain)
+  ?>  =(before ~(con k-by:h nockchain))
+  ?>  =(~ (filter-heard-tx-effects:h dup))
+  ?>  ?=(^ (skim dup |=(e=effect:h ?=([%seen %tx *] e))))
+  =^  local=(list effect:h)  nockchain
+    (pok-on-wire:h grpc-wire:h [%fact %0 %heard-tx raw] nockchain)
+  ?>  =(before ~(con k-by:h nockchain))
+  ?>  (~(has z-in:zoon (filter-heard-tx-effects:h local)) raw)
+  (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+::::
 ++  test-v1-mempool-stub-axis-honest-then-bad-resends
   =+  [nockchain honest bad]=setup-v1-stub-axis-pair
   =/  id=tx-id:t  ~(id get:raw-tx:t honest)
