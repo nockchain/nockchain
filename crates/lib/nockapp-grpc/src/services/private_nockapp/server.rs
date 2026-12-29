@@ -688,7 +688,12 @@ impl PrivateNockApp for PrivateNockAppGrpcServer {
 
         tokio::spawn(async move {
             loop {
-                match receiver.recv().await {
+                let recv_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    res = receiver.recv() => res,
+                };
+                match recv_res {
                     Ok(slab) => {
                         let effect_noun = unsafe { *slab.root() };
                         // Filter on the head atom of the effect cell. Empty

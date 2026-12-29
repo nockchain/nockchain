@@ -102,6 +102,8 @@ where
         return Ok((buffer, None, None));
     }
 
+    let mut awaiting_local_budget: Option<&'static str> = None;
+
     let read_fut = async {
         let mut pending_n = Some(first_n);
         loop {
@@ -169,6 +171,7 @@ where
                                 "global codec large-read upgrade queue full",
                             )
                         })?;
+                    awaiting_local_budget = Some("global codec large-read budget exhausted");
                     let large = tokio::time::timeout(
                         BUDGET_ACQUIRE_TIMEOUT,
                         Arc::clone(large_slots).acquire_owned(),
@@ -181,6 +184,7 @@ where
                         )
                     })?
                     .map_err(|_| io::Error::other("codec large-read budget closed"))?;
+                    awaiting_local_budget = None;
                     permit = Some(large);
                     holding_large_slot = true;
                     // Reset sender progress window after waiting for local large-slot admission
@@ -189,6 +193,7 @@ where
                     progress_window_bytes = 0;
                 }
             } else if permit.is_none() {
+                awaiting_local_budget = Some("global codec small-read budget exhausted");
                 let small = tokio::time::timeout(
                     BUDGET_ACQUIRE_TIMEOUT,
                     Arc::clone(small_slots).acquire_owned(),
@@ -201,6 +206,7 @@ where
                     )
                 })?
                 .map_err(|_| io::Error::other("codec small-read budget closed"))?;
+                awaiting_local_budget = None;
                 permit = Some(small);
                 progress_window_start = Some(tokio::time::Instant::now());
                 progress_window_bytes = 0;
@@ -212,7 +218,10 @@ where
 
     tokio::time::timeout(read_timeout, read_fut)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "codec read deadline exceeded"))??;
+        .map_err(|_| {
+            let msg = awaiting_local_budget.unwrap_or("codec read deadline exceeded");
+            io::Error::new(io::ErrorKind::TimedOut, msg)
+        })??;
 
     Ok((buffer, permit, conn_large_permit))
 }
@@ -925,5 +934,44 @@ mod tests {
             codec_long.clone().outbound_response_read_timeout,
             Duration::from_secs(90)
         );
+    }
+
+    #[tokio::test]
+    async fn outer_read_timeout_during_local_large_slot_wait_is_not_classified_as_sender_abuse() {
+        let small = Arc::new(Semaphore::new(1));
+        let large = Arc::new(Semaphore::new(1));
+        let waiters = Arc::new(Semaphore::new(1));
+        // Exhaust the sole large-read slot so upgrading past 64 KiB waits locally.
+        let _held_large = Arc::clone(&large).acquire_owned().await.expect("large");
+
+        let payload = vec![0x42u8; SMALL_READ_THRESHOLD_BYTES + 1024];
+        let mut reader = futures::io::Cursor::new(payload);
+        // Outer read_timeout (100ms) fires strictly BEFORE BUDGET_ACQUIRE_TIMEOUT (5s).
+        let err = read_bounded_with_budget(
+            &mut reader,
+            1024 * 1024,
+            &small,
+            &large,
+            &waiters,
+            None,
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("outer read_timeout during local large-slot wait must time out");
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string()
+                .contains("global codec large-read budget exhausted"),
+            "expected local backpressure message, got: {err}"
+        );
+        assert_eq!(
+            classify_sender_inbound_read_abuse(&err),
+            None,
+            "local large-slot backpressure must NOT be classified as sender abuse"
+        );
+        assert_eq!(small.available_permits(), 1);
     }
 }
