@@ -59,22 +59,12 @@ where
 
 pub fn new_handle_mut_felt<'a, T: NounAllocator>(alloc: &mut T) -> (IndirectAtom, &'a mut Felt) {
     let (felt_atom, dat_ptr) = unsafe { IndirectAtom::new_raw_mut_words(alloc, 4) };
+    // Zero all three field limbs along with the trailing 1-bit marker so the
+    // returned `&mut Felt` satisfies `< PRIME` from construction.
+    dat_ptr[0..3].fill(0);
     dat_ptr[3] = 0x1;
-    let space = alloc.noun_space();
-    (
-        felt_atom,
-        felt_atom
-            .as_atom()
-            .as_mut_felt(&space)
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            }),
-    )
+    let felt = unsafe { &mut *(dat_ptr.as_mut_ptr() as *mut Felt) };
+    (felt_atom, felt)
 }
 
 pub fn try_new_handle_mut_mary<'a, B: NounAllocator>(

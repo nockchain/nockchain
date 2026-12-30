@@ -43,7 +43,7 @@
   ~&  [%repair reason]
   |-  ^-  consensus-state:dk
   ?+  reason  ~|  [%cannot-repair reason]  !!
-      %extra-included-txs
+      %extra-excluded-txs
     $(reason %txs-fell-through-cracks)
   ::
       %excluded-txs-arent
@@ -972,10 +972,15 @@
       (some acc)
     ?~  i.raw-tx-list
       $(raw-tx-list t.raw-tx-list)
-    =/  new-acc=(reason:dk tx-acc:t)
-      (process:tx-acc:t acc u.i.raw-tx-list)
+    =/  proc-res=(unit (reason:dk tx-acc:t))
+      (mole |.((process:tx-acc:t acc u.i.raw-tx-list)))
+    ?~  proc-res
+      =/  tx-id-b58=cord  (to-b58:hash:t ~(id get:raw-tx:t u.i.raw-tx-list))
+      ~>  %slog.[1 (cat 3 'validate-page-with-txs: tx crashed during processing: ' tx-id-b58)]
+      ~
+    =/  new-acc=(reason:dk tx-acc:t)  u.proc-res
     ?.  ?=(%.y -.new-acc)
-      =/  tx-id-b58=cord  (to-b58:hash:t (compute-id:raw-tx:t u.i.raw-tx-list))
+      =/  tx-id-b58=cord  (to-b58:hash:t ~(id get:raw-tx:t u.i.raw-tx-list))
       ~>  %slog.[1 (cat 3 'validate-page-with-txs: tx failed: ' tx-id-b58)]
       ~>  %slog.[1 (cat 3 'reason: ' +.new-acc)]
       ~  :: tx failed to process
@@ -1183,6 +1188,90 @@
     c
   [~(tap h-in needed) c]
 ::
+::  +has-malleable-noncanonical: return %.y if a v1 transaction carries
+::  unhashed, un-signed payload fields (non-null output-source on a
+::  signature-free spend, or axis != 1 on a fund-note stub LMP). Used strictly
+::  as O(N) mempool admission policy so non-canonical variants never enter
+::  excluded-txs / seen_txs while pending-block sync stays 100% consensus-valid.
+++  has-malleable-noncanonical
+  |=  raw=raw-tx:t
+  ^-  ?
+  ?^  -.raw
+    %.n
+  %+  lien  ~(tap z-by spends.raw)
+  |=  [nam=nname:t sp=spend:v1:t]
+  ^-  ?
+  ?-  -.sp
+      %0
+    ?&  ?=(@ signature.+.sp)
+        %+  lien  ~(tap z-in seeds.+.sp)
+        |=(s=seed:v1:t ?=(^ output-source.s))
+    ==
+  ::
+      %1
+    =/  sen=spend-1:v1:t  +.sp
+    =/  unsigned-pinned=?
+      ?&  ?=(@ pkh.witness.sen)
+          %+  lien  ~(tap z-in seeds.sen)
+          |=(s=seed:v1:t ?=(^ output-source.s))
+      ==
+    =/  noncanon-fund-stub=?
+      =/  proof=lock-merkle-proof:t  lmp.witness.sen
+      ?@  -.proof  %.n
+      ?&  =(-.nam fund-note-firstname:t)
+          !=(1 axis.proof)
+      ==
+    |(unsigned-pinned noncanon-fund-stub)
+  ==
+::
+::  +in-accepted-block: %.y if any accepted block in blocks.c currently claims tx-id.
+++  in-accepted-block
+  |=  =tx-id:t
+  ^-  ?
+  %-  ~(any h-in (~(get h-ju blocks-needed-by.c) tx-id))
+  |=  bid=block-id:t
+  (~(has h-by blocks.c) bid)
+::
+::  +mempool-admissible: verify that a raw-tx released from a rejected pending
+::  block satisfies current mempool admission rules before entering excluded-txs.
+++  mempool-admissible
+  |=  raw=raw-tx:t
+  ^-  ?
+  ?~  heaviest-block.c  %.n
+  =/  cand-height=page-number:t  +(get-cur-height)
+  =/  v0-valid=?
+    ?^  -.raw
+      (lth cand-height v1-phase.blockchain-constants)
+    %.y
+  ?.  v0-valid  %.n
+  ?:  (has-malleable-noncanonical raw)  %.n
+  ?.  (inputs-in-heaviest-balance raw)  %.n
+  =/  =tx-id:t  ~(id get:raw-tx:t raw)
+  =/  has-conflict=?
+    %-  ~(any z-in ~(input-names get:raw-tx:t raw))
+    |=  =nname:t
+    !=(*(h-set tx-id:t) (~(del h-in (~(get h-ju spent-by.c) nname)) tx-id))
+  ?:  has-conflict  %.n
+  ?^  -.raw  %.y
+  =/  fee-valid=?
+    %+  fall
+      (mole |.((meets-min-fee:spends:t [spends.raw cand-height])))
+    %.n
+  ?.  fee-valid  %.n
+  %+  fall
+    %-  mole
+    |.
+    =/  ctx-valid=(reason:t ~)
+      %-  validate-with-context:spends:t
+      :*  get-cur-balance
+          spends.raw
+          cand-height
+          max-size.data.blockchain-constants
+          bythos-phase.blockchain-constants
+      ==
+    ?=(%.y -.ctx-valid)
+  %.n
+::
 ::  reject a pending block
 ++  reject-pending-block
   ~/  %reject-pending-block
@@ -1196,12 +1285,23 @@
   =.  c
     %-  ~(rep z-in ~(tx-ids get:page:t pag))
     |=  [=tx-id:t c=_c]
+    =.  ^c  c
     =.  blocks-needed-by.c  (~(del h-ju blocks-needed-by.c) tx-id ~(digest get:page:t pag))
-    =?  excluded-txs.c
-        ?&  ?!((~(has h-by blocks-needed-by.c) tx-id))  ::  not in blocks-needed-by
+    ?.  ?&  ?!((~(has h-by blocks-needed-by.c) tx-id))  ::  not in blocks-needed-by
             (~(has h-by raw-txs.c) tx-id)               ::  but in raw-txs
         ==
-      (~(put h-in excluded-txs.c) tx-id)
+      c
+    =/  raw=raw-tx:t  raw-tx:(~(got h-by raw-txs.c) tx-id)
+    ?:  (mempool-admissible raw)
+      =.  excluded-txs.c  (~(put h-in excluded-txs.c) tx-id)
+      c
+    ::  Transaction bypassed mempool filters solely because a pending block
+    ::  needed it; evict immediately instead of pinning its inputs in spent-by.
+    =.  raw-txs.c  (~(del h-by raw-txs.c) tx-id)
+    =.  spent-by.c
+      %-  ~(rep z-in ~(input-names get:raw-tx:t raw))
+      |=  [=nname:t sb=_spent-by.c]
+      (~(del h-ju sb) nname tx-id)
     c
   =.  pending-blocks.c  (~(del h-by pending-blocks.c) ~(digest get:page:t pag))
   c
@@ -1335,6 +1435,14 @@
   ::  lease once: it is now in excluded-txs, so no later release can refresh it
   ::  again, and it ages out normally if it stays unmined.
   =/  [=raw-tx:t heard-at=@]  (~(got h-by raw-txs.c) tx-id)
+  ?:  (has-malleable-noncanonical raw-tx)
+    =.  raw-txs.c  (~(del h-by raw-txs.c) tx-id)
+    =.  excluded-txs.c  (~(del h-in excluded-txs.c) tx-id)
+    =.  spent-by.c
+      %-  ~(rep z-in ~(input-names get:raw-tx:t raw-tx))
+      |=  [=nname:t sb=_spent-by.c]
+      (~(del h-ju sb) nname tx-id)
+    c
   =.  raw-txs.c  (~(put h-by raw-txs.c) tx-id [raw-tx cur-height])
   =.  excluded-txs.c  (~(put h-in excluded-txs.c) tx-id)
   c
@@ -1382,6 +1490,76 @@
   ::  genesis has no parent to walk to
   ?:  =(*page-number:t block-height)  c
   $(cur parent)
+::
+::  +reclaim-canonical-claims: restore transaction claims and any GC-evicted
+::  raw-txs for a block that just returned to the canonical chain on a reorg.
+++  reclaim-canonical-claims
+  ~/  %reclaim-canonical-claims
+  |=  =block-id:t
+  ^-  consensus-state:dk
+  =/  lp=(unit local-page:t)  (~(get h-by blocks.c) block-id)
+  ?~  lp  c
+  =/  pag=page:t  (to-page-no-pow:local-page:t u.lp)
+  =/  cur-height=page-number:t  get-cur-height
+  %-  ~(rep z-in ~(tx-ids get:page:t pag))
+  |=  [=tx-id:t c=_c]
+  =.  ^c  c
+  ?:  (~(has h-by raw-txs.c) tx-id)
+    =.  blocks-needed-by.c  (~(put h-ju blocks-needed-by.c) tx-id block-id)
+    =.  excluded-txs.c  (~(del h-in excluded-txs.c) tx-id)
+    c
+  =/  stored=(unit tx:t)  (~(get h-bi txs.c) block-id tx-id)
+  ?~  stored  c
+  =/  raw=raw-tx:t
+    ?-  -.u.stored
+      %0  raw-tx.u.stored
+      %1  raw-tx.u.stored
+    ==
+  =.  raw-txs.c  (~(put h-by raw-txs.c) tx-id [raw cur-height])
+  =.  blocks-needed-by.c  (~(put h-ju blocks-needed-by.c) tx-id block-id)
+  =.  excluded-txs.c  (~(del h-in excluded-txs.c) tx-id)
+  =.  spent-by.c
+    %-  ~(rep z-in ~(input-names get:raw-tx:t raw))
+    |=  [=nname:t sb=_spent-by.c]
+    (~(put h-ju sb) nname tx-id)
+  c
+::
+::  +reclaim-canonical-branch: on reorg, walk the newly canonical segment from
+::  heaviest-block down to its common ancestor with old-heavy (O(reorg depth))
+::  and restore transaction claims and any GC-evicted raw-tx records before GC.
+++  reclaim-canonical-branch
+  ~/  %reclaim-canonical-branch
+  |=  old-heavy=block-id:t
+  ^-  consensus-state:dk
+  ?:  =(~ heaviest-block.c)  c
+  =/  cur-new=block-id:t  (need heaviest-block.c)
+  =/  cur-old=block-id:t  old-heavy
+  =|  to-reclaim=(list block-id:t)
+  =/  branch=(list block-id:t)
+    |-  ^-  (list block-id:t)
+    ?:  =(cur-new cur-old)  to-reclaim
+    =/  lp-new=(unit local-page:t)  (~(get h-by blocks.c) cur-new)
+    =/  lp-old=(unit local-page:t)  (~(get h-by blocks.c) cur-old)
+    ?~  lp-new  to-reclaim
+    ?~  lp-old  [cur-new to-reclaim]
+    =/  h-new=page-number:t  ~(height get:local-page:t u.lp-new)
+    =/  h-old=page-number:t  ~(height get:local-page:t u.lp-old)
+    ?:  (gth h-new h-old)
+      ?:  =(*page-number:t h-new)  [cur-new to-reclaim]
+      $(cur-new ~(parent get:local-page:t u.lp-new), to-reclaim [cur-new to-reclaim])
+    ?:  (gth h-old h-new)
+      ?:  =(*page-number:t h-old)  to-reclaim
+      $(cur-old ~(parent get:local-page:t u.lp-old))
+    ?:  =(*page-number:t h-new)  to-reclaim
+    %=  $
+      cur-new     ~(parent get:local-page:t u.lp-new)
+      cur-old     ~(parent get:local-page:t u.lp-old)
+      to-reclaim  [cur-new to-reclaim]
+    ==
+  %+  roll  branch
+  |=  [bid=block-id:t con=_c]
+  =.  c  con
+  (reclaim-canonical-claims bid)
 ::
 ::  +canonical-block-ids: the tip and its ancestors, walked through .blocks.
 ::  ~ if the walk cannot reach genesis, ie .blocks is missing an ancestor of the
@@ -1579,6 +1757,19 @@
       [block-id ready]
     ready
   [ready-blocks c]
+::
+::  replace an already-stored raw-tx with a strictly smaller valid canonical
+::  variant carrying the identical tx-id (preserving heard-at and all set invariants)
+++  replace-raw-tx
+  ~/  %replace-raw-tx
+  |=  =raw-tx:t
+  ^-  consensus-state:dk
+  =/  =tx-id:t  ~(id get:raw-tx:t raw-tx)
+  =/  existing=(unit [raw-tx=raw-tx:t heard-at=@])
+    (~(get h-by raw-txs.c) tx-id)
+  ?~  existing  c
+  =.  raw-txs.c  (~(put h-by raw-txs.c) tx-id [raw-tx heard-at.u.existing])
+  c
 ::
 ::  drop a transaction. This will crash if any block needs the transaction
 ++  drop-tx

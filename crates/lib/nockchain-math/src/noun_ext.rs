@@ -8,30 +8,26 @@ use crate::felt::Felt;
 pub trait AtomMathExt {
     fn as_u32(&self) -> Result<u32>;
     fn as_belt(&self, space: &NounSpace) -> Result<Belt>;
-    fn as_felt<'a>(&self, space: &NounSpace) -> Result<&'a Felt>;
-    fn as_mut_felt<'a>(&self, space: &NounSpace) -> Result<&'a mut Felt>;
+    fn as_felt<'a>(&self, space: &'a NounSpace) -> Result<&'a Felt>;
 }
 
 // Note: since these are methods for converting to other types,
 // their implementations are found in hand/convert
 pub trait NounMathExt: Sized {
     fn as_belt(&self, space: &NounSpace) -> Result<Belt>;
-    fn as_felt<'a>(&self, space: &NounSpace) -> Result<&'a Felt>;
-    fn as_mut_felt<'a>(&self, space: &NounSpace) -> Result<&'a mut Felt>;
+    fn as_felt<'a>(&self, space: &'a NounSpace) -> Result<&'a Felt>;
     fn uncell<const N: usize>(&self, space: &NounSpace) -> Result<[Self; N]>;
 }
 
-pub trait AtomMathExtHandle {
+pub trait AtomMathExtHandle<'a> {
     fn as_u32(&self) -> Result<u32>;
     fn as_belt(&self) -> Result<Belt>;
-    fn as_felt<'a>(&self) -> Result<&'a Felt>;
-    fn as_mut_felt<'a>(&self) -> Result<&'a mut Felt>;
+    fn as_felt(&self) -> Result<&'a Felt>;
 }
 
-pub trait NounMathExtHandle: Sized {
+pub trait NounMathExtHandle<'a>: Sized {
     fn as_belt(&self) -> Result<Belt>;
-    fn as_felt<'a>(&self) -> Result<&'a Felt>;
-    fn as_mut_felt<'a>(&self) -> Result<&'a mut Felt>;
+    fn as_felt(&self) -> Result<&'a Felt>;
     fn uncell<const N: usize>(&self) -> Result<[Self; N]>;
 }
 

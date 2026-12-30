@@ -170,6 +170,73 @@ impl<'a> HoonMapIter<'a> {
     }
 }
 
+/// Stream every entry node (`[key value]` slot) of a z-map (treap) in preorder,
+/// returning an error on *any* malformed node without allocating an output `Vec`.
+///
+/// A node must be a `[entry [left right]]` cell; each child must be either a
+/// further node cell or the empty-map marker `~` (the atom 0). Single-child
+/// spines allocate zero heap memory.
+#[inline]
+pub fn for_each_zmap_entry_strict<'a, E, M, F>(
+    root: &NounHandle<'a>,
+    map_err: M,
+    mut on_entry: F,
+) -> std::result::Result<(), E>
+where
+    M: Fn(nockvm::noun::Error) -> E,
+    F: FnMut(NounHandle<'a>) -> std::result::Result<(), E>,
+{
+    let mut next = Some(*root);
+    let mut deferred: Vec<NounHandle<'a>> = Vec::new();
+    while let Some(noun) = next.take().or_else(|| deferred.pop()) {
+        if !noun.is_cell() {
+            if noun
+                .as_atom()
+                .map_err(&map_err)?
+                .as_u64()
+                .map_err(&map_err)?
+                != 0
+            {
+                return Err(map_err(nockvm::noun::Error::NotCell));
+            }
+            continue;
+        }
+        let cell = noun.as_cell().map_err(&map_err)?;
+        let (entry, children) = cell.head_tail();
+        let (left, right) = children.as_cell().map_err(&map_err)?.head_tail();
+        on_entry(entry)?;
+        if right.is_cell() {
+            if left.is_cell() {
+                deferred.push(right);
+                next = Some(left);
+            } else {
+                if left
+                    .as_atom()
+                    .map_err(&map_err)?
+                    .as_u64()
+                    .map_err(&map_err)?
+                    != 0
+                {
+                    return Err(map_err(nockvm::noun::Error::NotCell));
+                }
+                next = Some(right);
+            }
+        } else {
+            if right
+                .as_atom()
+                .map_err(&map_err)?
+                .as_u64()
+                .map_err(&map_err)?
+                != 0
+            {
+                return Err(map_err(nockvm::noun::Error::NotCell));
+            }
+            next = Some(left);
+        }
+    }
+    Ok(())
+}
+
 /// Strictly collect every entry node (`[key value]` slot) of a z-map (treap),
 /// returning an error on *any* malformed node instead of silently skipping it.
 ///
@@ -187,22 +254,67 @@ pub fn collect_zmap_entries_strict<'a>(
     root: &NounHandle<'a>,
 ) -> std::result::Result<Vec<NounHandle<'a>>, nockvm::noun::Error> {
     let mut out: Vec<NounHandle<'a>> = Vec::new();
-    let mut stack: Vec<NounHandle<'a>> = vec![*root];
-    while let Some(noun) = stack.pop() {
-        if !noun.is_cell() {
-            // A non-cell subtree is only valid as the empty-map marker `~` (0).
-            if noun.as_atom()?.as_u64()? != 0 {
-                return Err(nockvm::noun::Error::NotCell);
-            }
-            continue;
-        }
-        let cell = noun.as_cell()?;
-        let (entry, children) = cell.head_tail();
-        let (left, right) = children.as_cell()?.head_tail();
-        stack.push(right);
-        stack.push(left);
-        out.push(entry);
+    for_each_zmap_entry_strict(
+        root,
+        |err| err,
+        |entry| {
+            out.push(entry);
+            Ok::<(), nockvm::noun::Error>(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// Stream every element of a proper `0`-terminated Hoon list without allocating
+/// an intermediate `Vec`, returning `Error::NotCell` on any improper non-`0` tail.
+#[inline]
+pub fn for_each_proper_list_item<E, M, F>(
+    mut noun: Noun,
+    space: &NounSpace,
+    map_err: M,
+    mut on_item: F,
+) -> std::result::Result<(), E>
+where
+    M: Fn(nockvm::noun::Error) -> E,
+    F: FnMut(Noun) -> std::result::Result<(), E>,
+{
+    while let Ok(cell) = noun.in_space(space).as_cell() {
+        let (head, tail) = cell.head_tail();
+        on_item(head.noun())?;
+        noun = tail.noun();
     }
+    if noun
+        .in_space(space)
+        .as_atom()
+        .map_err(&map_err)?
+        .as_u64()
+        .map_err(&map_err)?
+        != 0
+    {
+        return Err(map_err(nockvm::noun::Error::NotCell));
+    }
+    Ok(())
+}
+
+/// Strictly collect every element of a proper `0`-terminated Hoon list.
+///
+/// Unlike `HoonList::try_from`, which treats any atom as `~` and stops silently
+/// at an improper non-`0` tail, this rejects non-`0` atoms and improper lists
+/// with `Error::NotCell` so jet boundaries punt to Hoon instead of truncating.
+pub fn collect_proper_list(
+    noun: Noun,
+    space: &NounSpace,
+) -> std::result::Result<Vec<Noun>, nockvm::noun::Error> {
+    let mut out = Vec::new();
+    for_each_proper_list_item(
+        noun,
+        space,
+        |err| err,
+        |item| {
+            out.push(item);
+            Ok::<(), nockvm::noun::Error>(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -436,5 +548,27 @@ mod tests {
         entries.sort_unstable();
 
         assert_eq!(entries, vec![(3, 30), (7, 70), (11, 110)]);
+    }
+
+    #[test]
+    fn collect_proper_list_rejects_non_zero_atoms_and_improper_tails() {
+        let mut stack = NockStack::new(nockvm::mem::NOCK_STACK_SIZE_TINY, 0);
+        let proper = T(&mut stack, &[D(1), D(2), D(3), D(0)]);
+        let improper = T(&mut stack, &[D(1), D(2), D(42)]);
+        let indirect_terminator =
+            unsafe { nockvm::noun::IndirectAtom::new_raw(&mut stack, 2, [0u64, 1u64].as_ptr()) }
+                .as_noun();
+        let improper_indirect = T(&mut stack, &[D(1), indirect_terminator]);
+        let space = stack.noun_space();
+
+        assert!(collect_proper_list(D(0), &space)
+            .expect("empty list")
+            .is_empty());
+        let elems = collect_proper_list(proper, &space).expect("proper list");
+        assert_eq!(elems.len(), 3);
+        assert!(collect_proper_list(D(42), &space).is_err());
+        assert!(collect_proper_list(improper, &space).is_err());
+        assert!(collect_proper_list(indirect_terminator, &space).is_err());
+        assert!(collect_proper_list(improper_indirect, &space).is_err());
     }
 }

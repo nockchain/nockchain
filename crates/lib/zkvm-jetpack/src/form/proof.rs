@@ -8,9 +8,9 @@ use nockchain_math::mary::Mary;
 use nockchain_math::noun_ext::{AtomMathExt, NounMathExt};
 use nockchain_math::poly::{BPolySlice, BPolyVec, FPolySlice, FPolyVec};
 use nockchain_math::shape::do_leaf_sequence;
-use nockchain_math::structs::{HoonList, HoonMapIter};
+use nockchain_math::structs::{for_each_proper_list_item, for_each_zmap_entry_strict};
 use nockvm::ext::AtomExt;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, Noun, NounAllocator, NounSpace, T};
 use nockvm_macros::tas;
@@ -77,39 +77,36 @@ impl ProofVersion {
 }
 
 fn proof_arrays_have_exact_shape(objects_noun: Noun, space: &NounSpace) -> bool {
-    let Ok(objects) = HoonList::try_from(objects_noun, space) else {
-        return false;
-    };
-    for object in objects {
-        let Ok(cell) = object.in_space(space).as_cell() else {
-            return false;
-        };
-        let Ok(tag) = cell.head().as_atom().and_then(|atom| atom.as_u64()) else {
-            return false;
-        };
-        let tail = cell.tail().noun();
-        let valid = match tag {
-            tas!(b"codeword") | tas!(b"evals") => poly_noun_has_exact_shape::<Felt>(&tail, space),
-            tas!(b"terms") | tas!(b"poly") => poly_noun_has_exact_shape::<Belt>(&tail, space),
-            tas!(b"m-path") => {
-                let Ok([leaf, _path]) = tail.uncell(space) else {
-                    return false;
-                };
-                poly_noun_has_exact_shape::<Felt>(&leaf, space)
+    for_each_proper_list_item(
+        objects_noun,
+        space,
+        |err| err,
+        |object| -> Result<(), nockvm::noun::Error> {
+            let cell = object.in_space(space).as_cell()?;
+            let tag = cell.head().as_atom()?.as_u64()?;
+            let tail = cell.tail().noun();
+            let valid = match tag {
+                tas!(b"codeword") | tas!(b"evals") => {
+                    poly_noun_has_exact_shape::<Felt>(&tail, space)
+                }
+                tas!(b"terms") | tas!(b"poly") => poly_noun_has_exact_shape::<Belt>(&tail, space),
+                tas!(b"m-path") => {
+                    let [leaf, _path] = tail.uncell(space)?;
+                    poly_noun_has_exact_shape::<Felt>(&leaf, space)
+                }
+                tas!(b"m-pathbf") => {
+                    let [leaf, _path] = tail.uncell(space)?;
+                    poly_noun_has_exact_shape::<Belt>(&leaf, space)
+                }
+                _ => true,
+            };
+            if !valid {
+                return Err(nockvm::noun::Error::NotCell);
             }
-            tas!(b"m-pathbf") => {
-                let Ok([leaf, _path]) = tail.uncell(space) else {
-                    return false;
-                };
-                poly_noun_has_exact_shape::<Belt>(&leaf, space)
-            }
-            _ => true,
-        };
-        if !valid {
-            return false;
-        }
-    }
-    true
+            Ok(())
+        },
+    )
+    .is_ok()
 }
 
 impl NounDecode for Proof {
@@ -488,77 +485,43 @@ impl<'a> MPUltraSlice<'a> {
         space: &'a NounSpace,
         sibling: Option<&MPMegaSlice<'a>>,
     ) -> Result<Self, JetErr> {
-        let mp_ultra_cell = mp_ultra.in_space(space).as_cell().unwrap_or_else(|err| {
-            panic!(
-                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
-        match mp_ultra_cell
-            .head()
+        let mp_ultra_cell = mp_ultra
+            .in_space(space)
+            .as_cell()
+            .map_err(|_| JetErr::Punt)?;
+        let (head, tail) = mp_ultra_cell.head_tail();
+        let tag = head
             .as_atom()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            })
+            .map_err(|_| JetErr::Punt)?
             .as_u64()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            }) {
+            .map_err(|_| JetErr::Punt)?;
+        match tag {
             tas!(b"mega") => Ok(MPUltraSlice::Mega(MPMegaSlice::order_terms(
-                MPMegaSlice::read_terms(mp_ultra_cell.tail().noun(), space)?,
+                MPMegaSlice::read_terms(tail.noun(), space)?,
                 sibling,
             ))),
             tas!(b"comp") => Ok(MPUltraSlice::Comp(MPCompSlice::try_from(
-                mp_ultra_cell.tail().noun(),
+                tail.noun(),
                 space,
             )?)),
-            _ => panic!("Invalid MPUltra type"),
+            _ => Err(JetErr::Punt),
         }
     }
 }
 
 impl MPUltra {
     pub fn try_from(mp_ultra: Noun, space: &NounSpace) -> Result<Self, JetErr> {
-        let mp_ultra_cell = mp_ultra.in_space(space).as_cell().unwrap_or_else(|err| {
-            panic!(
-                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
-        match mp_ultra_cell
+        let mp_ultra_cell = mp_ultra
+            .in_space(space)
+            .as_cell()
+            .map_err(|_| JetErr::Punt)?;
+        let tag = mp_ultra_cell
             .head()
             .as_atom()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            })
+            .map_err(|_| JetErr::Punt)?
             .as_u64()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            }) {
+            .map_err(|_| JetErr::Punt)?;
+        match tag {
             tas!(b"mega") => Ok(MPUltra::Mega(MPMega::try_from(
                 mp_ultra_cell.tail().noun(),
                 space,
@@ -567,7 +530,7 @@ impl MPUltra {
                 mp_ultra_cell.tail().noun(),
                 space,
             )?)),
-            _ => panic!("Invalid MPUltra type"),
+            _ => Err(JetErr::Punt),
         }
     }
 }
@@ -575,16 +538,17 @@ impl MPUltra {
 impl TryFrom<&Belt> for Mega {
     type Error = JetErr;
     fn try_from(belt: &Belt) -> Result<Self, Self::Error> {
-        let typ = match belt.0 & (2u64.pow(TYP_LEN as u32) - 1) {
+        let raw = belt.as_u64();
+        let typ = match raw & (2u64.pow(TYP_LEN as u32) - 1) {
             0 => ConstraintMegaTyp::CON,
             1 => ConstraintMegaTyp::VAR,
             2 => ConstraintMegaTyp::RND,
             3 => ConstraintMegaTyp::DYN,
             4 => ConstraintMegaTyp::COM,
-            _ => return Err(BAIL_FAIL),
+            _ => return Err(JetErr::Punt),
         };
-        let idx = ((belt.0 >> TYP_LEN) & (2u64.pow(IDX_LEN as u32) - 1)) as usize;
-        let exp = belt.0 >> (TYP_LEN + IDX_LEN);
+        let idx = ((raw >> TYP_LEN) & (2u64.pow(IDX_LEN as u32) - 1)) as usize;
+        let exp = raw >> (TYP_LEN + IDX_LEN);
         Ok(Mega { typ, idx, exp })
     }
 }
@@ -593,34 +557,23 @@ impl<'a> IndexBPolyMap<'a> {
     pub fn try_from(hoon_map: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let mut composition_chals = ProofMap::<usize, &[Belt]>::new();
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, &[Belt]) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    BPolySlice::try_from(term_cell.tail().noun(), space)
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        })
-                        .0,
-                )
-            };
-            composition_chals.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = BPolySlice::try_from(term_cell.tail().noun(), space)?.0;
+                composition_chals.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(IndexBPolyMap(composition_chals))
     }
 }
@@ -629,34 +582,23 @@ impl<'a> IndexFPolyMap<'a> {
     pub fn try_from(hoon_map: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let mut composition_chals = ProofMap::<usize, &[Felt]>::new();
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, &[Felt]) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    FPolySlice::try_from(term_cell.tail().noun(), space)
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        })
-                        .0,
-                )
-            };
-            composition_chals.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = FPolySlice::try_from(term_cell.tail().noun(), space)?.0;
+                composition_chals.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(IndexFPolyMap(composition_chals))
     }
 }
@@ -670,27 +612,24 @@ impl NounDecode for Constraints {
 impl Constraints {
     pub fn try_from(hoon_map: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
         let mut constraints = ProofMap::new();
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, MPDenseConstraints) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    MPDenseConstraints::try_from(term_cell.tail().noun(), space)?,
-                )
-            };
-
-            constraints.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = MPDenseConstraints::try_from(term_cell.tail().noun(), space)?;
+                constraints.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(Constraints(constraints))
     }
 }
@@ -698,27 +637,24 @@ impl Constraints {
 impl<'a> ConstraintsSlice<'a> {
     pub fn try_from(hoon_map: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
         let mut constraints = ProofMap::new();
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, MPDenseConstraintsSlice<'a>) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    MPDenseConstraintsSlice::try_from(term_cell.tail().noun(), space)?,
-                )
-            };
-
-            constraints.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = MPDenseConstraintsSlice::try_from(term_cell.tail().noun(), space)?;
+                constraints.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(ConstraintsSlice(constraints))
     }
 }
@@ -726,27 +662,30 @@ impl<'a> ConstraintsSlice<'a> {
 impl IndexBeltMap {
     pub fn try_from(hoon_map: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
         let mut map = ProofMap::<usize, Belt>::new();
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, Belt) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    term_cell.tail().as_atom()?.atom().as_belt(space)?,
-                )
-            };
-
-            map.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = term_cell
+                    .tail()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .atom()
+                    .as_belt(space)
+                    .map_err(|_| JetErr::Punt)?;
+                map.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(IndexBeltMap(map))
     }
 }
@@ -754,27 +693,30 @@ impl IndexBeltMap {
 impl IndexFeltMap {
     pub fn try_from(hoon_map: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let hoon_map_handle = hoon_map.in_space(space);
-        let hoon_map = HoonMapIter::new(&hoon_map_handle);
         let mut map = ProofMap::<usize, Felt>::new();
-
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (usize, Felt) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    term_cell.head().as_atom()?.as_u64()? as usize,
-                    *term_cell.tail().as_atom()?.atom().as_felt(space)?,
-                )
-            };
-
-            map.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &hoon_map_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let v = *term_cell
+                    .tail()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .atom()
+                    .as_felt(space)
+                    .map_err(|_| JetErr::Punt)?;
+                map.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(IndexFeltMap(map))
     }
 }
@@ -791,9 +733,16 @@ impl<'a> ConstraintDataSlice<'a> {
     ) -> Result<Self, JetErr> {
         let cell = noun.in_space(space).as_cell()?;
         let cs = MPUltraSlice::decode(cell.head().noun(), space, sibling)?;
-        let degs: Vec<u64> = HoonList::try_from(cell.tail().noun(), space)?
-            .map(|n| n.in_space(space).as_atom()?.as_u64())
-            .collect::<Result<Vec<u64>, _>>()?;
+        let mut degs = Vec::new();
+        for_each_proper_list_item(
+            cell.tail().noun(),
+            space,
+            |_| JetErr::Punt,
+            |n| -> Result<(), JetErr> {
+                degs.push(n.in_space(space).as_atom()?.as_u64()?);
+                Ok(())
+            },
+        )?;
         Ok(ConstraintDataSlice {
             constraint: cs,
             degs,
@@ -805,9 +754,16 @@ impl ConstraintData {
     pub fn try_from(noun: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let cell = noun.in_space(space).as_cell()?;
         let cs = MPUltra::try_from(cell.head().noun(), space)?;
-        let degs: Vec<u64> = HoonList::try_from(cell.tail().noun(), space)?
-            .map(|n| n.in_space(space).as_atom()?.as_u64())
-            .collect::<Result<Vec<u64>, _>>()?;
+        let mut degs = Vec::new();
+        for_each_proper_list_item(
+            cell.tail().noun(),
+            space,
+            |_| JetErr::Punt,
+            |n| -> Result<(), JetErr> {
+                degs.push(n.in_space(space).as_atom()?.as_u64()?);
+                Ok(())
+            },
+        )?;
         Ok(ConstraintData {
             constraint: cs,
             degs,
@@ -821,16 +777,22 @@ impl<'a> MPDenseConstraintsSlice<'a> {
 
         let group = |list| -> Result<Vec<ConstraintDataSlice<'a>>, JetErr> {
             let mut decoded = Vec::new();
-            for entry in HoonList::try_from(list, space)? {
-                let sibling = match decoded.last() {
-                    Some(ConstraintDataSlice {
-                        constraint: MPUltraSlice::Mega(map),
-                        ..
-                    }) => Some(map),
-                    _ => None,
-                };
-                decoded.push(ConstraintDataSlice::decode(entry, space, sibling)?);
-            }
+            for_each_proper_list_item(
+                list,
+                space,
+                |_| JetErr::Punt,
+                |entry| -> Result<(), JetErr> {
+                    let sibling = match decoded.last() {
+                        Some(ConstraintDataSlice {
+                            constraint: MPUltraSlice::Mega(map),
+                            ..
+                        }) => Some(map),
+                        _ => None,
+                    };
+                    decoded.push(ConstraintDataSlice::decode(entry, space, sibling)?);
+                    Ok(())
+                },
+            )?;
             Ok(decoded)
         };
 
@@ -848,28 +810,26 @@ impl MPDenseConstraints {
     pub fn try_from(noun: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let [boundary, row, transition, terminal, extra] = noun.uncell(space)?;
 
-        let boundary: Vec<ConstraintData> = HoonList::try_from(boundary, space)?
-            .map(|n| ConstraintData::try_from(n, space))
-            .collect::<Result<Vec<ConstraintData>, _>>()?;
-        let row: Vec<ConstraintData> = HoonList::try_from(row, space)?
-            .map(|n| ConstraintData::try_from(n, space))
-            .collect::<Result<Vec<ConstraintData>, _>>()?;
-        let transition: Vec<ConstraintData> = HoonList::try_from(transition, space)?
-            .map(|n| ConstraintData::try_from(n, space))
-            .collect::<Result<Vec<ConstraintData>, _>>()?;
-        let terminal: Vec<ConstraintData> = HoonList::try_from(terminal, space)?
-            .map(|n| ConstraintData::try_from(n, space))
-            .collect::<Result<Vec<ConstraintData>, _>>()?;
-        let extra: Vec<ConstraintData> = HoonList::try_from(extra, space)?
-            .map(|n| ConstraintData::try_from(n, space))
-            .collect::<Result<Vec<ConstraintData>, _>>()?;
+        let group = |list| -> Result<Vec<ConstraintData>, JetErr> {
+            let mut decoded = Vec::new();
+            for_each_proper_list_item(
+                list,
+                space,
+                |_| JetErr::Punt,
+                |entry| -> Result<(), JetErr> {
+                    decoded.push(ConstraintData::try_from(entry, space)?);
+                    Ok(())
+                },
+            )?;
+            Ok(decoded)
+        };
 
         Ok(MPDenseConstraints {
-            boundary,
-            row,
-            transition,
-            terminal,
-            extra,
+            boundary: group(boundary)?,
+            row: group(row)?,
+            transition: group(transition)?,
+            terminal: group(terminal)?,
+            extra: group(extra)?,
         })
     }
 }
@@ -881,35 +841,24 @@ impl<'a> MPMegaSlice<'a> {
 
     fn read_terms(noun: Noun, space: &'a NounSpace) -> Result<Vec<(&'a [Belt], Belt)>, JetErr> {
         let noun_handle = noun.in_space(space);
-        let hoon_map = HoonMapIter::new(&noun_handle);
         let mut terms = Vec::new();
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (&[Belt], Belt) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
+        for_each_zmap_entry_strict(
+            &noun_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
                 let (key, coefficient) = term_cell.head_tail();
-                (
-                    BPolySlice::try_from(key.noun(), space)
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                                file!(),
-                                line!(),
-                                option_env!("GIT_SHA")
-                            )
-                        })
-                        .0,
-                    Belt(coefficient.as_atom()?.as_u64()?),
-                )
-            };
-            terms.push((k, v));
-        }
+                let k = BPolySlice::try_from(key.noun(), space)?.0;
+                let v = coefficient
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .atom()
+                    .as_belt(space)
+                    .map_err(|_| JetErr::Punt)?;
+                terms.push((k, v));
+                Ok(())
+            },
+        )?;
 
         Ok(terms)
     }
@@ -939,21 +888,39 @@ mod term_tests {
         let last = node(vec![3], 0, D(0), D(0));
         let right = node(vec![1], 4, last, D(0));
         let fork = node(vec![3], 5, left, right);
-        let root = node(vec![2], u64::MAX, malformed, fork);
+        let root = node(vec![2], crate::form::belt::PRIME - 1, D(0), fork);
+        let malformed_root = node(vec![2], crate::form::belt::PRIME - 1, malformed, fork);
+        let non_based_root = node(vec![2], u64::MAX, D(0), fork);
         // At the longest observed length, distinguish keys that differ
         // only in the last word and retain the final zero coefficient.
         let final_key = node(vec![1, 2, 3, 4, 5, 6, 7], 0, D(0), D(0));
-        let near_key = node(vec![1, 2, 3, 4, 5, 6, 8], 9, malformed, final_key);
+        let near_key = node(vec![1, 2, 3, 4, 5, 6, 8], 9, D(0), final_key);
         let repeated = node(vec![1, 2, 3, 4, 5, 6, 7], 2, near_key, D(0));
         let space = stack.noun_space();
-        for map in [D(0), leaf, left, right, fork, malformed, root, repeated] {
+        for map in [D(0), leaf, left, right, fork, root, repeated] {
             let owned = MPMega::try_from(map, &space).expect("owned map");
             let borrowed = MPMegaSlice::try_from(map, &space).expect("borrowed map");
             assert!(borrowed.iter().eq(owned.to_slice().iter()));
         }
+        for bad_map in [malformed, malformed_root, non_based_root] {
+            assert!(matches!(
+                MPMega::try_from(bad_map, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(matches!(
+                MPMegaSlice::try_from(bad_map, &space),
+                Err(JetErr::Punt)
+            ));
+        }
         let map = MPMegaSlice::try_from(repeated, &space).expect("long keys");
         let actual: Vec<_> = map.iter().map(|(key, v)| (key[6], v)).collect();
-        assert_eq!(actual, [(Belt(7), Belt(0)), (Belt(8), Belt(9))]);
+        assert_eq!(
+            actual,
+            [
+                (Belt::new_const(7), Belt::new_const(0)),
+                (Belt::new_const(8), Belt::new_const(9))
+            ]
+        );
     }
 
     #[test]
@@ -977,18 +944,23 @@ mod term_tests {
 
     #[test]
     fn composition_uses_dense_indices_and_rejects_missing_dependencies() {
-        let one = [Belt((1 << (TYP_LEN + IDX_LEN)) | (1 << TYP_LEN) | 4)];
+        let one = [Belt::new_const((1 << (TYP_LEN + IDX_LEN)) | (1 << TYP_LEN) | 4)];
         let composition = |count| {
             let deps = (0..count)
-                .map(|n| MPMegaSlice::from_terms(vec![(&[], Belt(n + 7))]))
+                .map(|n| {
+                    MPMegaSlice::from_terms(vec![(
+                        &[],
+                        Belt::try_from((n + 7) as u64).expect("based"),
+                    )])
+                })
                 .collect();
             MPUltraSlice::Comp(MPCompSlice {
                 dep: deps,
-                com: vec![MPMegaSlice::from_terms(vec![(&one, Belt(3))])],
+                com: vec![MPMegaSlice::from_terms(vec![(&one, Belt::new_const(3))])],
             })
         };
         let result = mpeval_ultra_felt(&composition(2), &[], &[], &[]).unwrap();
-        assert_eq!(result, [Felt::lift(Belt(24))]);
+        assert_eq!(result, [Felt::lift(Belt::new_const(24))]);
         assert!(mpeval_ultra_felt(&composition(1), &[], &[], &[]).is_err());
     }
 
@@ -1006,7 +978,9 @@ mod term_tests {
 
     #[test]
     fn ordered_terms_match_across_the_permutation_limit() {
-        let keys: Vec<_> = (0..=131_072).map(|i| [Belt(i)]).collect();
+        let keys: Vec<_> = (0u64..=131_072)
+            .map(|i| [Belt::try_from(i).expect("based")])
+            .collect();
         for len in [131_072, 131_073, 131_072] {
             let expected = keys[..len].iter().map(|k| (&k[..], k[0]));
             let terms = MPMegaSlice::from_terms(expected.clone().rev().collect());
@@ -1016,10 +990,12 @@ mod term_tests {
 
     #[test]
     fn sibling_order_requires_both_neighbors_and_the_complete_slice() {
-        let keys: Vec<_> = (0..512).map(|n| [Belt(n), Belt(1)]).collect();
+        let keys: Vec<_> = (0u64..512)
+            .map(|n| [Belt::try_from(n).expect("based"), Belt::new_const(1)])
+            .collect();
         let mut terms: Vec<_> = keys
             .iter()
-            .flat_map(|key| [(&key[..1], Belt(1)), (&key[..], Belt(2))])
+            .flat_map(|key| [(&key[..1], Belt::new_const(1)), (&key[..], Belt::new_const(2))])
             .collect();
         let sibling = MPMegaSlice::from_terms(terms.clone());
         let check = |terms: &[(&[Belt], Belt)]| {
@@ -1027,32 +1003,38 @@ mod term_tests {
             let actual = MPMegaSlice::order_terms(terms.to_vec(), Some(&sibling));
             assert!(actual.iter().eq(expected));
         };
-        terms[511].1 = Belt(11);
+        terms[511].1 = Belt::new_const(11);
         check(&terms);
         // Same backing pointer, different slice length: now a duplicate.
-        terms[511] = (&keys[255][..1], Belt(0));
+        terms[511] = (&keys[255][..1], Belt::new_const(0));
         check(&terms);
         // The key still follows its predecessor but exceeds its successor.
-        terms[511] = (&keys[511][..], Belt(7));
+        terms[511] = (&keys[511][..], Belt::new_const(7));
         check(&terms);
     }
 
     fn check_order_reuse(len: u64) {
-        let keys: Vec<_> = (0..len).map(|n| [Belt(n)]).collect();
-        let mut terms: Vec<_> = keys.iter().rev().map(|k| (&k[..], Belt(1))).collect();
+        let keys: Vec<_> = (0..len)
+            .map(|n| [Belt::try_from(n as u64).expect("based")])
+            .collect();
+        let mut terms: Vec<_> = keys
+            .iter()
+            .rev()
+            .map(|k| (&k[..], Belt::new_const(1)))
+            .collect();
         let check = |terms: &[(&[Belt], Belt)]| {
             let expected: ProofMap<_, _> = terms.iter().copied().collect();
             assert!(MPMegaSlice::from_terms(terms.to_vec()).iter().eq(expected));
         };
         check(&terms);
-        terms[0].1 = Belt(9);
+        terms[0].1 = Belt::new_const(9);
         check(&terms);
         // Only the last comparison in the previous order reveals the change.
         terms.swap(0, 1);
         check(&terms);
         terms[0].0 = terms[1].0;
         check(&terms);
-        terms[1].1 = Belt(0);
+        terms[1].1 = Belt::new_const(0);
         check(&terms);
         for _ in 0..6 {
             terms.rotate_left(31);
@@ -1062,60 +1044,91 @@ mod term_tests {
 
     #[test]
     fn scan_matches_ordered_map_with_repeated_and_prefix_keys() {
-        let keys = [Belt(7), Belt(2), Belt(4)];
+        let keys = [Belt::new_const(7), Belt::new_const(2), Belt::new_const(4)];
         for n in [0, 1, 3, 32, 513] {
             let terms: Vec<_> = (0..n)
-                .map(|i| (&keys[..(i * 7 % 4) as usize], Belt(i)))
+                .map(|i| {
+                    (
+                        &keys[..(i * 7 % 4) as usize],
+                        Belt::try_from(i as u64).expect("based"),
+                    )
+                })
                 .collect();
             let expected: ProofMap<_, _> = terms.iter().copied().collect();
             let got = MPMegaSlice::from_terms(terms);
             assert!(got.iter().eq(expected));
         }
     }
+
+    #[test]
+    fn mp_mega_decoders_punt_on_non_based_coefficients() {
+        use nockchain_math::belt::PRIME;
+
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+        let key = BPolyVec::from(vec![1]).to_noun(&mut stack);
+        let bad_coeff = Atom::new(&mut stack, PRIME).as_noun();
+        let bad_entry = T(&mut stack, &[key, bad_coeff]);
+        let bad_map = T(&mut stack, &[bad_entry, D(0), D(0)]);
+        let space = stack.noun_space();
+
+        assert!(matches!(
+            MPMegaSlice::try_from(bad_map, &space),
+            Err(JetErr::Punt)
+        ));
+        assert!(matches!(
+            MPMega::try_from(bad_map, &space),
+            Err(JetErr::Punt)
+        ));
+    }
 }
 
 impl<'a> MPCompSlice<'a> {
     pub fn try_from(noun: Noun, space: &'a NounSpace) -> Result<Self, JetErr> {
-        let dep_list = HoonList::try_from(slot(noun, 2, space)?, space)?;
-        let com_list = HoonList::try_from(slot(noun, 3, space)?, space)?;
-
-        let decode = |map| MPMegaSlice::try_from(map, space);
-        Ok(MPCompSlice {
-            dep: dep_list.map(decode).collect::<Result<_, _>>()?,
-            com: com_list.map(decode).collect::<Result<_, _>>()?,
-        })
+        let mut dep = Vec::new();
+        for_each_proper_list_item(
+            slot(noun, 2, space)?,
+            space,
+            |_| JetErr::Punt,
+            |map| -> Result<(), JetErr> {
+                dep.push(MPMegaSlice::try_from(map, space)?);
+                Ok(())
+            },
+        )?;
+        let mut com = Vec::new();
+        for_each_proper_list_item(
+            slot(noun, 3, space)?,
+            space,
+            |_| JetErr::Punt,
+            |map| -> Result<(), JetErr> {
+                com.push(MPMegaSlice::try_from(map, space)?);
+                Ok(())
+            },
+        )?;
+        Ok(MPCompSlice { dep, com })
     }
 }
 
 impl MPMega {
     pub fn try_from(noun: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let noun_handle = noun.in_space(space);
-        let hoon_map = HoonMapIter::new(&noun_handle);
         let mut mega_map = ProofMap::<BPolyVec, Belt>::new();
-        for term_noun in hoon_map.into_iter() {
-            let (k, v): (BPolyVec, Belt) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (
-                    BPolyVec::try_from(term_cell.head().noun(), space).unwrap_or_else(|err| {
-                        panic!(
-                            "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                            file!(),
-                            line!(),
-                            option_env!("GIT_SHA")
-                        )
-                    }),
-                    Belt(term_cell.tail().as_atom()?.as_u64()?),
-                )
-            };
-            mega_map.insert(k, v);
-        }
+        for_each_zmap_entry_strict(
+            &noun_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k = BPolyVec::try_from(term_cell.head().noun(), space)?;
+                let v = term_cell
+                    .tail()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .atom()
+                    .as_belt(space)
+                    .map_err(|_| JetErr::Punt)?;
+                mega_map.insert(k, v);
+                Ok(())
+            },
+        )?;
 
         Ok(MPMega(mega_map))
     }
@@ -1123,19 +1136,26 @@ impl MPMega {
 
 impl MPComp {
     pub fn try_from(noun: Noun, space: &NounSpace) -> Result<Self, JetErr> {
-        let dep_list = HoonList::try_from(slot(noun, 2, space)?, space)?;
-        let com_list = HoonList::try_from(slot(noun, 3, space)?, space)?;
-
-        let mut dep = Vec::with_capacity(dep_list.count());
-        let mut com = Vec::with_capacity(com_list.count());
-
-        for dep_noun in dep_list {
-            dep.push(MPMega::try_from(dep_noun, space)?);
-        }
-
-        for com_noun in com_list {
-            com.push(MPMega::try_from(com_noun, space)?);
-        }
+        let mut dep = Vec::new();
+        for_each_proper_list_item(
+            slot(noun, 2, space)?,
+            space,
+            |_| JetErr::Punt,
+            |dep_noun| -> Result<(), JetErr> {
+                dep.push(MPMega::try_from(dep_noun, space)?);
+                Ok(())
+            },
+        )?;
+        let mut com = Vec::new();
+        for_each_proper_list_item(
+            slot(noun, 3, space)?,
+            space,
+            |_| JetErr::Punt,
+            |com_noun| -> Result<(), JetErr> {
+                com.push(MPMega::try_from(com_noun, space)?);
+                Ok(())
+            },
+        )?;
 
         Ok(MPComp { dep, com })
     }
@@ -1149,36 +1169,43 @@ impl NounDecode for CountMap {
 impl CountMap {
     pub fn try_from(noun: Noun, space: &NounSpace) -> Result<Self, JetErr> {
         let noun_handle = noun.in_space(space);
-        let counts = HoonMapIter::new(&noun_handle);
-
         let mut outer = ProofMap::<usize, Counts>::new();
 
-        for term_noun in counts.into_iter() {
-            let (k, v): (usize, Counts) = {
-                let term_cell = term_noun.as_cell().unwrap_or_else(|err| {
-                    panic!(
-                        "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                        file!(),
-                        line!(),
-                        option_env!("GIT_SHA")
-                    )
-                });
-                (term_cell.head().as_atom()?.as_u64()? as usize, {
-                    let tail = term_cell.tail().noun();
-                    Counts {
-                        boundary: slot(tail, 2, space)?.in_space(space).as_atom()?.as_u64()?
-                            as usize,
-                        row: slot(tail, 6, space)?.in_space(space).as_atom()?.as_u64()? as usize,
-                        transition: slot(tail, 14, space)?.in_space(space).as_atom()?.as_u64()?
-                            as usize,
-                        terminal: slot(tail, 30, space)?.in_space(space).as_atom()?.as_u64()?
-                            as usize,
-                        extra: slot(tail, 31, space)?.in_space(space).as_atom()?.as_u64()? as usize,
-                    }
-                })
-            };
-            outer.insert(k, v);
-        }
+        let slot_usize = |tail: Noun, axis: u64| -> Result<usize, JetErr> {
+            let val = slot(tail, axis, space)
+                .map_err(|_| JetErr::Punt)?
+                .in_space(space)
+                .as_atom()
+                .map_err(|_| JetErr::Punt)?
+                .as_u64()
+                .map_err(|_| JetErr::Punt)?;
+            usize::try_from(val).map_err(|_| JetErr::Punt)
+        };
+
+        for_each_zmap_entry_strict(
+            &noun_handle,
+            |_| JetErr::Punt,
+            |term_noun| -> Result<(), JetErr> {
+                let term_cell = term_noun.as_cell().map_err(|_| JetErr::Punt)?;
+                let k_u64 = term_cell
+                    .head()
+                    .as_atom()
+                    .map_err(|_| JetErr::Punt)?
+                    .as_u64()
+                    .map_err(|_| JetErr::Punt)?;
+                let k = usize::try_from(k_u64).map_err(|_| JetErr::Punt)?;
+                let tail = term_cell.tail().noun();
+                let v = Counts {
+                    boundary: slot_usize(tail, 2)?,
+                    row: slot_usize(tail, 6)?,
+                    transition: slot_usize(tail, 14)?,
+                    terminal: slot_usize(tail, 30)?,
+                    extra: slot_usize(tail, 31)?,
+                };
+                outer.insert(k, v);
+                Ok(())
+            },
+        )?;
         Ok(CountMap(outer))
     }
 }
@@ -1360,7 +1387,7 @@ fn ensure_based_slice(values: &[u64], field: &str) -> Result<(), NounDecodeError
 }
 
 fn ensure_based_bpoly(poly: &BPolyVec, field: &str) -> Result<(), NounDecodeError> {
-    if poly.0.iter().all(|b| based_check(b.0)) {
+    if poly.0.iter().all(|b| based_check(b.as_u64())) {
         Ok(())
     } else {
         Err(NounDecodeError::Custom(format!(
@@ -1370,7 +1397,11 @@ fn ensure_based_bpoly(poly: &BPolyVec, field: &str) -> Result<(), NounDecodeErro
 }
 
 fn ensure_based_fpoly(poly: &FPolyVec, field: &str) -> Result<(), NounDecodeError> {
-    if poly.0.iter().all(|f| f.0.iter().all(|b| based_check(b.0))) {
+    if poly
+        .0
+        .iter()
+        .all(|f| f.as_belts().iter().all(|b| based_check(b.as_u64())))
+    {
         Ok(())
     } else {
         Err(NounDecodeError::Custom(format!(

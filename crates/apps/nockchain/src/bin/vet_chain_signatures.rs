@@ -412,10 +412,10 @@ fn check_scalar(
     let mut scalar = UBig::from(0u32);
     let mut canonical = true;
     for (i, limb) in limbs.iter().enumerate() {
-        if UBig::from(limb.0) >= *two_32 {
+        if UBig::from(limb.as_u64()) >= *two_32 {
             canonical = false;
         }
-        scalar += UBig::from(limb.0) << (32 * i);
+        scalar += UBig::from(limb.as_u64()) << (32 * i);
     }
     // scalar range: 0 < scalar < g-order (matches Hoon +verify).
     if scalar <= *zero || scalar >= *g_order {
@@ -425,7 +425,7 @@ fn check_scalar(
             which,
             height,
             tx_id,
-            limbs.iter().map(|b| b.0).collect::<Vec<_>>()
+            limbs.iter().map(|b| b.as_u64()).collect::<Vec<_>>()
         );
     }
     // limb canonicality: every 32-bit limb < 2^32.
@@ -436,7 +436,7 @@ fn check_scalar(
             which,
             height,
             tx_id,
-            limbs.iter().map(|b| b.0).collect::<Vec<_>>()
+            limbs.iter().map(|b| b.as_u64()).collect::<Vec<_>>()
         );
     }
 }

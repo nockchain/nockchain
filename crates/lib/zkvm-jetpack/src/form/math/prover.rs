@@ -1,19 +1,19 @@
 use std::cmp;
 
-use nockvm::noun::NounSpace;
+use nockvm::jets::JetErr;
+use nockvm::noun::{Noun, NounSpace};
 
 use crate::form::felt::{fpow, Felt};
 use crate::form::fpoly::*;
-use crate::form::mary::{snag_as_bpoly, MarySlice};
+use crate::form::mary::BeltMarySlice;
 use crate::form::poly::*;
 use crate::form::proof::{ConstraintDataSlice, ConstraintsSlice, MPUltraSlice, ProofMap};
-use crate::form::structs::HoonList;
 
 #[allow(clippy::too_many_arguments)]
 pub fn compute_deep(
-    trace_polys: HoonList,
+    trace_polys: &[Noun],
     trace_openings: &[Felt],
-    composition_pieces: HoonList,
+    composition_pieces: &[Noun],
     composition_piece_openings: &[Felt],
     weights: &[Felt],
     omicrons: &[Felt],
@@ -22,7 +22,7 @@ pub fn compute_deep(
     space: &NounSpace,
 ) -> Result<Vec<Felt>, ComputeDeepError> {
     let mut composition_pieces_vec: Vec<&[Felt]> = Vec::new();
-    for (idx, x) in composition_pieces.into_iter().enumerate() {
+    for (idx, &x) in composition_pieces.iter().enumerate() {
         let slice = FPolySlice::try_from(x, space)
             .map_err(|_| ComputeDeepError::InvalidCompositionPiece { index: idx })?;
         composition_pieces_vec.push(slice.0);
@@ -32,15 +32,22 @@ pub fn compute_deep(
     let mut curr = 0;
 
     let mut fps: Vec<(Vec<Vec<Felt>>, &Felt)> = vec![];
-    for (idx, (trace_poly, omicron)) in trace_polys.into_iter().zip(omicrons.iter()).enumerate() {
-        let trace_poly = MarySlice::try_from(trace_poly, space)
+    for (idx, (&trace_poly, omicron)) in trace_polys.iter().zip(omicrons.iter()).enumerate() {
+        let trace_poly = BeltMarySlice::try_from(trace_poly, space)
             .map_err(|_| ComputeDeepError::InvalidTracePoly { index: idx })?;
 
         let mut fp_list =
-            vec![vec![Felt::zero(); trace_poly.step as usize]; trace_poly.len as usize];
+            vec![vec![Felt::zero(); trace_poly.step() as usize]; trace_poly.len() as usize];
 
-        for (j, item) in fp_list.iter_mut().enumerate().take(trace_poly.len as usize) {
-            bpoly_to_fpoly(snag_as_bpoly(trace_poly, j), item);
+        for (j, item) in fp_list
+            .iter_mut()
+            .enumerate()
+            .take(trace_poly.len() as usize)
+        {
+            let row = trace_poly
+                .row(j)
+                .ok_or(ComputeDeepError::InvalidTracePoly { index: idx })?;
+            bpoly_to_fpoly(row, item);
         }
 
         fps.push((fp_list, omicron));
@@ -260,23 +267,29 @@ pub(crate) fn degree_processing<'a>(
     is_extra: bool,
     constraint_map: &'a ConstraintsSlice,
 ) -> ProcessedDegrees<'a> {
+    try_degree_processing(heights, is_extra, constraint_map)
+        .expect("constraints and heights must be valid for degree_processing")
+}
+
+pub(crate) fn try_degree_processing<'a>(
+    heights: &[u64],
+    is_extra: bool,
+    constraint_map: &'a ConstraintsSlice,
+) -> Result<ProcessedDegrees<'a>, JetErr> {
     let mut max_degree = 0;
     let mut constraints_with_degrees = ProofMap::<usize, ConstraintsWDegree<'a>>::new();
     for (i, &height) in heights.iter().enumerate() {
-        let constraints = constraint_map
-            .0
-            .get(&i)
-            .expect("constraints should contain every table");
+        let constraints = constraint_map.0.get(&i).ok_or(JetErr::Punt)?;
 
         let boundary =
-            do_degree_processing(height, &constraints.boundary, ConstraintType::Boundary);
-        let row = do_degree_processing(height, &constraints.row, ConstraintType::Row);
+            do_degree_processing(height, &constraints.boundary, ConstraintType::Boundary)?;
+        let row = do_degree_processing(height, &constraints.row, ConstraintType::Row)?;
         let transition =
-            do_degree_processing(height, &constraints.transition, ConstraintType::Transition);
+            do_degree_processing(height, &constraints.transition, ConstraintType::Transition)?;
         let terminal =
-            do_degree_processing(height, &constraints.terminal, ConstraintType::Terminal);
+            do_degree_processing(height, &constraints.terminal, ConstraintType::Terminal)?;
         let extra = if is_extra {
-            do_degree_processing(height, &constraints.extra, ConstraintType::Row)
+            do_degree_processing(height, &constraints.extra, ConstraintType::Row)?
         } else {
             DegreeData {
                 max_degree: 0,
@@ -303,39 +316,43 @@ pub(crate) fn degree_processing<'a>(
         );
     }
 
-    let fri_degree_bound = 2_u64.pow((max_degree - 1).ilog2() + 1) - 1;
-    ProcessedDegrees {
+    if max_degree <= 1 {
+        return Err(JetErr::Punt);
+    }
+    let exp = (max_degree - 1)
+        .ilog2()
+        .checked_add(1)
+        .ok_or(JetErr::Punt)?;
+    let fri_degree_bound = 2_u64
+        .checked_pow(exp)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or(JetErr::Punt)?;
+    Ok(ProcessedDegrees {
         fri_degree_bound,
         constraints: constraints_with_degrees,
-    }
+    })
 }
 
 fn do_degree_processing<'a>(
     height: u64,
     constraints: &'a [ConstraintDataSlice<'a>],
     typ: ConstraintType,
-) -> DegreeData<'a> {
+) -> Result<DegreeData<'a>, JetErr> {
     let mut max_degree = 0;
     let mut polys = Vec::<PolyWithDegreeFudges>::new();
     for constraint in constraints {
-        let degrees = constraint
-            .degs
-            .iter()
-            .map(|deg| compute_degree(&typ, height, *deg))
-            .collect::<Vec<_>>();
-        max_degree = cmp::max(
-            max_degree,
-            *degrees
-                .iter()
-                .max()
-                .expect("constraint should contain at least one degree"),
-        );
+        let mut degrees = Vec::with_capacity(constraint.degs.len());
+        for &deg in &constraint.degs {
+            degrees.push(compute_degree(&typ, height, deg)?);
+        }
+        let constraint_max = *degrees.iter().max().ok_or(JetErr::Punt)?;
+        max_degree = cmp::max(max_degree, constraint_max);
         polys.push(PolyWithDegreeFudges {
             degrees,
             poly: &constraint.constraint,
         });
     }
-    DegreeData { max_degree, polys }
+    Ok(DegreeData { max_degree, polys })
 }
 
 enum ConstraintType {
@@ -345,29 +362,29 @@ enum ConstraintType {
     Terminal,
 }
 
-fn compute_degree(typ: &ConstraintType, height: u64, deg: u64) -> u64 {
+fn compute_degree(typ: &ConstraintType, height: u64, deg: u64) -> Result<u64, JetErr> {
+    if height == 0 || deg == 0 {
+        return Err(JetErr::Punt);
+    }
     match typ {
-        ConstraintType::Boundary => {
+        ConstraintType::Boundary | ConstraintType::Terminal => {
             if height == 1 {
-                0
+                Ok(0)
             } else {
-                (deg * (height - 1)) - 1
+                deg.checked_mul(height - 1)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or(JetErr::Punt)
             }
         }
         ConstraintType::Row => {
             if height == 1 || deg == 1 {
-                0
+                Ok(0)
             } else {
-                (deg * (height - 1)) - height
+                deg.checked_mul(height - 1)
+                    .and_then(|v| v.checked_sub(height))
+                    .ok_or(JetErr::Punt)
             }
         }
-        ConstraintType::Transition => (deg - 1) * (height - 1),
-        ConstraintType::Terminal => {
-            if height == 1 {
-                0
-            } else {
-                (deg * (height - 1)) - 1
-            }
-        }
+        ConstraintType::Transition => (deg - 1).checked_mul(height - 1).ok_or(JetErr::Punt),
     }
 }

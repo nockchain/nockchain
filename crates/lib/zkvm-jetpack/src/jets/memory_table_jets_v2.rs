@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use nockvm::hamt::MutHamt;
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::slot;
 use nockvm::jets::JetErr;
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, T};
@@ -12,8 +12,9 @@ use tracing::debug;
 use crate::form::belt::*;
 use crate::form::felt::*;
 use crate::form::gen_trace::{build_tree_data, TreeData};
-use crate::form::handle::{finalize_mary, new_handle_mut_mary};
+use crate::form::handle::{finalize_mary, try_new_handle_mut_mary};
 use crate::form::mary::*;
+use crate::form::noun_ext::AtomMathExt;
 use crate::jets::table_utils::*;
 
 pub fn memory_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
@@ -29,14 +30,10 @@ pub fn memory_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun
     let chals: ExtChals = init_ext_chals(chals_rd1, &space)?;
 
     let table_noun = slot(table_mary, 3, &space)?;
-    let Ok(table) = MarySlice::try_from(table_noun, &space) else {
-        debug!("cannot convert mary arg to mary");
-        return Err(BAIL_FAIL);
+    let Ok(table) = BeltMarySlice::try_from(table_noun, &space) else {
+        debug!("cannot convert mary arg to BeltMarySlice");
+        return Err(JetErr::Punt);
     };
-
-    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
-        &mut context.stack, NUM_EXT_COLS as usize, table.len as usize,
-    );
 
     let build_and_bft = add_ions(
         &mut context.stack,
@@ -44,6 +41,16 @@ pub fn memory_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun
         &chals,
         &space,
     )?;
+    if build_and_bft.len() > table.len() as usize {
+        return Err(JetErr::Punt);
+    }
+
+    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = try_new_handle_mut_mary(
+        &mut context.stack,
+        NUM_EXT_COLS as usize,
+        table.len() as usize,
+    )
+    .map_err(|_| JetErr::Punt)?;
 
     build_and_bft.iter().enumerate().for_each(|(i, mb)| {
         let row_idx = Row(i);
@@ -118,12 +125,15 @@ pub fn memory_v2_extend_jet(context: &mut Context, subject: Noun) -> Result<Noun
 
     // padded columns are all 0 except for %inv which is -1
     let neg_one: Felt = fsub_(&Felt::zero(), &Felt::one());
-    for i in build_and_bft.len()..(table.len as usize) {
+    for i in build_and_bft.len()..(table.len() as usize) {
         write_pelt(&mut res_mary, &neg_one, &Row(i), &Col(ext_idx(INV_IDX)));
     }
 
     let res_cell = finalize_mary(
-        &mut context.stack, NUM_EXT_COLS as usize, table.len as usize, res,
+        &mut context.stack,
+        NUM_EXT_COLS as usize,
+        table.len() as usize,
+        res,
     );
     let header = header(context);
     Ok(T(&mut context.stack, &[header, res_cell]))
@@ -138,16 +148,8 @@ fn rna_bfta(tres: Vec<(Noun, bool)>, space: &NounSpace) -> Result<Vec<Noun>, Jet
 
     let mut res: Vec<Noun> = Vec::<Noun>::new();
 
-    while !queue.is_empty() {
-        let (noun, ax) = queue.pop_front().unwrap_or_else(|| {
-            panic!(
-                "Panicked at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
-        let cell = noun.in_space(space).as_cell()?;
+    while let Some((noun, ax)) = queue.pop_front() {
+        let cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
         let head = cell.head().noun();
         let tail = cell.tail().noun();
 
@@ -188,29 +190,15 @@ fn add_ions(
         let mut tail = cell.tail().noun();
 
         let left: Ion = if head.is_atom() {
-            atom_ion(head.as_atom()?, &chals.alf, space)?
+            atom_ion(head.as_atom().map_err(|_| JetErr::Punt)?, &chals.alf, space)?
         } else {
-            cache.lookup(stack, &mut head).unwrap_or_else(|| {
-                panic!(
-                    "Panicked at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            })
+            cache.lookup(stack, &mut head).ok_or(JetErr::Punt)?
         };
 
         let right: Ion = if tail.is_atom() {
-            atom_ion(tail.as_atom()?, &chals.alf, space)?
+            atom_ion(tail.as_atom().map_err(|_| JetErr::Punt)?, &chals.alf, space)?
         } else {
-            cache.lookup(stack, &mut tail).unwrap_or_else(|| {
-                panic!(
-                    "Panicked at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            })
+            cache.lookup(stack, &mut tail).ok_or(JetErr::Punt)?
         };
 
         let parent: Ion = cons_ion(&chals.alf, &left, &right);
@@ -240,10 +228,11 @@ fn cons_ion(alf: &Felt, left: &Ion, right: &Ion) -> Ion {
 }
 
 fn atom_ion(atom: Atom, alf: &Felt, space: &NounSpace) -> Result<Ion, JetErr> {
+    let belt = atom.as_belt(space).map_err(|_| JetErr::Punt)?;
     Ok(Ion {
         size: *alf,
         dyck: Felt::zero(),
-        leaf: Felt::lift(Belt(atom.in_space(space).as_u64()?)),
+        leaf: Felt::lift(belt),
     })
 }
 
@@ -267,14 +256,20 @@ pub fn memory_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Result
     let z2: Felt = fmul_(&chals.z, &chals.z);
 
     let table_noun = slot(table_mary, 3, &space)?;
-    let Ok(table) = MarySlice::try_from(table_noun, &space) else {
-        debug!("cannot convert mary arg to mary");
-        return Err(BAIL_FAIL);
+    let Ok(table) = BeltMarySlice::try_from(table_noun, &space) else {
+        debug!("cannot convert mary arg to BeltMarySlice");
+        return Err(JetErr::Punt);
     };
+    if table.len() < 2 || (table.step() as usize) < RC_LEAF_IDX + 3 {
+        return Err(JetErr::Punt);
+    }
 
-    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = new_handle_mut_mary(
-        &mut context.stack, NUM_MEGA_EXT_COLS as usize, table.len as usize,
-    );
+    let (res, mut res_mary): (IndirectAtom, MarySliceMut) = try_new_handle_mut_mary(
+        &mut context.stack,
+        NUM_MEGA_EXT_COLS as usize,
+        table.len() as usize,
+    )
+    .map_err(|_| JetErr::Punt)?;
 
     let first_row = get_row(&table, 0);
     let second_row = get_row(&table, 1);
@@ -354,8 +349,8 @@ pub fn memory_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Result
         )
     };
 
-    for i in 0..table.len {
-        let row: &[u64] = get_row(&table, i);
+    for i in 0..table.len() {
+        let row: &[Belt] = get_row(&table, i);
 
         let parent: Ion = Ion {
             size: grab_pelt(row, PARENT_SIZE_IDX),
@@ -526,7 +521,10 @@ pub fn memory_v2_mega_extend_jet(context: &mut Context, subject: Noun) -> Result
     }
 
     let res_cell = finalize_mary(
-        &mut context.stack, NUM_MEGA_EXT_COLS as usize, table.len as usize, res,
+        &mut context.stack,
+        NUM_MEGA_EXT_COLS as usize,
+        table.len() as usize,
+        res,
     );
     let header = header(context);
     Ok(T(&mut context.stack, &[header, res_cell]))
@@ -553,14 +551,14 @@ fn ld_add(chal: &Felt, old_val: &Felt, f: &Felt, n: Belt) -> Felt {
 }
 
 fn go_left(ax: &Belt) -> Belt {
-    *ax * Belt(2)
+    *ax * Belt::new_const(2)
 }
 
 fn go_right(ax: &Belt) -> Belt {
     if ax.is_zero() {
         Belt::zero()
     } else {
-        (*ax * Belt(2)) + Belt::one()
+        (*ax * Belt::new_const(2)) + Belt::one()
     }
 }
 

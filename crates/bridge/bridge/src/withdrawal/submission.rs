@@ -2003,40 +2003,72 @@ mod tests {
     fn sample_request() -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(0xaa),
-            recipient: Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
+            recipient: Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
             amount: 123_456,
             base_batch_end: 777,
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         }
     }
 
     fn sample_request_with_seed(seed: u8) -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(seed),
-            recipient: Tip5Hash([
-                Belt(100 + u64::from(seed)),
-                Belt(101 + u64::from(seed)),
-                Belt(102 + u64::from(seed)),
-                Belt(103 + u64::from(seed)),
-                Belt(104 + u64::from(seed)),
-            ]),
+            recipient: Tip5Hash::try_from_limbs(&[
+                100 + u64::from(seed),
+                101 + u64::from(seed),
+                102 + u64::from(seed),
+                103 + u64::from(seed),
+                104 + u64::from(seed),
+            ])
+            .expect("based"),
             amount: 123_456 + u64::from(seed),
             base_batch_end: 777 + u64::from(seed),
-            as_of: Tip5Hash([
-                Belt(10 + u64::from(seed)),
-                Belt(20 + u64::from(seed)),
-                Belt(30 + u64::from(seed)),
-                Belt(40 + u64::from(seed)),
-                Belt(50 + u64::from(seed)),
-            ]),
+            as_of: Tip5Hash::try_from_limbs(&[
+                10 + u64::from(seed),
+                20 + u64::from(seed),
+                30 + u64::from(seed),
+                40 + u64::from(seed),
+                50 + u64::from(seed),
+            ])
+            .expect("based"),
         }
     }
 
     fn sample_node_pkhs() -> Vec<Tip5Hash> {
         vec![
-            Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
-            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+            Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(12),
+                Belt::new_const(13),
+                Belt::new_const(14),
+                Belt::new_const(15),
+            ]),
+            Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25),
+            ]),
         ]
     }
 
@@ -2067,7 +2099,13 @@ mod tests {
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 42 + epoch,
-                block_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -2077,8 +2115,20 @@ mod tests {
     fn append_cloned_input(transaction: &mut nockchain_types::v1::Transaction) -> Name {
         let nockchain_types::v1::Transaction::V1(transaction_v1) = transaction;
         let second_name = Name::new(
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
-            Tip5Hash([Belt(911), Belt(912), Belt(913), Belt(914), Belt(915)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
+            Tip5Hash([
+                Belt::new_const(911),
+                Belt::new_const(912),
+                Belt::new_const(913),
+                Belt::new_const(914),
+                Belt::new_const(915),
+            ]),
         );
         let (_, first_spend) = transaction_v1
             .spends
@@ -2156,11 +2206,41 @@ mod tests {
 
     fn sample_multisig_signer_pkhs() -> Vec<Tip5Hash> {
         vec![
-            Tip5Hash([Belt(301), Belt(302), Belt(303), Belt(304), Belt(305)]),
-            Tip5Hash([Belt(311), Belt(312), Belt(313), Belt(314), Belt(315)]),
-            Tip5Hash([Belt(321), Belt(322), Belt(323), Belt(324), Belt(325)]),
-            Tip5Hash([Belt(331), Belt(332), Belt(333), Belt(334), Belt(335)]),
-            Tip5Hash([Belt(341), Belt(342), Belt(343), Belt(344), Belt(345)]),
+            Tip5Hash([
+                Belt::new_const(301),
+                Belt::new_const(302),
+                Belt::new_const(303),
+                Belt::new_const(304),
+                Belt::new_const(305),
+            ]),
+            Tip5Hash([
+                Belt::new_const(311),
+                Belt::new_const(312),
+                Belt::new_const(313),
+                Belt::new_const(314),
+                Belt::new_const(315),
+            ]),
+            Tip5Hash([
+                Belt::new_const(321),
+                Belt::new_const(322),
+                Belt::new_const(323),
+                Belt::new_const(324),
+                Belt::new_const(325),
+            ]),
+            Tip5Hash([
+                Belt::new_const(331),
+                Belt::new_const(332),
+                Belt::new_const(333),
+                Belt::new_const(334),
+                Belt::new_const(335),
+            ]),
+            Tip5Hash([
+                Belt::new_const(341),
+                Belt::new_const(342),
+                Belt::new_const(343),
+                Belt::new_const(344),
+                Belt::new_const(345),
+            ]),
         ]
     }
 
@@ -2235,7 +2315,13 @@ mod tests {
                 epoch,
                 snapshot: WithdrawalSnapshot {
                     height: 42 + epoch,
-                    block_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                    block_id: Tip5Hash([
+                        Belt::new_const(1),
+                        Belt::new_const(2),
+                        Belt::new_const(3),
+                        Belt::new_const(4),
+                        Belt::new_const(5),
+                    ]),
                 },
                 selected_inputs: transaction.normalized_input_names(),
                 transaction,
@@ -2289,13 +2375,14 @@ mod tests {
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 42 + epoch,
-                block_id: Tip5Hash([
-                    Belt(seed + 1),
-                    Belt(seed + 2),
-                    Belt(seed + 3),
-                    Belt(seed + 4),
-                    Belt(seed + 5),
-                ]),
+                block_id: Tip5Hash::try_from_limbs(&[
+                    seed + 1,
+                    seed + 2,
+                    seed + 3,
+                    seed + 4,
+                    seed + 5,
+                ])
+                .expect("based"),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -2314,13 +2401,14 @@ mod tests {
     fn sample_included_block(height: u64) -> WithdrawalIncludedBlock {
         WithdrawalIncludedBlock {
             height,
-            block_id: Tip5Hash([
-                Belt(height + 1),
-                Belt(height + 2),
-                Belt(height + 3),
-                Belt(height + 4),
-                Belt(height + 5),
-            ]),
+            block_id: Tip5Hash::try_from_limbs(&[
+                height + 1,
+                height + 2,
+                height + 3,
+                height + 4,
+                height + 5,
+            ])
+            .expect("based"),
         }
     }
 
@@ -2370,7 +2458,13 @@ mod tests {
                 .record_tx_confirmed_by_id(
                     &proposal.id,
                     7_777,
-                    Tip5Hash([Belt(771), Belt(772), Belt(773), Belt(774), Belt(775)]),
+                    Tip5Hash([
+                        Belt::new_const(771),
+                        Belt::new_const(772),
+                        Belt::new_const(773),
+                        Belt::new_const(774),
+                        Belt::new_const(775)
+                    ]),
                 )
                 .await
                 .expect("record confirmed by id"),
@@ -2943,7 +3037,13 @@ mod tests {
             registry.as_ref(),
             &proposal.id,
             999,
-            Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]),
+            Tip5Hash([
+                Belt::new_const(901),
+                Belt::new_const(902),
+                Belt::new_const(903),
+                Belt::new_const(904),
+                Belt::new_const(905),
+            ]),
         )
         .await
         .expect("observe confirmed");
@@ -2999,7 +3099,7 @@ mod tests {
         let computed_id = raw_tx.compute_id().expect("raw tx id should compute");
 
         assert_eq!(raw_tx.id, computed_id);
-        raw_tx.id = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        raw_tx.id = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         assert_ne!(raw_tx.id, computed_id);
         assert_eq!(
             withdrawal_raw_tx::raw_tx_id_base58(&raw_tx),

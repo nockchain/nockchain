@@ -326,10 +326,14 @@
       (time-in-secs:page:t (sub now update-candidate-interval:t))
     ::  has not reached interval (default ~m2), so leave timestamp alone
     [%.n m]
+  =/  min-ts=@
+    (~(gut h-by min-timestamps.c) ~(parent get:page:t candidate-block.m) 0)
+  =/  clamped-ts=@
+    (max (time-in-secs:page:t now) min-ts)
   =.  candidate-block.m
     ?^  -.candidate-block.m
-      candidate-block.m(timestamp (time-in-secs:page:t now))
-    candidate-block.m(timestamp (time-in-secs:page:t now))
+      candidate-block.m(timestamp clamped-ts)
+    candidate-block.m(timestamp clamped-ts)
   =/  log-message
     %^  cat  3
       'update-candidate-block: Candidate block timestamp updated: '
@@ -434,8 +438,12 @@
   ::  5. Full accumulator validation and exact post-commit size guard
   =/  old-mining-state  m
   =.  height.candidate-acc.m  cand-height
-  =/  new-acc=(reason:dk tx-acc:t)
-    (process:tx-acc:t candidate-acc.m raw)
+  =/  proc-res=(unit (reason:dk tx-acc:t))
+    (mole |.((process:tx-acc:t candidate-acc.m raw)))
+  ?~  proc-res
+    ~>  %slog.[3 log-message-cannot-add]
+    old-mining-state
+  =/  new-acc=(reason:dk tx-acc:t)  u.proc-res
   ?.  ?=(%.y -.new-acc)
     ~>  %slog.[3 log-message-cannot-add]
     old-mining-state
@@ -540,15 +548,21 @@
       (~(compute-target-zk-asert dcon c d blockchain-constants) candidate-height u.heaviest-block.c)
     (~(got h-by targets.c) u.heaviest-block.c)
   =.  candidate-block.m
-    ?^  -.parent
-      ::  v0 parent -
-      ::    if candidate height is less than cutoff, use v0 new-candidate with v0 shares
-      ::    otherwise use v1 new-candidate with v1 shares
-      ?:  (lth +(height.parent) v1-phase.blockchain-constants)
-        (new-candidate:v0:page:t parent now candidate-target v0-shares.m)
+    =/  base-candidate=page:t
+      ?^  -.parent
+        ::  v0 parent -
+        ::    if candidate height is less than cutoff, use v0 new-candidate with v0 shares
+        ::    otherwise use v1 new-candidate with v1 shares
+        ?:  (lth +(height.parent) v1-phase.blockchain-constants)
+          (new-candidate:v0:page:t parent now candidate-target v0-shares.m)
+        (new-candidate:page:t parent now candidate-target shares.m phase.zk-asert.blockchain-constants)
+      ::  v1 parent - use v1 new-candidate with v1 shares
       (new-candidate:page:t parent now candidate-target shares.m phase.zk-asert.blockchain-constants)
-    ::  v1 parent - use v1 new-candidate with v1 shares
-    (new-candidate:page:t parent now candidate-target shares.m phase.zk-asert.blockchain-constants)
+    =/  min-ts=@  (~(gut h-by min-timestamps.c) u.heaviest-block.c 0)
+    =/  clamped-ts=@  (max ~(timestamp get:page:t base-candidate) min-ts)
+    ?^  -.base-candidate
+      base-candidate(timestamp clamped-ts)
+    base-candidate(timestamp clamped-ts)
   =.  candidate-acc.m
     %+  new:tx-acc:t
       (~(get h-by balance.c) u.heaviest-block.c)

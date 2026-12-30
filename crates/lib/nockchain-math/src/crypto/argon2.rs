@@ -35,24 +35,19 @@ impl Nounable for Byts {
         let size = noun.in_space(space).slot(2)?;
         let dat = noun.in_space(space).slot(3)?.as_atom()?;
 
-        let wid = size.as_atom()?.as_u64()? as usize;
-        let mut res = vec![0; wid];
-
+        let wid = usize::try_from(size.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
         let bytes_be = dat.to_be_bytes();
-
-        // Iterate over the bytes in reverse order
-        // Start copying at the first non zero value encountered
-        let mut start_copying = false;
-        let mut copy_index = 0;
-        for byte in bytes_be.iter() {
-            if *byte != 0 {
-                start_copying = true;
-            }
-            if start_copying {
-                res[copy_index] = *byte;
-                copy_index += 1;
-            }
+        let first_nonzero = bytes_be.iter().position(|&b| b != 0);
+        let sig = first_nonzero.map_or(&bytes_be[..0], |i| &bytes_be[i..]);
+        if sig.len() > wid {
+            return Err(nockvm::noun::Error::NotRepresentable.into());
         }
+        let mut res = Vec::new();
+        res.try_reserve_exact(wid)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
+        res.resize(wid, 0);
+        res[..sig.len()].copy_from_slice(sig);
         Ok(Byts(res))
     }
 }
@@ -114,38 +109,30 @@ impl Nounable for Argon2Args {
         params: &Noun,
         space: &NounSpace,
     ) -> NounableResult<Self::Target> {
-        let out = params.in_space(space).slot(2)?.as_atom()?.as_u64()? as usize;
+        let out = usize::try_from(params.in_space(space).slot(2)?.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
         let typ = params
             .in_space(space)
             .slot(6)?
             .as_atom()?
             .into_string()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            });
-        let version = params.in_space(space).slot(14)?.as_atom()?.as_u64()? as u8;
-        let threads = params.in_space(space).slot(30)?.as_atom()?.as_u64()? as u32;
-        let mem_cost = params.in_space(space).slot(62)?.as_atom()?.as_u64()? as u32;
-        let time_cost = params.in_space(space).slot(126)?.as_atom()?.as_u64()? as u32;
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
+        let version = u8::try_from(params.in_space(space).slot(14)?.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
+        let threads = u32::try_from(params.in_space(space).slot(30)?.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
+        let mem_cost = u32::try_from(params.in_space(space).slot(62)?.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
+        let time_cost = u32::try_from(params.in_space(space).slot(126)?.as_atom()?.as_u64()?)
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
         let secret_noun = params.in_space(space).slot(254)?.noun();
         let extra_noun = params.in_space(space).slot(255)?.noun();
         let secret = Byts::from_noun(stack, &secret_noun, space)?;
         let extra = Byts::from_noun(stack, &extra_noun, space)?;
 
         // prepare parameters
-        let data = AssociatedData::new(&extra.0).unwrap_or_else(|err| {
-            panic!(
-                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
+        let data =
+            AssociatedData::new(&extra.0).map_err(|_| nockvm::noun::Error::NotRepresentable)?;
 
         // translate threads, mem_cost, time_cost, and extra into Argon2 params
         let params = argon2::ParamsBuilder::new()
@@ -154,14 +141,7 @@ impl Nounable for Argon2Args {
             .t_cost(time_cost)
             .data(data)
             .build()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                    file!(),
-                    line!(),
-                    option_env!("GIT_SHA")
-                )
-            });
+            .map_err(|_| nockvm::noun::Error::NotRepresentable)?;
 
         let algorithm = match typ.as_str() {
             "d" => argon2::Algorithm::Argon2d,
@@ -200,15 +180,6 @@ pub fn argon2_hook(
     let version = args.version;
     let params = args.params;
 
-    let ctx = Argon2::new_with_secret(&secret, algorithm, version, params.clone()).unwrap_or_else(
-        |err| {
-            panic!(
-                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        },
-    );
+    let ctx = Argon2::new_with_secret(&secret, algorithm, version, params)?;
     ctx.hash_password_into(password, salt, res)
 }

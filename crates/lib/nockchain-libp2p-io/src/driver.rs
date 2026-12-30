@@ -45,7 +45,8 @@ use crate::messages::{
 };
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{
-    BlockProgress, OutboundRequestContext, P2PState, RangeCapability, RequestEndpoint,
+    BlockProgress, InboundCodecFailureAction, OutboundRequestContext, P2PState, RangeCapability,
+    RequestEndpoint,
 };
 use crate::p2p_util::{
     canonical_ip, log_fail2ban_ipv4, log_fail2ban_ipv6, multiaddr_without_p2p, quic_socket_addr,
@@ -905,7 +906,23 @@ pub fn make_libp2p_driver(
         Box::pin(async move {
             let libp2p_config = LibP2PConfig::from_env()?;
             debug!("Libp2p config: {:?}", libp2p_config);
-            let peer_exclusion_config = libp2p_config.peer_exclusion_config()?;
+            let mut peer_exclusion_config = libp2p_config.peer_exclusion_config()?;
+            let mut configured_peer_ids: std::collections::HashSet<PeerId> =
+                std::collections::HashSet::new();
+            for addr in initial_peers
+                .iter()
+                .chain(backbone_peers.iter())
+                .chain(force_peers.iter())
+            {
+                if let Some(ip) = addr.canonical_ip_addr() {
+                    peer_exclusion_config.allow_ips.insert(ip);
+                }
+                for proto in addr.iter() {
+                    if let Protocol::P2p(peer_id) = proto {
+                        configured_peer_ids.insert(peer_id);
+                    }
+                }
+            }
             let peer_exclusions = PeerExclusions::new(peer_exclusion_config);
             let kademlia_bootstrap_interval = libp2p_config.kademlia_bootstrap_interval();
             let force_peer_dial_interval = libp2p_config.force_peer_dial_interval();
@@ -926,7 +943,9 @@ pub fn make_libp2p_driver(
                 gen2_item_max_bytes: libp2p_config.gen2_item_max_bytes(),
                 gen2_block_batch_max_response_bytes: libp2p_config
                     .gen2_block_batch_max_response_bytes(),
-                gen2_max_inflight_per_peer: libp2p_config.gen2_max_inflight_per_peer(),
+                gen2_max_inflight_per_peer: libp2p_config
+                    .gen2_max_inflight_per_peer()
+                    .min((libp2p_config.request_response_max_concurrent_streams() / 2).max(1)),
             };
             let peer_status_interval = libp2p_config.peer_status_interval_secs();
             let seen_tx_clear_interval = libp2p_config.seen_tx_clear_interval();
@@ -1222,14 +1241,30 @@ pub fn make_libp2p_driver(
                             },
                             SwarmEvent::ConnectionEstablished { connection_id, peer_id, endpoint, .. } => {
                                 swarm.behaviour_mut().recovery.finish(connection_id);
-                                let bucket_count = {
+                                let (is_configured, bucket_count) = {
                                     let mut state_guard = driver_state.lock().await;
                                     state_guard.track_connection(connection_id, peer_id, endpoint.get_remote_address(), endpoint.clone());
                                     initial_peer_redial.observe_path(
                                         &swarm, &state_guard, &initial_peers, &backbone_peers,
                                     );
-                                    state_guard.ip_bucket_connection_count(connection_id)
+                                    let conn_ip = endpoint.get_remote_address().canonical_ip_addr();
+                                    let configured = configured_peer_ids.contains(&peer_id)
+                                        || conn_ip
+                                            .is_some_and(|ip| peer_exclusions.is_ip_allowlisted(&ip))
+                                        || state_guard.is_configured_peer_connection(
+                                            connection_id,
+                                            peer_id,
+                                            &initial_peers,
+                                            &backbone_peers,
+                                            &force_peers,
+                                        );
+                                    (configured, state_guard.ip_bucket_connection_count(connection_id))
                                 };
+                                if is_configured {
+                                    if let Some(ip) = endpoint.get_remote_address().canonical_ip_addr() {
+                                        peer_exclusions.allow_ip(ip);
+                                    }
+                                }
                                 if let Some((bucket, count)) = bucket_count {
                                     if req_res_limits.ip_bucket_connection_limit != 0
                                         && count > req_res_limits.ip_bucket_connection_limit
@@ -1252,14 +1287,30 @@ pub fn make_libp2p_driver(
                             SwarmEvent::Behaviour(NockchainEvent::ConnectionAddressChanged {
                                 peer_id, connection_id, address: new,
                             }) => {
-                                let bucket_count = {
+                                let (is_configured, bucket_count) = {
                                     let mut state = driver_state.lock().await;
                                     state.update_connection_address(connection_id, &new);
                                     initial_peer_redial.observe_path(
                                         &swarm, &state, &initial_peers, &backbone_peers,
                                     );
-                                    state.ip_bucket_connection_count(connection_id)
+                                    let conn_ip = new.canonical_ip_addr();
+                                    let configured = configured_peer_ids.contains(&peer_id)
+                                        || conn_ip
+                                            .is_some_and(|ip| peer_exclusions.is_ip_allowlisted(&ip))
+                                        || state.is_configured_peer_connection(
+                                            connection_id,
+                                            peer_id,
+                                            &initial_peers,
+                                            &backbone_peers,
+                                            &force_peers,
+                                        );
+                                    (configured, state.ip_bucket_connection_count(connection_id))
                                 };
+                                if is_configured {
+                                    if let Some(ip) = new.canonical_ip_addr() {
+                                        peer_exclusions.allow_ip(ip);
+                                    }
+                                }
                                 if let Some((bucket, count)) = bucket_count {
                                     if req_res_limits.ip_bucket_connection_limit != 0
                                         && count > req_res_limits.ip_bucket_connection_limit {
@@ -1402,6 +1453,23 @@ pub fn make_libp2p_driver(
                             }
                             SwarmEvent::Behaviour(NockchainEvent::RequestResponse(InboundFailure { peer, error, .. })) => {
                                 log_inbound_failure(peer, error, metrics.clone());
+                            }
+                            SwarmEvent::Behaviour(NockchainEvent::InboundCodecFailure(failure)) => {
+                                let mut swarm_actions =
+                                    SwarmActionDispatcher::Buffered(&mut actions.network);
+                                handle_inbound_codec_failure_with_dispatcher(
+                                    &mut swarm,
+                                    &mut swarm_actions,
+                                    &driver_state,
+                                    &metrics,
+                                    &peer_exclusions,
+                                    &configured_peer_ids,
+                                    &initial_peers,
+                                    &backbone_peers,
+                                    &force_peers,
+                                    failure,
+                                )
+                                .await;
                             }
                             SwarmEvent::Behaviour(NockchainEvent::Ping(event)) => {
                                 handle_ping_event(
@@ -1856,6 +1924,78 @@ pub(super) async fn record_local_peer_abuse(
         severity, block_peer,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inbound_codec_failure_with_dispatcher(
+    swarm: &mut Swarm<NockchainBehaviour>,
+    swarm_actions: &mut SwarmActionDispatcher<'_>,
+    driver_state: &Arc<Mutex<P2PState>>,
+    metrics: &Arc<NockchainP2PMetrics>,
+    peer_exclusions: &PeerExclusions,
+    configured_peer_ids: &std::collections::HashSet<PeerId>,
+    initial_peers: &[Multiaddr],
+    backbone_peers: &[Multiaddr],
+    force_peers: &[Multiaddr],
+    failure: crate::behaviour::codec::InboundReadFailure,
+) {
+    let peer = failure.peer;
+    let connection_id = failure.connection_id;
+    debug!(
+        peer = %peer,
+        connection_id = ?connection_id,
+        kind = ?failure.kind,
+        reason = failure.reason,
+        "Inbound request codec read failure attributed to peer"
+    );
+    metrics.requests_dropped.increment();
+    let (action, is_configured_peer) = {
+        let mut state = driver_state.lock().await;
+        let conn_ip = state
+            .connection_or_recent_address(connection_id)
+            .and_then(|addr| addr.canonical_ip_addr());
+        let is_configured = configured_peer_ids.contains(&peer)
+            || conn_ip.is_some_and(|ip| peer_exclusions.is_ip_allowlisted(&ip))
+            || state.is_configured_peer_connection(
+                connection_id, peer, initial_peers, backbone_peers, force_peers,
+            );
+        let action = state.record_inbound_codec_failure(peer, connection_id, failure.kind);
+        (action, is_configured)
+    };
+    let (severity, close_conn, block_peer) = match action {
+        InboundCodecFailureAction::WeakAbuseOnly => (LocalPeerAbuseSeverity::Weak, false, false),
+        InboundCodecFailureAction::CloseAndStrongAbuse => {
+            (LocalPeerAbuseSeverity::Strong, true, false)
+        }
+        InboundCodecFailureAction::CloseStrongAbuseAndBlockPeer => {
+            (LocalPeerAbuseSeverity::Strong, true, !is_configured_peer)
+        }
+    };
+    if close_conn {
+        warn!(
+            peer = %peer,
+            connection_id = ?connection_id,
+            kind = ?failure.kind,
+            block_peer,
+            "Closing connection after repeated inbound codec read failures"
+        );
+        swarm.close_connection(connection_id);
+    }
+    if let Err(err) = record_local_peer_abuse_with_dispatcher(
+        swarm_actions,
+        driver_state,
+        metrics,
+        peer_exclusions,
+        peer,
+        LocalPeerAbuseAddress::Connection(connection_id),
+        LocalPeerAbuseKind::InboundAdmissionRejected,
+        severity,
+        block_peer,
+    )
+    .await
+    {
+        warn!(peer = %peer, error = ?err, "failed to record inbound codec abuse");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3155,7 +3295,10 @@ async fn record_exclusion_outcome(
     if let Some(ip) = outcome.ip_exclusion {
         log_ip_exclusion(&ip, related_peers);
         metrics.ip_exclusions_created.increment();
-        if ip.fail2ban {
+        if ip.fail2ban
+            && actions::is_fail2ban_safe_ip(ip.ip)
+            && !peer_exclusions.is_ip_allowlisted(&ip.ip)
+        {
             let log_peer = related_peers
                 .first()
                 .copied()
@@ -3475,6 +3618,11 @@ fn dial_more_peers(
     }
 }
 
+/// Per-connection QUIC concurrent stream ceiling. Kept strictly above
+/// `request_response_max_concurrent_streams()` (64) so request-response traffic
+/// cannot starve control protocols (`ping`, `identify`, `kad`).
+pub(crate) const QUIC_MAX_CONCURRENT_STREAM_LIMIT: u32 = 96;
+
 /// # Create a swarm and set it to listen
 ///
 /// This function initializes a libp2p swarm with the provided keypair and binding addresses.
@@ -3518,6 +3666,7 @@ pub(crate) fn start_swarm(
             cfg.max_idle_timeout = max_idle_timeout_millisecs;
             cfg.keep_alive_interval = keep_alive_interval;
             cfg.handshake_timeout = handshake_timeout;
+            cfg.max_concurrent_stream_limit = QUIC_MAX_CONCURRENT_STREAM_LIMIT;
             let numeric =
                 libp2p::quic::tokio::Transport::new(cfg).map(|(peer, connection), endpoint| {
                     (
@@ -3563,10 +3712,37 @@ fn identify_received(
         Instant::now(),
     );
     update.apply(swarm);
+    let verified_connection_ip = swarm
+        .behaviour()
+        .recovery
+        .connection_endpoint(&peer_id, connection_id)
+        .map(|endpoint| canonical_ip(endpoint.ip()));
     let kad = &mut swarm.behaviour_mut().kad;
     trace!("identify received for peer {}", peer_id);
     for addr in info.listen_addrs {
-        if let Some(Protocol::Dnsaddr(_)) = addr.iter().next() {
+        let Some(conn_ip) = verified_connection_ip else {
+            trace!("Skipping unverified identify address {addr} for peer {peer_id}: no active transport endpoint");
+            metrics.identify_addresses_skipped_for_exclusion.increment();
+            continue;
+        };
+        let Some(endpoint) = quic_socket_addr(&addr) else {
+            trace!("Skipping non-QUIC identify address {addr} for peer {peer_id}");
+            metrics.identify_addresses_skipped_for_exclusion.increment();
+            continue;
+        };
+        let advertised_ip = canonical_ip(endpoint.ip());
+        let is_invalid_ip = match advertised_ip {
+            IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+        };
+        let mismatched_p2p = addr
+            .iter()
+            .any(|proto| matches!(proto, Protocol::P2p(p) if p != peer_id));
+        if is_invalid_ip || mismatched_p2p || advertised_ip != conn_ip {
+            trace!(
+                "Skipping unverified identify address {addr} for peer {peer_id} (observed transport IP {conn_ip})"
+            );
+            metrics.identify_addresses_skipped_for_exclusion.increment();
             continue;
         }
         if peer_exclusions.is_address_excluded(&addr, Some(peer_id)) {

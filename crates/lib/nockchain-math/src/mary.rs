@@ -1,7 +1,7 @@
 use nockvm::noun::{IndirectAtom, Noun, NounAllocator, NounSpace};
 use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 
-use crate::belt::Belt;
+use crate::belt::{all_based, Belt};
 use crate::felt::Felt;
 use crate::handle::{finalize_mary, new_handle_mut_mary};
 
@@ -30,6 +30,86 @@ pub struct Table<'a> {
     pub mary: MarySlice<'a>,
 }
 
+/// Base-field-validated view over a [`MarySlice`]. Constructed only after
+/// verifying every word in `dat` satisfies `< PRIME`.
+#[derive(Clone, Copy, Debug)]
+pub struct BeltMarySlice<'a>(MarySlice<'a>);
+
+impl<'a> BeltMarySlice<'a> {
+    #[inline]
+    #[allow(clippy::result_unit_err)]
+    pub fn try_from_mary(mary: MarySlice<'a>) -> Result<Self, ()> {
+        let Some(expected_words) = (mary.step as usize).checked_mul(mary.len as usize) else {
+            return Err(());
+        };
+        if mary.dat.len() != expected_words || !all_based(mary.dat) {
+            return Err(());
+        }
+        Ok(Self(mary))
+    }
+
+    #[inline(always)]
+    pub const fn step(&self) -> u32 {
+        self.0.step
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> u32 {
+        self.0.len
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    #[inline(always)]
+    pub const fn as_mary(&self) -> MarySlice<'a> {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn as_u64s(&self) -> &'a [u64] {
+        self.0.dat
+    }
+
+    #[inline(always)]
+    pub fn as_belts(&self) -> &'a [Belt] {
+        to_belts(self.0.dat)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::result_unit_err)]
+    pub fn as_felts(&self) -> Result<&'a [Felt], ()> {
+        if self.0.step != 3 {
+            return Err(());
+        }
+        Ok(to_felts(self.0.dat))
+    }
+
+    #[inline(always)]
+    pub fn row(&self, i: usize) -> Option<&'a [Belt]> {
+        if i >= self.0.len as usize {
+            return None;
+        }
+        Some(snag_as_bpoly(self.0, i))
+    }
+
+    #[inline(always)]
+    pub fn snag_as_bpoly(&self, i: usize) -> Option<&'a [Belt]> {
+        self.row(i)
+    }
+}
+
+impl<'a> TryFrom<BeltMarySlice<'a>> for &'a [Felt] {
+    type Error = ();
+
+    #[inline(always)]
+    fn try_from(m: BeltMarySlice<'a>) -> Result<Self, Self::Error> {
+        m.as_felts()
+    }
+}
+
 impl Mary {
     pub fn as_slice(&self) -> MarySlice<'_> {
         MarySlice {
@@ -52,7 +132,12 @@ impl TryFrom<MarySlice<'_>> for &[Felt] {
 
     #[inline(always)]
     fn try_from(m: MarySlice) -> std::result::Result<Self, Self::Error> {
-        assert_eq!(m.step, 3);
+        let Some(expected_words) = (m.len as usize).checked_mul(3) else {
+            return Err(());
+        };
+        if m.step != 3 || m.dat.len() != expected_words || !all_based(m.dat) {
+            return Err(());
+        }
 
         let dat_slice: &[Felt] =
             unsafe { std::slice::from_raw_parts(m.dat.as_ptr() as *const Felt, m.len as usize) };
@@ -65,11 +150,15 @@ impl TryFrom<MarySliceMut<'_>> for &[Felt] {
 
     #[inline(always)]
     fn try_from(m: MarySliceMut) -> std::result::Result<Self, Self::Error> {
-        assert_eq!(m.step, 3);
-
-        let dat_slice: &[Felt] = unsafe {
-            std::slice::from_raw_parts(<[u64]>::as_ptr(&m.dat[0..3]) as *const Felt, m.len as usize)
+        let Some(expected_words) = (m.len as usize).checked_mul(3) else {
+            return Err(());
         };
+        if m.step != 3 || m.dat.len() != expected_words || !all_based(m.dat) {
+            return Err(());
+        }
+
+        let dat_slice: &[Felt] =
+            unsafe { std::slice::from_raw_parts(m.dat.as_ptr() as *const Felt, m.len as usize) };
         Ok(dat_slice)
     }
 }
@@ -79,13 +168,15 @@ impl TryFrom<MarySliceMut<'_>> for &mut [Felt] {
 
     #[inline(always)]
     fn try_from(m: MarySliceMut) -> std::result::Result<Self, Self::Error> {
-        assert_eq!(m.step, 3);
+        let Some(expected_words) = (m.len as usize).checked_mul(3) else {
+            return Err(());
+        };
+        if m.step != 3 || m.dat.len() != expected_words || !all_based(m.dat) {
+            return Err(());
+        }
 
         let dat_slice: &mut [Felt] = unsafe {
-            std::slice::from_raw_parts_mut(
-                <[u64]>::as_mut_ptr(&mut m.dat[0..3]) as *mut Felt,
-                m.len as usize,
-            )
+            std::slice::from_raw_parts_mut(m.dat.as_mut_ptr() as *mut Felt, m.len as usize)
         };
         Ok(dat_slice)
     }
@@ -233,13 +324,14 @@ pub fn zing_vecs(a: Vec<Vec<Belt>>, res: MarySliceMut) {
 }
 
 #[inline(always)]
-pub fn snag_as_bpoly(a: MarySlice<'_>, i: usize) -> &[Belt] {
+pub(crate) fn snag_as_bpoly(a: MarySlice<'_>, i: usize) -> &[Belt] {
     let step = a.step as usize;
     to_belts(&a.dat[step * i..(step * (i + 1))])
 }
 
 #[inline(always)]
-pub fn to_belts(sli: &[u64]) -> &[Belt] {
+pub(crate) fn to_belts(sli: &[u64]) -> &[Belt] {
+    debug_assert!(all_based(sli));
     unsafe {
         let ptr = sli.as_ptr() as *const Belt;
         std::slice::from_raw_parts(ptr, sli.len())
@@ -247,7 +339,9 @@ pub fn to_belts(sli: &[u64]) -> &[Belt] {
 }
 
 #[inline(always)]
-pub fn to_belts_mut(sli: &mut [u64]) -> &mut [Belt] {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn to_belts_mut(sli: &mut [u64]) -> &mut [Belt] {
+    debug_assert!(all_based(sli));
     unsafe {
         let ptr = sli.as_mut_ptr() as *mut Belt;
         std::slice::from_raw_parts_mut(ptr, sli.len())
@@ -255,8 +349,9 @@ pub fn to_belts_mut(sli: &mut [u64]) -> &mut [Belt] {
 }
 
 #[inline(always)]
-pub fn to_felts(sli: &[u64]) -> &[Felt] {
+pub(crate) fn to_felts(sli: &[u64]) -> &[Felt] {
     assert!(sli.len().is_multiple_of(3));
+    debug_assert!(all_based(sli));
     unsafe {
         let ptr = sli.as_ptr() as *const Felt;
         std::slice::from_raw_parts(ptr, sli.len() / 3)
@@ -264,8 +359,10 @@ pub fn to_felts(sli: &[u64]) -> &[Felt] {
 }
 
 #[inline(always)]
-pub fn to_felts_mut(sli: &mut [u64]) -> &mut [Felt] {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn to_felts_mut(sli: &mut [u64]) -> &mut [Felt] {
     assert!(sli.len().is_multiple_of(3));
+    debug_assert!(all_based(sli));
     unsafe {
         let ptr = sli.as_mut_ptr() as *mut Felt;
         std::slice::from_raw_parts_mut(ptr, sli.len() / 3)
@@ -300,6 +397,7 @@ pub fn table_height(table: &Table) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::belt::PRIME;
 
     #[test]
     fn mary_transpose_alloc_matches_buffered_transpose() {
@@ -322,20 +420,83 @@ mod tests {
 
     #[test]
     fn mary_slice_conversion_helpers_preserve_layout() {
-        let belts = [Belt(1), Belt(2), Belt(3)];
+        let belts = [Belt::new_const(1), Belt::new_const(2), Belt::new_const(3)];
         assert_eq!(belts_to_u64s(&belts), &[1, 2, 3]);
         assert_eq!(to_belts(&[1, 2, 3]), belts);
 
         let mut belt_words = [4, 5];
-        to_belts_mut(&mut belt_words)[1] = Belt(9);
+        to_belts_mut(&mut belt_words)[1] = Belt::new_const(9);
         assert_eq!(belt_words, [4, 9]);
 
-        let felts = [Felt([Belt(10), Belt(11), Belt(12)])];
+        let felts = [Felt::new([Belt::new_const(10), Belt::new_const(11), Belt::new_const(12)])];
         assert_eq!(felt_to_u64s(&felts), &[10, 11, 12]);
         assert_eq!(to_felts(&[10, 11, 12]), felts);
 
         let mut felt_words = [1, 2, 3];
-        to_felts_mut(&mut felt_words)[0] = Felt([Belt(6), Belt(7), Belt(8)]);
+        to_felts_mut(&mut felt_words)[0] =
+            Felt::new([Belt::new_const(6), Belt::new_const(7), Belt::new_const(8)]);
         assert_eq!(felt_words, [6, 7, 8]);
+    }
+
+    #[test]
+    fn belt_mary_slice_checks_field_and_step_invariants() {
+        let empty = MarySlice {
+            step: 3,
+            len: 0,
+            dat: &[],
+        };
+        let empty_validated = BeltMarySlice::try_from_mary(empty).expect("empty mary is based");
+        assert!(empty_validated.is_empty());
+        assert!(empty_validated.as_belts().is_empty());
+        assert_eq!(empty_validated.as_felts().expect("step 3"), &[]);
+        assert!(empty_validated.row(0).is_none());
+
+        let step_two = MarySlice {
+            step: 2,
+            len: 1,
+            dat: &[1, PRIME - 1],
+        };
+        let validated_step_two = BeltMarySlice::try_from_mary(step_two).expect("based step 2");
+        assert!(validated_step_two.as_felts().is_err());
+        assert_eq!(
+            validated_step_two.row(0),
+            Some(&[Belt::new_const(1), Belt::new_const(PRIME - 1)][..])
+        );
+        assert!(validated_step_two.row(1).is_none());
+
+        for bad in [PRIME, PRIME + 1, u64::MAX] {
+            let bad_mary = MarySlice {
+                step: 3,
+                len: 1,
+                dat: &[1, bad, 3],
+            };
+            assert!(BeltMarySlice::try_from_mary(bad_mary).is_err());
+            assert!(<&[Felt]>::try_from(bad_mary).is_err());
+        }
+
+        // Reject mismatched dat.len() vs step * len before any slice cast.
+        let oob_mary = MarySlice {
+            step: 3,
+            len: 100,
+            dat: &[],
+        };
+        assert!(BeltMarySlice::try_from_mary(oob_mary).is_err());
+        assert!(<&[Felt]>::try_from(oob_mary).is_err());
+
+        let mut empty_buf = [];
+        let oob_mut = MarySliceMut {
+            step: 3,
+            len: 10,
+            dat: &mut empty_buf,
+        };
+        assert!(<&mut [Felt]>::try_from(oob_mut).is_err());
+
+        let mut short_buf = [1u64, 2];
+        let short_mut = MarySliceMut {
+            step: 3,
+            len: 1,
+            dat: &mut short_buf,
+        };
+        assert!(<&[Felt]>::try_from(short_mut).is_err());
     }
 }

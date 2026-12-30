@@ -189,7 +189,7 @@ pub fn v5_pow_digest(
     let mut rng = Tog { sponge };
     let mut product = belts(&mut rng, pow_len as u32)
         .into_iter()
-        .map(|belt| belt.0)
+        .map(|belt| belt.as_u64())
         .collect::<Vec<_>>();
     product.reverse();
 

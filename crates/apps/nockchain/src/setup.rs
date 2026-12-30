@@ -83,7 +83,16 @@ pub fn heard_fake_genesis_block(
     } else {
         Bytes::from(FAKENET_GENESIS_BLOCK)
     };
-    let block = poke_slab.cue_into(block_bytes)?;
+    const GENESIS_CUE_MAX_NODES: usize = 4_000_000;
+    const GENESIS_CUE_MAX_DEPTH: usize = 65_536;
+    const GENESIS_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
+    let mut remaining_nodes = GENESIS_CUE_MAX_NODES;
+    let block = poke_slab.cue_into_with_node_and_logical_budget(
+        block_bytes.as_ref(),
+        &mut remaining_nodes,
+        GENESIS_CUE_MAX_DEPTH,
+        GENESIS_CUE_MAX_LOGICAL_NODES,
+    )?;
     let poke_noun = T(&mut poke_slab, &[D(tas!(b"fact")), D(0), tag, block]);
     poke_slab.set_root(poke_noun);
     Ok(poke_slab)

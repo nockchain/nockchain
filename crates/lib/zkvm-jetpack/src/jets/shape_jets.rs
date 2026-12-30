@@ -1,5 +1,5 @@
 use nockvm::interpreter::Context;
-use nockvm::jets::util::{slot, BAIL_FAIL};
+use nockvm::jets::util::{slot, BAIL_EXIT};
 use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, Noun, D};
 
@@ -39,19 +39,19 @@ pub fn num_of_leaves_jet(context: &mut Context, subject: Noun) -> Result<Noun, J
     while let Some(curr) = next.pop() {
         let (head, tail) = (curr.head(), curr.tail());
         if head.is_atom() {
-            num_leaves = num_leaves.checked_add(1).ok_or(BAIL_FAIL)?;
+            num_leaves = num_leaves.checked_add(1).ok_or(BAIL_EXIT)?;
         } else {
             next.push(head.as_cell()?);
         }
 
         if tail.is_atom() {
-            num_leaves = num_leaves.checked_add(1).ok_or(BAIL_FAIL)?;
+            num_leaves = num_leaves.checked_add(1).ok_or(BAIL_EXIT)?;
         } else {
             next.push(tail.as_cell()?);
         }
 
         if num_leaves > MAX_LEAF_COUNT || next.len() > MAX_LEAF_COUNT as usize {
-            return Err(BAIL_FAIL);
+            return Err(BAIL_EXIT);
         }
     }
 

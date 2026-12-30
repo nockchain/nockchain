@@ -176,14 +176,14 @@ fn decode_notes_from_jam_v1() -> Result<(), Box<dyn std::error::Error>> {
     let complex_note = notes
         .iter()
         .find(|note| match note {
-            v1::Note::V1(n) => n.origin_page == BlockHeight(Belt(24)),
+            v1::Note::V1(n) => n.origin_page == BlockHeight(Belt::new_const(24)),
             _ => false,
         })
         .expect("V1 note fixture should include the complex note at origin page 24");
 
     match complex_note {
         v1::Note::V1(ref n) => {
-            assert_eq!(n.origin_page, BlockHeight(Belt(24)));
+            assert_eq!(n.origin_page, BlockHeight(Belt::new_const(24)));
             assert!(
                 n.note_data.iter().any(|entry| entry.key == "memo"),
                 "complex V1 note should include memo metadata"

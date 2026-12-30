@@ -1,5 +1,5 @@
 use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use nockapp::NounAllocator;
 use nockapp_grpc::pb::common::v2::RawTransaction as PbRawTransaction;
 use nockchain_types::tx_engine::common::{Hash, Version};
 use noun_serde::{NounDecode, NounEncode};
@@ -49,11 +49,18 @@ pub(crate) fn encode_raw_tx(raw_tx: &nockchain_types::v1::RawTx) -> Result<Vec<u
     Ok(slab.jam().to_vec())
 }
 
+const RAW_TX_CUE_MAX_NODES: usize = 1_000_000;
+const RAW_TX_CUE_MAX_DEPTH: usize = 65_536;
+const RAW_TX_CUE_MAX_LOGICAL_NODES: usize = 16_000_000;
+
 /// Decodes durable raw-transaction bytes back into a typed raw transaction.
 pub(crate) fn decode_raw_tx(bytes: Vec<u8>) -> Result<nockchain_types::v1::RawTx, BridgeError> {
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = RAW_TX_CUE_MAX_NODES;
     let noun = slab
-        .cue_into(Bytes::from(bytes))
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, RAW_TX_CUE_MAX_DEPTH, RAW_TX_CUE_MAX_LOGICAL_NODES,
+        )
         .map_err(|err| BridgeError::Runtime(format!("failed to cue raw tx bytes: {err}")))?;
     let space = slab.noun_space();
     nockchain_types::v1::RawTx::from_noun(&noun, &space)
@@ -83,7 +90,7 @@ impl TryFrom<&nockchain_types::v1::Transaction> for SubmittedRawTx {
             nockchain_types::v1::Transaction::V1(tx) => {
                 let version = Version::V1;
                 let spends = apply_witness_data_to_spends(&tx.spends, &tx.witness_data)?;
-                let id = Hash::from_limbs(&[0, 0, 0, 0, 0]);
+                let id = Hash([nockchain_math::belt::Belt::zero(); 5]);
                 let raw_tx = canonicalize_raw_tx_for_submission(nockchain_types::v1::RawTx {
                     version,
                     id,
@@ -192,7 +199,7 @@ mod tests {
     use super::*;
 
     fn sample_hash(seed: u64) -> Hash {
-        Hash::from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+        Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     #[test]

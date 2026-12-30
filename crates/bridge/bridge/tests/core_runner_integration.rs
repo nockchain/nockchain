@@ -42,9 +42,22 @@ fn sample_batch(start: u64, end: u64) -> BaseBlockBatch {
 
 fn sample_nock_block_event(height: u64) -> NockBlockEvent {
     let page = Page {
-        digest: NockHash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+        version: nockchain_types::tx_engine::common::PageVersion::V1,
+        digest: NockHash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]),
         pow: None,
-        parent: NockHash([Belt(6), Belt(7), Belt(8), Belt(9), Belt(10)]),
+        parent: NockHash([
+            Belt::new_const(6),
+            Belt::new_const(7),
+            Belt::new_const(8),
+            Belt::new_const(9),
+            Belt::new_const(10),
+        ]),
         tx_ids: vec![],
         coinbase: CoinbaseSplit::V0(vec![]),
         timestamp: 0,

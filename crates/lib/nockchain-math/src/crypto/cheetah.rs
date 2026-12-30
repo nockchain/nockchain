@@ -21,20 +21,20 @@ pub static P_BIG_3: Lazy<UBig> = Lazy::new(|| &*P_BIG_2 * &*P_BIG);
 
 pub const A_GEN: CheetahPoint = CheetahPoint {
     x: F6lt([
-        Belt(2754611494552410273),
-        Belt(8599518745794843693),
-        Belt(10526511002404673680),
-        Belt(4830863958577994148),
-        Belt(375185138577093320),
-        Belt(12938930721685970739),
+        Belt::new_const(2754611494552410273),
+        Belt::new_const(8599518745794843693),
+        Belt::new_const(10526511002404673680),
+        Belt::new_const(4830863958577994148),
+        Belt::new_const(375185138577093320),
+        Belt::new_const(12938930721685970739),
     ]),
     y: F6lt([
-        Belt(15384029202802550068),
-        Belt(2774812795997841935),
-        Belt(14375303400746062753),
-        Belt(10708493419890101954),
-        Belt(13187678623570541764),
-        Belt(9990732138772505951),
+        Belt::new_const(15384029202802550068),
+        Belt::new_const(2774812795997841935),
+        Belt::new_const(14375303400746062753),
+        Belt::new_const(10708493419890101954),
+        Belt::new_const(13187678623570541764),
+        Belt::new_const(9990732138772505951),
     ]),
     inf: false,
 };
@@ -82,7 +82,7 @@ impl CheetahPoint {
         let mut bytes = Vec::new();
         bytes.push(Self::FORMAT_PREFIX);
         for belt in self.y.0.iter().rev().chain(self.x.0.iter().rev()) {
-            bytes.extend_from_slice(&belt.0.to_be_bytes());
+            bytes.extend_from_slice(&belt.as_u64().to_be_bytes());
         }
         Ok(bs58::encode(bytes).into_string())
     }
@@ -113,10 +113,7 @@ impl CheetahPoint {
             .map(|a| {
                 let arr = <[u8; 8]>::try_from(a).map_err(|_| CheetahError::ArrayConversion)?;
                 let word = u64::from_be_bytes(arr);
-                if !based_check(word) {
-                    return Err(CheetahError::NotOnCurve);
-                }
-                Ok(Belt(word))
+                Belt::try_from(word).map_err(|_| CheetahError::NotOnCurve)
             })
             .collect::<Result<Vec<Belt>, CheetahError>>()?;
 
@@ -136,7 +133,8 @@ impl CheetahPoint {
     }
 
     pub fn is_based(&self) -> bool {
-        self.x.0.iter().all(|b| based_check(b.0)) && self.y.0.iter().all(|b| based_check(b.0))
+        self.x.0.iter().all(|b| based_check(b.as_u64()))
+            && self.y.0.iter().all(|b| based_check(b.as_u64()))
     }
 
     pub fn in_curve(&self) -> bool {
@@ -189,11 +187,11 @@ pub fn f6_mul(f: &F6lt, g: &F6lt) -> F6lt {
         foil[4] - (f0g0[4] + f1g1[4]),
     ];
     F6lt([
-        f0g0[0] + Belt(7) * (cross[3] + f1g1[0]),
-        f0g0[1] + Belt(7) * (cross[4] + f1g1[1]),
-        f0g0[2] + Belt(7) * f1g1[2],
-        f0g0[3] + cross[0] + Belt(7) * f1g1[3],
-        f0g0[4] + cross[1] + Belt(7) * f1g1[4],
+        f0g0[0] + Belt::new_const(7) * (cross[3] + f1g1[0]),
+        f0g0[1] + Belt::new_const(7) * (cross[4] + f1g1[1]),
+        f0g0[2] + Belt::new_const(7) * f1g1[2],
+        f0g0[3] + cross[0] + Belt::new_const(7) * f1g1[3],
+        f0g0[4] + cross[1] + Belt::new_const(7) * f1g1[4],
         cross[2],
     ])
 }
@@ -203,21 +201,29 @@ pub fn f6_inv(f: &F6lt) -> Result<F6lt, JetErr> {
     if f == &F6_ZERO {
         return Err(BAIL_EXIT);
     }
-    let mut res = [Belt(0); 6];
+    let mut res = [Belt::new_const(0); 6];
     // length of d is at most min(6, 7) + 1
-    let mut d = [Belt(0); 7];
+    let mut d = [Belt::new_const(0); 7];
     // length of u is at most deg(b) = 7
-    let mut u = [Belt(0); 7];
+    let mut u = [Belt::new_const(0); 7];
     // length of u is at most deg(a) = 6
-    let mut v = [Belt(0); 6];
+    let mut v = [Belt::new_const(0); 6];
     bpegcd(
         &f.0,
-        &[Belt(bneg(7)), Belt(0), Belt(0), Belt(0), Belt(0), Belt(0), Belt(1)],
+        &[
+            Belt::from_reduced(bneg(7)),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(1),
+        ],
         &mut d,
         &mut u,
         &mut v,
     );
-    if d[0].0 == 0 {
+    if d[0].is_zero() {
         return Err(BAIL_EXIT);
     }
     let inv = d[0].inv();
@@ -260,10 +266,10 @@ fn f6_sub(f1: &F6lt, f2: &F6lt) -> F6lt {
 #[inline(always)]
 pub fn ch_double_unsafe(x: &F6lt, y: &F6lt) -> Result<CheetahPoint, JetErr> {
     let slope = f6_div(
-        &f6_add(&f6_scal(Belt(3), &f6_square(x)), &F6_ONE),
-        &f6_scal(Belt(2), y),
+        &f6_add(&f6_scal(Belt::new_const(3), &f6_square(x)), &F6_ONE),
+        &f6_scal(Belt::new_const(2), y),
     )?;
-    let x_out = f6_sub(&f6_square(&slope), &f6_scal(Belt(2), x));
+    let x_out = f6_sub(&f6_square(&slope), &f6_scal(Belt::new_const(2), x));
     let y_out = f6_sub(&f6_mul(&slope, &f6_sub(x, &x_out)), y);
     Ok(CheetahPoint {
         x: x_out,
@@ -277,8 +283,15 @@ pub const A_ID: CheetahPoint = CheetahPoint {
     y: F6_ONE,
     inf: true,
 };
-pub const F6_ZERO: F6lt = F6lt([Belt(0); 6]);
-pub const F6_ONE: F6lt = F6lt([Belt(1), Belt(0), Belt(0), Belt(0), Belt(0), Belt(0)]);
+pub const F6_ZERO: F6lt = F6lt([Belt::new_const(0); 6]);
+pub const F6_ONE: F6lt = F6lt([
+    Belt::new_const(1),
+    Belt::new_const(0),
+    Belt::new_const(0),
+    Belt::new_const(0),
+    Belt::new_const(0),
+    Belt::new_const(0),
+]);
 
 #[inline(always)]
 pub fn ch_double(p: CheetahPoint) -> Result<CheetahPoint, JetErr> {
@@ -383,8 +396,8 @@ fn met5(x: u64) -> u32 {
 pub fn belt_schnorr_t8_to_ubig(limbs: &[Belt]) -> UBig {
     let mut acc = UBig::from(0u8);
     for limb in limbs.iter().rev() {
-        let shift = (32 * met5(limb.0)) as usize;
-        acc = UBig::from(limb.0) + (acc << shift);
+        let shift = (32 * met5(limb.as_u64())) as usize;
+        acc = UBig::from(limb.as_u64()) + (acc << shift);
     }
     acc
 }
@@ -427,19 +440,26 @@ mod test {
     }
 
     const F6_TEST: F6lt = F6lt([
-        Belt(13724052584687643294),
-        Belt(6944593306454870014),
-        Belt(10082672435494154603),
-        Belt(6450272673873704561),
-        Belt(2898784811200916299),
-        Belt(15463938240345685194),
+        Belt::new_const(13724052584687643294),
+        Belt::new_const(6944593306454870014),
+        Belt::new_const(10082672435494154603),
+        Belt::new_const(6450272673873704561),
+        Belt::new_const(2898784811200916299),
+        Belt::new_const(15463938240345685194),
     ]);
 
     #[test]
     fn test_f6mul() {
         let f0 = F6_ZERO;
         let f1 = F6_ONE;
-        let f2 = F6lt([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5), Belt(6)]);
+        let f2 = F6lt([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+            Belt::new_const(6),
+        ]);
 
         assert_eq!(f6_mul(&f1, &f2), f2);
         assert_eq!(f6_mul(&f2, &f1), f2);
@@ -457,17 +477,24 @@ mod test {
         let f_inv = f6_inv(&f);
         assert!(f_inv.is_err());
 
-        let f = F6lt([Belt(1), Belt(1), Belt(1), Belt(1), Belt(1), Belt(1)]);
+        let f = F6lt([
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+            Belt::new_const(1),
+        ]);
         let f_inv = f6_inv(&f)?;
         assert_eq!(
             f_inv,
             F6lt([
-                Belt(3074457344902430720),
-                Belt(15372286724512153601),
-                Belt(0),
-                Belt(0),
-                Belt(0),
-                Belt(0)
+                Belt::new_const(3074457344902430720),
+                Belt::new_const(15372286724512153601),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0)
             ])
         );
 
@@ -476,12 +503,12 @@ mod test {
         assert_eq!(
             f_inv,
             F6lt([
-                Belt(129083178215983407),
-                Belt(16804250925345184998),
-                Belt(6447171951354165736),
-                Belt(16181730381532049633),
-                Belt(9179768094922373417),
-                Belt(8139613426717722210)
+                Belt::new_const(129083178215983407),
+                Belt::new_const(16804250925345184998),
+                Belt::new_const(6447171951354165736),
+                Belt::new_const(16181730381532049633),
+                Belt::new_const(9179768094922373417),
+                Belt::new_const(8139613426717722210)
             ])
         );
 
@@ -491,17 +518,24 @@ mod test {
     #[test]
     fn test_f6_div() -> Result<(), JetErr> {
         let f1 = F6_TEST;
-        let f2 = F6lt([Belt(0xdeadbeef), Belt(0xdead0001), Belt(0), Belt(0), Belt(0), Belt(0)]);
+        let f2 = F6lt([
+            Belt::new_const(0xdeadbeef),
+            Belt::new_const(0xdead0001),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+        ]);
         let res = f6_div(&f1, &f2)?;
         assert_eq!(
             res,
             F6lt([
-                Belt(7542375812088865094),
-                Belt(15664235984267184732),
-                Belt(2705725317242016633),
-                Belt(4831474931498658260),
-                Belt(4259601222882849719),
-                Belt(5901377836576087143)
+                Belt::new_const(7542375812088865094),
+                Belt::new_const(15664235984267184732),
+                Belt::new_const(2705725317242016633),
+                Belt::new_const(4831474931498658260),
+                Belt::new_const(4259601222882849719),
+                Belt::new_const(5901377836576087143)
             ])
         );
         Ok(())
@@ -513,20 +547,20 @@ mod test {
 
         let exp_pt = CheetahPoint {
             x: F6lt([
-                Belt(12461929372724418873),
-                Belt(16567359094004701986),
-                Belt(18139376982535661051),
-                Belt(3904128592858427998),
-                Belt(1409597492055585669),
-                Belt(10004445677131924957),
+                Belt::new_const(12461929372724418873),
+                Belt::new_const(16567359094004701986),
+                Belt::new_const(18139376982535661051),
+                Belt::new_const(3904128592858427998),
+                Belt::new_const(1409597492055585669),
+                Belt::new_const(10004445677131924957),
             ]),
             y: F6lt([
-                Belt(11902197035441682466),
-                Belt(5072010750673887563),
-                Belt(16590571040514665822),
-                Belt(11686652568553538253),
-                Belt(9569866106958470758),
-                Belt(6839548852764696901),
+                Belt::new_const(11902197035441682466),
+                Belt::new_const(5072010750673887563),
+                Belt::new_const(16590571040514665822),
+                Belt::new_const(11686652568553538253),
+                Belt::new_const(9569866106958470758),
+                Belt::new_const(6839548852764696901),
             ]),
             inf: false,
         };
@@ -546,7 +580,7 @@ mod test {
         assert!(CheetahPoint::from_base58(&non_based_b58).is_err());
 
         let mut non_based_pt = A_GEN;
-        non_based_pt.y.0[0] = Belt(PRIME);
+        non_based_pt.y.0[0] = Belt::from_raw_unchecked_for_test(PRIME);
         assert!(!non_based_pt.in_curve());
 
         let non_canonical_inf = CheetahPoint {

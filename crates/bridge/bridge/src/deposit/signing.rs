@@ -14,6 +14,7 @@ use crate::core::loop_policy::SigningLoopPolicy;
 use crate::deposit::cache::{ProposalCache, ProposalStatus, SIGNATURE_THRESHOLD};
 use crate::deposit::log::DepositLog;
 use crate::deposit::ports::BaseContractPort;
+use crate::deposit::posting::ConfirmedNonceCheckThrottle;
 use crate::deposit::types::{DepositId, NockDepositRequestData};
 use crate::observability::health::PeerEndpoint;
 use crate::observability::metrics;
@@ -132,6 +133,7 @@ fn spawn_deposit_signature_broadcast(
 pub struct SigningTickState {
     pub logged_epoch_ready: bool,
     pub last_regossip_at: SystemTime,
+    confirmed_check: ConfirmedNonceCheckThrottle,
 }
 
 impl SigningTickState {
@@ -139,6 +141,7 @@ impl SigningTickState {
         Self {
             logged_epoch_ready: false,
             last_regossip_at: now,
+            confirmed_check: ConfirmedNonceCheckThrottle::default(),
         }
     }
 }
@@ -778,6 +781,58 @@ impl<B: BaseContractPort> SigningTickContext<B> {
             return outcome;
         }
 
+        if let Some(tip_nonce) = last_chain_nonce.filter(|nonce| *nonce > 0) {
+            if !state.confirmed_check.should_query(now_secs, tip_nonce) {
+                return outcome;
+            }
+            let confirmed_chain_nonce = match self
+                .ports
+                .base_bridge
+                .get_confirmed_last_deposit_nonce()
+                .await
+            {
+                Ok(nonce) => {
+                    state.confirmed_check.clear_errors();
+                    nonce
+                }
+                Err(err) => {
+                    let backoff_secs = state.confirmed_check.record_error(now_secs, tip_nonce);
+                    warn!(
+                        target: "bridge.cursor",
+                        error = %err,
+                        backoff_secs,
+                        "failed to query confirmed lastDepositNonce from Base; waiting before signing"
+                    );
+                    return outcome;
+                }
+            };
+            if confirmed_chain_nonce != tip_nonce {
+                let stale_replica = confirmed_chain_nonce > tip_nonce;
+                state
+                    .confirmed_check
+                    .record_mismatch(now_secs, tip_nonce, stale_replica);
+                if stale_replica {
+                    warn!(
+                        target: "bridge.cursor",
+                        confirmed_chain_nonce,
+                        last_chain_nonce = tip_nonce,
+                        next_nonce,
+                        "Base RPC tip behind confirmed deposit cursor (stale replica); waiting before signing"
+                    );
+                } else {
+                    debug!(
+                        target: "bridge.cursor",
+                        confirmed_chain_nonce,
+                        last_chain_nonce = tip_nonce,
+                        next_nonce,
+                        "waiting for latest on-chain deposit to reach Base confirmation depth before signing next nonce"
+                    );
+                }
+                return outcome;
+            }
+            state.confirmed_check.reset();
+        }
+
         for (nonce, record) in candidates {
             if self.control.stop.is_stopped() {
                 break;
@@ -999,9 +1054,49 @@ mod tests {
 
     #[test]
     fn format_source_tx_id_uses_base58() {
-        let tx_id = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let tx_id = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         let expected = tx_id.to_base58();
         assert_eq!(format_source_tx_id(&tx_id), expected);
         assert_ne!(format!("{:?}", tx_id), expected);
+    }
+
+    #[test]
+    fn signing_confirmed_nonce_throttle_polls_every_10s_and_backs_off_errors() {
+        use crate::deposit::posting::{RECONCILE_MAX_BACKOFF_SECS, RECONCILE_POLL_INTERVAL_SECS};
+
+        let mut state = SigningTickState::default();
+        let t0 = 1_700_000_000u64;
+
+        assert!(state.confirmed_check.should_query(t0, 5));
+
+        // Mismatch throttles retries to RECONCILE_POLL_INTERVAL_SECS (10s) for the same tip.
+        state.confirmed_check.record_mismatch(t0, 5, false);
+        assert!(!state.confirmed_check.should_query(t0 + 1, 5));
+        assert!(!state
+            .confirmed_check
+            .should_query(t0 + RECONCILE_POLL_INTERVAL_SECS - 1, 5));
+        assert!(state
+            .confirmed_check
+            .should_query(t0 + RECONCILE_POLL_INTERVAL_SECS, 5));
+        // Advancing tip bypasses throttle immediately.
+        assert!(state.confirmed_check.should_query(t0 + 1, 6));
+
+        // Consecutive RPC errors back off exponentially from 10s up to 60s.
+        let mut now = t0 + 100;
+        let expected_backoffs =
+            [10u64, 20, 40, RECONCILE_MAX_BACKOFF_SECS, RECONCILE_MAX_BACKOFF_SECS];
+        for expected in expected_backoffs {
+            let backoff = state.confirmed_check.record_error(now, 5);
+            assert_eq!(backoff, expected);
+            assert!(state.confirmed_check.last_check_unavailable());
+            assert!(!state.confirmed_check.should_query(now + expected - 1, 5));
+            assert!(state.confirmed_check.should_query(now + expected, 5));
+            now += expected;
+        }
+
+        // Reset clears error backoff and unavailability immediately.
+        state.confirmed_check.reset();
+        assert!(!state.confirmed_check.last_check_unavailable());
+        assert!(state.confirmed_check.should_query(now, 5));
     }
 }

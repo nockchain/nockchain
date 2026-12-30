@@ -1,4 +1,4 @@
-use nockvm::jets::util::BAIL_FAIL;
+use nockvm::jets::util::BAIL_EXIT;
 use nockvm::jets::JetErr;
 use nockvm::noun::{Noun, NounAllocator, NounSpace, D, T};
 use noun_serde::NounEncode;
@@ -21,7 +21,7 @@ pub fn dyck<A: NounAllocator>(stack: &mut A, t: Noun, space: &NounSpace) -> Resu
     while let Some(task) = work.pop() {
         steps += 1;
         if steps > SHAPE_WALK_MAX_NODES {
-            return Err(BAIL_FAIL);
+            return Err(BAIL_EXIT);
         }
         match task {
             Task::Walk(current) => {
@@ -62,7 +62,7 @@ pub fn do_leaf_sequence(noun: Noun, vec: &mut Vec<u64>, space: &NounSpace) -> Re
     while let Some(current) = work.pop() {
         steps += 1;
         if steps > SHAPE_WALK_MAX_NODES {
-            return Err(BAIL_FAIL);
+            return Err(BAIL_EXIT);
         }
         if current.is_atom() {
             vec.push(current.in_space(space).as_atom()?.as_u64()?);

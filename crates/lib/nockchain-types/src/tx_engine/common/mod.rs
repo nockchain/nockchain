@@ -8,7 +8,7 @@ use nockchain_math::zoon::zmap::ZMap;
 use nockvm::noun::{Noun, NounAllocator, NounSpace, D};
 use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 use num_bigint::BigUint;
-pub use page::{BigNum, BlockId, CoinbaseSplit, Page, PageMsg};
+pub use page::{BigNum, BlockId, CoinbaseSplit, Page, PageMsg, PageVersion};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, NounDecode, NounEncode)]
@@ -148,6 +148,8 @@ pub enum HashDecodeError {
     InvalidByteLength { expected: usize, actual: usize },
     #[error("base58 string is not the canonical encoding of this tip5 hash")]
     NonCanonical,
+    #[error("tip5 hash limb {index} is not based: {value}")]
+    LimbNotBased { index: usize, value: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, NounDecode, NounEncode, Serialize, Deserialize)]
@@ -174,13 +176,13 @@ impl Hash {
         let bytes = bs58::decode(s).into_vec()?;
         let mut value = BigUint::from_bytes_be(&bytes);
         let prime = BigUint::from(PRIME);
-        let mut belts = [Belt(0); 5];
+        let mut belts = [Belt::new_const(0); 5];
         for belt in &mut belts {
             let rem = &value % &prime;
             let rem_u64: u64 = rem
                 .try_into()
                 .map_err(|_| HashDecodeError::ProvidedValueTooLarge)?;
-            *belt = Belt(rem_u64);
+            *belt = Belt::try_from(rem_u64).map_err(|_| HashDecodeError::ProvidedValueTooLarge)?;
             value /= &prime;
         }
         // A canonical tip5 hash occupies exactly five base-p limbs. Any nonzero
@@ -203,12 +205,12 @@ impl Hash {
     pub fn from_be_bytes(bytes: &[u8; 32]) -> Self {
         let mut value = BigUint::from_bytes_be(bytes);
         let prime = BigUint::from(PRIME);
-        let mut belts = [Belt(0); 5];
+        let mut belts = [Belt::new_const(0); 5];
         for belt in &mut belts {
             let rem: u64 = (&value % &prime)
                 .try_into()
                 .expect("remainder must fit in u64");
-            *belt = Belt(rem);
+            *belt = Belt::try_from(rem).expect("remainder mod PRIME is based");
             value /= &prime;
         }
         Hash(belts)
@@ -223,7 +225,7 @@ impl Hash {
         let mut result = BigUint::from(0u8);
         let mut power = BigUint::from(1u8);
         for belt in &self.0 {
-            result += BigUint::from(belt.0) * &power;
+            result += BigUint::from(belt.as_u64()) * &power;
             power *= &prime;
         }
         result
@@ -234,8 +236,13 @@ impl Hash {
         self.to_atom().to_bytes_be()
     }
 
-    pub fn from_limbs(limbs: &[u64; 5]) -> Self {
-        Hash([Belt(limbs[0]), Belt(limbs[1]), Belt(limbs[2]), Belt(limbs[3]), Belt(limbs[4])])
+    pub fn try_from_limbs(limbs: &[u64; 5]) -> Result<Self, HashDecodeError> {
+        let mut belts = [Belt::zero(); 5];
+        for (index, &value) in limbs.iter().enumerate() {
+            belts[index] = Belt::try_from(value)
+                .map_err(|_| HashDecodeError::LimbNotBased { index, value })?;
+        }
+        Ok(Hash(belts))
     }
 
     pub fn to_be_limb_bytes(&self) -> [u8; 40] {
@@ -247,7 +254,7 @@ impl Hash {
         out
     }
 
-    pub fn from_be_limb_bytes(bytes: &[u8]) -> Result<Self, HashDecodeError> {
+    fn decode_be_limbs(bytes: &[u8]) -> Result<[u64; 5], HashDecodeError> {
         if bytes.len() != 40 {
             return Err(HashDecodeError::InvalidByteLength {
                 expected: 40,
@@ -265,11 +272,22 @@ impl Hash {
             })?;
             *limb = u64::from_be_bytes(chunk);
         }
-        Ok(Self::from_limbs(&limbs))
+        Ok(limbs)
+    }
+
+    pub fn try_from_be_limb_bytes(bytes: &[u8]) -> Result<Self, HashDecodeError> {
+        let limbs = Self::decode_be_limbs(bytes)?;
+        Self::try_from_limbs(&limbs)
     }
 
     pub fn to_array(&self) -> [u64; 5] {
-        [self.0[0].0, self.0[1].0, self.0[2].0, self.0[3].0, self.0[4].0]
+        [
+            self.0[0].as_u64(),
+            self.0[1].as_u64(),
+            self.0[2].as_u64(),
+            self.0[3].as_u64(),
+            self.0[4].as_u64(),
+        ]
     }
 }
 
@@ -351,8 +369,8 @@ pub struct TimelockRangeAbsolute {
 
 impl TimelockRangeAbsolute {
     pub fn new(min: Option<BlockHeight>, max: Option<BlockHeight>) -> Self {
-        let min = min.filter(|height| (height.0).0 != 0);
-        let max = max.filter(|height| (height.0).0 != 0);
+        let min = min.filter(|height| !height.0.is_zero());
+        let max = max.filter(|height| !height.0.is_zero());
         Self { min, max }
     }
 
@@ -385,16 +403,22 @@ mod tests {
 
     #[test]
     fn tip5_be_limb_bytes_roundtrip() {
-        let hash = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]);
+        let hash = Hash([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(3),
+            Belt::new_const(4),
+            Belt::new_const(5),
+        ]);
         let bytes = hash.to_be_limb_bytes();
-        let roundtrip = Hash::from_be_limb_bytes(&bytes).expect("valid be limb bytes");
+        let roundtrip = Hash::try_from_be_limb_bytes(&bytes).expect("valid be limb bytes");
         assert_eq!(hash, roundtrip);
     }
 
     #[test]
     fn tip5_be_limb_bytes_rejects_wrong_length() {
         let bytes = vec![0u8; 39];
-        let err = Hash::from_be_limb_bytes(&bytes).expect_err("invalid length");
+        let err = Hash::try_from_be_limb_bytes(&bytes).expect_err("invalid length");
         assert!(matches!(
             err,
             HashDecodeError::InvalidByteLength {
@@ -402,6 +426,37 @@ mod tests {
                 actual: 39
             }
         ));
+    }
+
+    #[test]
+    fn tip5_try_from_limbs_and_be_limb_bytes_reject_non_based_limbs() {
+        for index in 0..5 {
+            for bad_value in [PRIME, u64::MAX] {
+                let mut limbs = [0u64; 5];
+                limbs[index] = bad_value;
+                let err =
+                    Hash::try_from_limbs(&limbs).expect_err("non-based limb must be rejected");
+                assert!(matches!(
+                    err,
+                    HashDecodeError::LimbNotBased {
+                        index: err_index,
+                        value
+                    } if err_index == index && value == bad_value
+                ));
+
+                let mut bytes = [0u8; 40];
+                bytes[index * 8..(index + 1) * 8].copy_from_slice(&bad_value.to_be_bytes());
+                let bytes_err = Hash::try_from_be_limb_bytes(&bytes)
+                    .expect_err("non-based be limb bytes must be rejected");
+                assert!(matches!(
+                    bytes_err,
+                    HashDecodeError::LimbNotBased {
+                        index: err_index,
+                        value
+                    } if err_index == index && value == bad_value
+                ));
+            }
+        }
     }
 
     // Base58 tip5-hash decoding must be canonical, so distinct
@@ -441,7 +496,7 @@ mod tests {
 
     #[test]
     fn from_base58_rejects_oversized_input_before_decoding() {
-        let max_hash = Hash([Belt(PRIME - 1); 5]);
+        let max_hash = Hash([Belt::new_const(PRIME - 1); 5]);
         assert!(max_hash.to_base58().len() <= Hash::MAX_BASE58_LEN);
         assert_eq!(
             Hash::from_base58(&max_hash.to_base58()).expect("max tip5 hash decodes"),
@@ -459,27 +514,65 @@ mod tests {
             Hash::from_base58(&oversized_padded),
             Err(HashDecodeError::NonCanonical)
         ));
+
+        // Short leading-zero-padded alias ("1" + canonical "2") must also be rejected.
+        let one_hash = Hash([
+            Belt::new_const(1),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+            Belt::new_const(0),
+        ]);
+        let padded_alias = format!("1{}", one_hash.to_base58());
+        assert!(matches!(
+            Hash::from_base58(&padded_alias),
+            Err(HashDecodeError::NonCanonical)
+        ));
     }
 
     #[test]
     fn tip5_limbs_roundtrip() {
         let test_cases = vec![
-            Hash([Belt(0), Belt(0), Belt(0), Belt(0), Belt(0)]),
-            Hash([Belt(1), Belt(0), Belt(0), Belt(0), Belt(0)]),
-            Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
-            Hash([Belt(100), Belt(200), Belt(300), Belt(400), Belt(500)]),
             Hash([
-                Belt(PRIME - 1),
-                Belt(PRIME - 1),
-                Belt(PRIME - 1),
-                Belt(PRIME - 1),
-                Belt(PRIME - 1),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+            ]),
+            Hash([
+                Belt::new_const(1),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+                Belt::new_const(0),
+            ]),
+            Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
+            Hash([
+                Belt::new_const(100),
+                Belt::new_const(200),
+                Belt::new_const(300),
+                Belt::new_const(400),
+                Belt::new_const(500),
+            ]),
+            Hash([
+                Belt::new_const(PRIME - 1),
+                Belt::new_const(PRIME - 1),
+                Belt::new_const(PRIME - 1),
+                Belt::new_const(PRIME - 1),
+                Belt::new_const(PRIME - 1),
             ]),
         ];
 
         for original in test_cases {
             let limbs = original.to_array();
-            let reconstructed = Hash::from_limbs(&limbs);
+            let reconstructed = Hash::try_from_limbs(&limbs).expect("valid limbs");
             assert_eq!(original, reconstructed, "hash should roundtrip exactly");
         }
     }
@@ -549,8 +642,8 @@ pub struct TimelockRangeRelative {
 
 impl TimelockRangeRelative {
     pub fn new(min: Option<BlockHeightDelta>, max: Option<BlockHeightDelta>) -> Self {
-        let min = min.filter(|height| (height.0).0 != 0);
-        let max = max.filter(|height| (height.0).0 != 0);
+        let min = min.filter(|height| !height.0.is_zero());
+        let max = max.filter(|height| !height.0.is_zero());
         Self { min, max }
     }
 

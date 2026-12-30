@@ -113,7 +113,7 @@ pub struct CachedBalanceEntryAddress {
 
 impl CachedBalanceEntryAddress {
     fn from_update(address: String, update: v0::BalanceUpdate) -> Self {
-        let block_height_value = update.height.0 .0;
+        let block_height_value = update.height.0.as_u64();
         let mut notes = BTreeMap::new();
         for (name, note) in update.notes.0.into_iter() {
             notes.insert(NameKey::from_name(&name), (name, note));
@@ -282,7 +282,7 @@ pub struct CachedBalanceEntryFirstName {
 
 impl CachedBalanceEntryFirstName {
     fn from_update(first_name: &v1::Hash, update: v1::BalanceUpdate) -> Self {
-        let block_height_value = update.height.0 .0;
+        let block_height_value = update.height.0.as_u64();
         let mut notes = BTreeMap::new();
         for (name, note) in update.notes.0.into_iter() {
             notes.insert(NameKey::from_name(&name), (name, note));
@@ -459,7 +459,7 @@ mod tests {
         let cursor = PageCursorAddress {
             key: PageKeyAddress {
                 address: "test-address".to_string(),
-                height: update.height.0 .0,
+                height: update.height.0.as_u64(),
                 block_id: update.block_id,
             },
             last_first: end.first,

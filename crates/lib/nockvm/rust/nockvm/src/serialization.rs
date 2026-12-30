@@ -440,7 +440,7 @@ fn rub_backref(cursor: &mut usize, buffer: &BitSlice<u64, Lsb0>) -> Result<u64, 
         *cursor += size;
         Ok(backref)
     } else {
-        Err(NonDeterministic(Fail, D(0)))
+        Err(Deterministic(Exit, D(0)))
     }
 }
 

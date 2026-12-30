@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{keccak256, Address, B256};
 use tokio::sync::Semaphore;
 use tonic::{async_trait, Request, Response, Status};
 use tonic_reflection::server::Builder as ReflectionBuilder;
@@ -17,7 +17,7 @@ use crate::observability::tui_api::proto::bridge_tui_server::BridgeTuiServer;
 use crate::observability::tui_api::{BridgeTuiService, WithdrawalTuiSource};
 use crate::shared::errors::BridgeError;
 use crate::shared::runtime::BridgeRuntimeHandle;
-use crate::shared::signing::BridgeSigner;
+use crate::shared::signing::{recover_canonical_eth_signer, BridgeSigner};
 use crate::shared::stop::StopHandle;
 use crate::withdrawal::transport::WithdrawalProposalTransport;
 
@@ -107,7 +107,87 @@ struct IngressNodeState {
 }
 
 const MAX_STOP_REASON_BYTES: usize = 1024;
+const STOP_BROADCAST_DOMAIN: &[u8] = b"bridge.stop.broadcast.v1";
+const MAX_STOP_BROADCAST_PAST_SKEW_SECS: u64 = 300;
+const MAX_STOP_BROADCAST_FUTURE_SKEW_SECS: u64 = 30;
+const MAX_SEEN_STOP_BROADCAST_DIGESTS: usize = 4096;
 const MAX_DEDUPED_NONCE_DIVERGENCE_ALERTS: usize = 4096;
+
+pub(crate) fn stop_broadcast_digest(msg: &StopBroadcast) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(128 + msg.reason.len());
+    buf.extend_from_slice(STOP_BROADCAST_DOMAIN);
+    buf.extend_from_slice(&msg.sender_node_id.to_be_bytes());
+    buf.extend_from_slice(&(msg.reason.len() as u64).to_be_bytes());
+    buf.extend_from_slice(msg.reason.as_bytes());
+    match &msg.last_base_hash {
+        Some(bytes) => {
+            buf.push(1);
+            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        None => buf.push(0),
+    }
+    match msg.last_base_height {
+        Some(h) => {
+            buf.push(1);
+            buf.extend_from_slice(&h.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+    match &msg.last_nock_hash {
+        Some(bytes) => {
+            buf.push(1);
+            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        None => buf.push(0),
+    }
+    match msg.last_nock_height {
+        Some(h) => {
+            buf.push(1);
+            buf.extend_from_slice(&h.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&msg.timestamp.to_be_bytes());
+    keccak256(&buf).0
+}
+
+/// Builds a domain-separated, ECDSA-signed `StopBroadcast` payload.
+pub async fn build_signed_stop_broadcast(
+    signer: &BridgeSigner,
+    sender_node_id: u64,
+    reason: String,
+    last: Option<&crate::shared::types::StopLastBlocks>,
+    timestamp: u64,
+) -> Result<StopBroadcast, BridgeError> {
+    let bounded_reason = truncate_utf8(&reason, MAX_STOP_REASON_BYTES).to_string();
+    let (last_base_hash, last_base_height, last_nock_hash, last_nock_height) =
+        if let Some(last) = last {
+            (
+                Some(last.base.base_hash.to_be_limb_bytes().to_vec()),
+                Some(last.base.height),
+                Some(last.nock.nock_hash.to_be_limb_bytes().to_vec()),
+                Some(last.nock.height),
+            )
+        } else {
+            (None, None, None, None)
+        };
+    let mut msg = StopBroadcast {
+        sender_node_id,
+        reason: bounded_reason,
+        last_base_hash,
+        last_base_height,
+        last_nock_hash,
+        last_nock_height,
+        timestamp,
+        signature: Vec::new(),
+    };
+    let digest = stop_broadcast_digest(&msg);
+    let sig = signer.sign_hash(&digest).await?;
+    msg.signature = sig.as_bytes().to_vec();
+    Ok(msg)
+}
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
@@ -125,6 +205,7 @@ struct IngressControl {
     bridge_status: BridgeStatus,
     stop_controller: crate::shared::stop::StopController,
     seen_nonce_divergence_alerts: Mutex<HashSet<(DepositId, Address, [u8; 32])>>,
+    seen_stop_broadcasts: Mutex<HashMap<[u8; 32], u64>>,
 }
 
 struct IngressPeerState {
@@ -172,6 +253,7 @@ impl IngressService {
                 bridge_status,
                 stop_controller,
                 seen_nonce_divergence_alerts: Mutex::new(HashSet::new()),
+                seen_stop_broadcasts: Mutex::new(HashMap::new()),
             },
             peers: IngressPeerState {
                 deposit_signer_address_to_node_id: Arc::new(deposit_signer_address_to_node_id),
@@ -272,24 +354,9 @@ impl IngressService {
         use crate::observability::tui::types::AlertSeverity;
         use crate::shared::stop::{StopInfo, StopSource};
 
-        let resolved_last = match last {
-            Some(last) => Some(last),
-            None => match self.deps.runtime.peek_stop_info().await {
-                Ok(last) => last,
-                Err(err) => {
-                    warn!(
-                        target: "bridge.ingress",
-                        error=%err,
-                        "failed to peek stop-info while triggering stop"
-                    );
-                    None
-                }
-            },
-        };
-
         let info = StopInfo {
             reason: reason.clone(),
-            last: resolved_last.clone(),
+            last: last.clone(),
             source,
             at: SystemTime::now(),
         };
@@ -309,8 +376,8 @@ impl IngressService {
             },
         );
 
-        if let Some(last) = resolved_last.clone() {
-            if let Err(err) = self.deps.runtime.send_stop(last).await {
+        if let Some(last_blocks) = last.clone() {
+            if let Err(err) = self.deps.runtime.send_stop(last_blocks).await {
                 warn!(
                     target: "bridge.ingress",
                     error=%err,
@@ -318,10 +385,56 @@ impl IngressService {
                 );
             }
         } else {
-            warn!(
-                target: "bridge.ingress",
-                "stop triggered without stop-info; skipping kernel stop poke"
-            );
+            let runtime = Arc::clone(&self.deps.runtime);
+            tokio::spawn(async move {
+                let mut resolved_last = None;
+                for attempt in 1..=3u8 {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        runtime.peek_stop_info(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(last))) => {
+                            resolved_last = Some(last);
+                            break;
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            warn!(
+                                target: "bridge.ingress",
+                                attempt,
+                                error=%err,
+                                "failed to peek stop-info while persisting stop"
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                target: "bridge.ingress",
+                                attempt,
+                                "timed out peeking stop-info while persisting stop"
+                            );
+                        }
+                    }
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+                if let Some(last) = resolved_last {
+                    if let Err(err) = runtime.send_stop(last).await {
+                        warn!(
+                            target: "bridge.ingress",
+                            error=%err,
+                            "failed to poke kernel with stop cause"
+                        );
+                    }
+                } else {
+                    warn!(
+                        target: "bridge.ingress",
+                        "stop triggered without stop-info after bounded retries; skipping kernel stop poke"
+                    );
+                }
+            });
         }
 
         if !broadcast {
@@ -333,29 +446,26 @@ impl IngressService {
             .unwrap_or_default()
             .as_secs();
 
-        let (last_base_hash, last_base_height, last_nock_hash, last_nock_height) =
-            if let Some(ref last) = resolved_last {
-                (
-                    Some(last.base.base_hash.to_be_limb_bytes().to_vec()),
-                    Some(last.base.height),
-                    Some(last.nock.nock_hash.to_be_limb_bytes().to_vec()),
-                    Some(last.nock.height),
-                )
-            } else {
-                (None, None, None, None)
-            };
-
-        let msg = StopBroadcast {
-            sender_node_id: self.node.node_id,
-            reason: reason.clone(),
-            last_base_hash,
-            last_base_height,
-            last_nock_hash,
-            last_nock_height,
+        match build_signed_stop_broadcast(
+            &self.deps.deposit_signer,
+            self.node.node_id,
+            reason,
+            last.as_ref(),
             timestamp,
-        };
-
-        spawn_broadcast_stop_to_peers(self.peers.peers.as_ref(), msg, "bridge.ingress");
+        )
+        .await
+        {
+            Ok(msg) => {
+                spawn_broadcast_stop_to_peers(self.peers.peers.as_ref(), msg, "bridge.ingress");
+            }
+            Err(err) => {
+                warn!(
+                    target: "bridge.ingress",
+                    error = %err,
+                    "failed to sign outbound stop broadcast"
+                );
+            }
+        }
     }
 }
 
@@ -522,61 +632,72 @@ impl BridgeIngress for IngressService {
     ) -> Result<Response<StopBroadcastResponse>, Status> {
         let req = request.into_inner();
 
-        let known_sender = if self.peers.deposit_signer_address_to_node_id.is_empty() {
-            req.sender_node_id < 5
-        } else {
-            self.peers
-                .deposit_signer_address_to_node_id
-                .values()
-                .any(|node_id| *node_id == req.sender_node_id)
-        };
-        if req.sender_node_id == self.node.node_id || !known_sender {
-            warn!(
+        if self.control.stop_controller.handle().is_stopped() {
+            debug!(
                 target: "bridge.ingress",
                 sender_node_id=req.sender_node_id,
-                self_node_id=self.node.node_id,
-                "rejecting stop broadcast from invalid or self sender_node_id"
+                "ignoring stop broadcast because node is already stopped"
             );
             return Ok(Response::new(StopBroadcastResponse { accepted: false }));
         }
 
-        let last = match (
+        if req.sender_node_id == self.node.node_id
+            || req.reason.len() > MAX_STOP_REASON_BYTES
+            || req.signature.len() != 65
+        {
+            warn!(
+                target: "bridge.ingress",
+                sender_node_id=req.sender_node_id,
+                self_node_id=self.node.node_id,
+                reason_len=req.reason.len(),
+                sig_len=req.signature.len(),
+                "rejecting malformed or self stop broadcast"
+            );
+            return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let min_accepted_ts = self.control.stop_controller.accept_stops_since_unix_secs();
+        if req.timestamp > now.saturating_add(MAX_STOP_BROADCAST_FUTURE_SKEW_SECS)
+            || now.saturating_sub(req.timestamp) > MAX_STOP_BROADCAST_PAST_SKEW_SECS
+            || req.timestamp < min_accepted_ts
+        {
+            warn!(
+                target: "bridge.ingress",
+                sender_node_id=req.sender_node_id,
+                timestamp=req.timestamp,
+                now,
+                min_accepted_ts,
+                "rejecting stale or out-of-window stop broadcast"
+            );
+            return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+        }
+
+        match (
             req.last_base_hash.as_ref(),
             req.last_base_height,
             req.last_nock_hash.as_ref(),
             req.last_nock_height,
         ) {
-            (Some(base_bytes), Some(base_height), Some(nock_bytes), Some(nock_height)) => {
-                let base_hash: Option<[u8; 40]> = base_bytes.as_slice().try_into().ok();
-                let nock_hash: Option<[u8; 40]> = nock_bytes.as_slice().try_into().ok();
-                match (base_hash, nock_hash) {
+            (Some(base_bytes), Some(_base_height), Some(nock_bytes), Some(_nock_height)) => {
+                let base_arr: Option<[u8; 40]> = base_bytes.as_slice().try_into().ok();
+                let nock_arr: Option<[u8; 40]> = nock_bytes.as_slice().try_into().ok();
+                match (base_arr, nock_arr) {
                     (Some(base_arr), Some(nock_arr)) => {
-                        match (
-                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&base_arr),
-                            crate::shared::types::Tip5Hash::from_be_limb_bytes(&nock_arr),
-                        ) {
-                            (Ok(base_hash), Ok(nock_hash)) => {
-                                Some(crate::shared::types::StopLastBlocks {
-                                    base: crate::shared::types::StopTipBase {
-                                        base_hash,
-                                        height: base_height,
-                                    },
-                                    nock: crate::shared::types::StopTipNock {
-                                        nock_hash,
-                                        height: nock_height,
-                                    },
-                                })
-                            }
-                            _ => {
-                                warn!(
-                                    target: "bridge.ingress",
-                                    sender_node_id=req.sender_node_id,
-                                    "received stop broadcast with invalid Tip5 hash limbs"
-                                );
-                                return Ok(Response::new(StopBroadcastResponse {
-                                    accepted: false,
-                                }));
-                            }
+                        if crate::shared::types::Tip5Hash::try_from_be_limb_bytes(&base_arr)
+                            .is_err()
+                            || crate::shared::types::Tip5Hash::try_from_be_limb_bytes(&nock_arr)
+                                .is_err()
+                        {
+                            warn!(
+                                target: "bridge.ingress",
+                                sender_node_id=req.sender_node_id,
+                                "received stop broadcast with invalid Tip5 hash limbs"
+                            );
+                            return Ok(Response::new(StopBroadcastResponse { accepted: false }));
                         }
                     }
                     _ => {
@@ -591,7 +712,7 @@ impl BridgeIngress for IngressService {
                     }
                 }
             }
-            (None, None, None, None) => None,
+            (None, None, None, None) => {}
             _ => {
                 warn!(
                     target: "bridge.ingress",
@@ -600,25 +721,84 @@ impl BridgeIngress for IngressService {
                 );
                 return Ok(Response::new(StopBroadcastResponse { accepted: false }));
             }
+        }
+
+        let digest = stop_broadcast_digest(&req);
+        let recovered = match recover_canonical_eth_signer(&digest, &req.signature) {
+            Ok(addr) => addr,
+            Err(err) => {
+                warn!(
+                    target: "bridge.ingress",
+                    sender_node_id=req.sender_node_id,
+                    error=%err,
+                    "rejecting stop broadcast with invalid signature"
+                );
+                return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+            }
         };
+
+        let expected_node_id = self
+            .peers
+            .deposit_signer_address_to_node_id
+            .get(&recovered)
+            .copied();
+        if expected_node_id != Some(req.sender_node_id) {
+            warn!(
+                target: "bridge.ingress",
+                sender_node_id=req.sender_node_id,
+                recovered_signer=%recovered,
+                mapped_node_id=?expected_node_id,
+                "rejecting stop broadcast from unauthorized or mismatched signer"
+            );
+            return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+        }
+
+        {
+            let Ok(mut seen) = self.control.seen_stop_broadcasts.lock() else {
+                return Err(Status::internal("stop broadcast replay cache poisoned"));
+            };
+            seen.retain(|_, expires_at| *expires_at >= now);
+            if seen.contains_key(&digest) {
+                warn!(
+                    target: "bridge.ingress",
+                    sender_node_id=req.sender_node_id,
+                    "rejecting replayed stop broadcast"
+                );
+                return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+            }
+            if seen.len() >= MAX_SEEN_STOP_BROADCAST_DIGESTS {
+                warn!(
+                    target: "bridge.ingress",
+                    sender_node_id=req.sender_node_id,
+                    "stop broadcast replay cache full of unexpired digests; failing closed"
+                );
+                return Ok(Response::new(StopBroadcastResponse { accepted: false }));
+            }
+            let expires_at = req
+                .timestamp
+                .saturating_add(MAX_STOP_BROADCAST_PAST_SKEW_SECS);
+            seen.insert(digest, expires_at);
+        }
 
         let bounded_reason = truncate_utf8(&req.reason, MAX_STOP_REASON_BYTES);
 
         info!(
             target: "bridge.ingress",
             sender_node_id=req.sender_node_id,
+            recovered_signer=%recovered,
             reason=%bounded_reason,
-            // The timestamp here is purely informational and does not affect the stop process.
             timestamp=req.timestamp,
-            "received stop broadcast"
+            "received authenticated stop broadcast"
         );
 
+        // Always resolve stop tips from this node's own local kernel snapshot
+        // rather than accepting peer-supplied block hashes/heights.
         self.trigger_stop(
             format!(
                 "peer {} requested stop: {}",
                 req.sender_node_id, bounded_reason
             ),
-            last,
+            None,
             crate::shared::stop::StopSource::PeerBroadcast,
             false,
         )
@@ -980,7 +1160,7 @@ mod tests {
     }
 
     fn make_hash(seed: u64) -> Tip5Hash {
-        Tip5Hash::from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+        Tip5Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4]).expect("based")
     }
 
     fn make_entry(
@@ -1085,6 +1265,7 @@ mod tests {
             last_nock_hash: None,
             last_nock_height: None,
             timestamp: 0,
+            signature: Vec::new(),
         };
         assert!(msg.last_base_hash.is_none());
         assert!(msg.last_base_height.is_none());
@@ -1601,6 +1782,103 @@ mod tests {
             .metrics_snapshot()
             .expect("snapshot");
         assert_eq!(snapshot.pending_signature_total, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broadcast_stop_requires_valid_peer_signature_timestamp_and_blocks_replay(
+    ) -> Result<(), BridgeError> {
+        let signer0 = test_bridge_signer_for(TEST_PRIVATE_KEYS[0]);
+        let signer1 = test_bridge_signer_for(TEST_PRIVATE_KEYS[1]);
+        let rogue_signer = test_bridge_signer_for(TEST_PRIVATE_KEYS[2]);
+        let mut address_map = HashMap::new();
+        address_map.insert(signer0.address(), 0);
+        address_map.insert(signer1.address(), 1);
+
+        let node0 = TestNode::new(0, signer0, address_map).await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        // Unsigned stop broadcast must be rejected.
+        let unsigned = StopBroadcast {
+            sender_node_id: 1,
+            reason: "unauthenticated halt".into(),
+            last_base_hash: None,
+            last_base_height: None,
+            last_nock_hash: None,
+            last_nock_height: None,
+            timestamp: now,
+            signature: Vec::new(),
+        };
+        assert!(
+            !node0
+                .service
+                .broadcast_stop(Request::new(unsigned))
+                .await
+                .expect("rpc ok")
+                .into_inner()
+                .accepted
+        );
+
+        // Rogue signer claiming peer node_id 1 must be rejected.
+        let rogue_signed =
+            build_signed_stop_broadcast(&rogue_signer, 1, "rogue halt".into(), None, now).await?;
+        assert!(
+            !node0
+                .service
+                .broadcast_stop(Request::new(rogue_signed))
+                .await
+                .expect("rpc ok")
+                .into_inner()
+                .accepted
+        );
+
+        // Stale timestamp signed by authorized peer must be rejected.
+        let stale_signed = build_signed_stop_broadcast(
+            &signer1,
+            1,
+            "stale halt".into(),
+            None,
+            now.saturating_sub(MAX_STOP_BROADCAST_PAST_SKEW_SECS + 60),
+        )
+        .await?;
+        assert!(
+            !node0
+                .service
+                .broadcast_stop(Request::new(stale_signed))
+                .await
+                .expect("rpc ok")
+                .into_inner()
+                .accepted
+        );
+
+        // Valid fresh signed stop broadcast from peer 1 must be accepted once,
+        // and replaying the exact same message must be rejected.
+        let valid_signed =
+            build_signed_stop_broadcast(&signer1, 1, "legitimate peer halt".into(), None, now)
+                .await?;
+        assert!(
+            node0
+                .service
+                .broadcast_stop(Request::new(valid_signed.clone()))
+                .await
+                .expect("rpc ok")
+                .into_inner()
+                .accepted
+        );
+        assert!(
+            !node0
+                .service
+                .broadcast_stop(Request::new(valid_signed))
+                .await
+                .expect("rpc ok")
+                .into_inner()
+                .accepted,
+            "replayed stop broadcast must be rejected"
+        );
 
         Ok(())
     }

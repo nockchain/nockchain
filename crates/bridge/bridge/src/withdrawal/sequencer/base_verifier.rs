@@ -19,7 +19,7 @@ use crate::shared::base::{
     BurnForWithdrawalDecodeError,
 };
 use crate::shared::errors::BridgeError;
-use crate::shared::types::BaseEventId;
+use crate::shared::types::{BaseEventId, Tip5Hash};
 use crate::withdrawal::proposals::TrackedWithdrawalRequest;
 use crate::withdrawal::sequencer::base_height::SequencerBaseHeightTracker;
 
@@ -60,6 +60,16 @@ pub enum SequencerBaseWithdrawalRejection {
         reason: String,
     },
     WrongLockRoot,
+    SelfAddressedLockRoot,
+    AmountBelowMinimum {
+        amount_nicks: u64,
+        minimum_nicks: u64,
+    },
+    UnalignedBaseBatchEnd {
+        base_batch_end: u64,
+        base_start_height: u64,
+        base_blocks_chunk: u64,
+    },
     WrongAmount {
         expected_nicks: u64,
         actual_nicks: u64,
@@ -124,6 +134,25 @@ impl fmt::Display for SequencerBaseWithdrawalRejection {
                 f,
                 "BurnForWithdrawal lockRoot does not match tracked withdrawal recipient"
             ),
+            Self::SelfAddressedLockRoot => write!(
+                f,
+                "BurnForWithdrawal lockRoot targets the bridge lock root itself"
+            ),
+            Self::AmountBelowMinimum {
+                amount_nicks,
+                minimum_nicks,
+            } => write!(
+                f,
+                "BurnForWithdrawal amount {amount_nicks} nicks is below minimum {minimum_nicks} nicks"
+            ),
+            Self::UnalignedBaseBatchEnd {
+                base_batch_end,
+                base_start_height,
+                base_blocks_chunk,
+            } => write!(
+                f,
+                "withdrawal base_batch_end {base_batch_end} is not aligned to base_start_height {base_start_height} and base_blocks_chunk {base_blocks_chunk}"
+            ),
             Self::WrongAmount {
                 expected_nicks,
                 actual_nicks,
@@ -173,6 +202,9 @@ trait SequencerBaseLogSource: Send + Sync {
 pub struct SequencerBaseRpcWithdrawalVerifier {
     base_height_tracker: Arc<SequencerBaseHeightTracker>,
     base_blocks_chunk: u64,
+    base_start_height: Option<u64>,
+    minimum_event_nicks: u64,
+    bridge_lock_root: Option<Tip5Hash>,
     nock_contract_address: Address,
     log_source: Arc<dyn SequencerBaseLogSource>,
 }
@@ -232,9 +264,27 @@ impl SequencerBaseRpcWithdrawalVerifier {
         Self {
             base_height_tracker,
             base_blocks_chunk,
+            base_start_height: None,
+            minimum_event_nicks: 0,
+            bridge_lock_root: None,
             nock_contract_address,
             log_source,
         }
+    }
+
+    pub fn with_minimum_event_nicks(mut self, minimum_event_nicks: u64) -> Self {
+        self.minimum_event_nicks = minimum_event_nicks;
+        self
+    }
+
+    pub fn with_base_start_height(mut self, base_start_height: u64) -> Self {
+        self.base_start_height = Some(base_start_height);
+        self
+    }
+
+    pub fn with_bridge_lock_root(mut self, bridge_lock_root: Tip5Hash) -> Self {
+        self.bridge_lock_root = Some(bridge_lock_root);
+        self
     }
 
     fn claimed_batch_window(&self, base_batch_end: u64) -> (u64, u64) {
@@ -258,6 +308,26 @@ impl SequencerBaseWithdrawalVerifier for SequencerBaseRpcWithdrawalVerifier {
                 base_batch_end: tracked.base_batch_end,
                 confirmed_base_height,
             });
+        }
+        if let Some(base_start_height) = self.base_start_height {
+            let Some(min_batch_end) =
+                base_start_height.checked_add(self.base_blocks_chunk.saturating_sub(1))
+            else {
+                return Err(SequencerBaseWithdrawalRejection::UnalignedBaseBatchEnd {
+                    base_batch_end: tracked.base_batch_end,
+                    base_start_height,
+                    base_blocks_chunk: self.base_blocks_chunk,
+                });
+            };
+            if tracked.base_batch_end < min_batch_end
+                || !(tracked.base_batch_end - min_batch_end).is_multiple_of(self.base_blocks_chunk)
+            {
+                return Err(SequencerBaseWithdrawalRejection::UnalignedBaseBatchEnd {
+                    base_batch_end: tracked.base_batch_end,
+                    base_start_height,
+                    base_blocks_chunk: self.base_blocks_chunk,
+                });
+            }
         }
 
         let (batch_start, batch_end) = self.claimed_batch_window(tracked.base_batch_end);
@@ -311,6 +381,19 @@ impl SequencerBaseWithdrawalVerifier for SequencerBaseRpcWithdrawalVerifier {
             .map_err(decode_error_to_rejection)?;
             if decoded.lock_root != tracked.recipient {
                 return Err(SequencerBaseWithdrawalRejection::WrongLockRoot);
+            }
+            if self
+                .bridge_lock_root
+                .as_ref()
+                .is_some_and(|root| root == &decoded.lock_root)
+            {
+                return Err(SequencerBaseWithdrawalRejection::SelfAddressedLockRoot);
+            }
+            if decoded.amount < self.minimum_event_nicks {
+                return Err(SequencerBaseWithdrawalRejection::AmountBelowMinimum {
+                    amount_nicks: decoded.amount,
+                    minimum_nicks: self.minimum_event_nicks,
+                });
             }
             if decoded.amount != tracked.amount {
                 return Err(SequencerBaseWithdrawalRejection::WrongAmount {
@@ -779,5 +862,53 @@ mod tests {
             err,
             SequencerBaseWithdrawalRejection::RpcFailure { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_self_addressed_below_minimum_and_unaligned_batch() {
+        let lock_root = b256_from_u64(0x1234);
+        let log = burn_log(
+            105,
+            U256::from(42u64) * U256::from(NOCK_BASE_PER_NICK),
+            lock_root,
+        );
+        let tracked = tracked_for(&log, 42, lock_root);
+
+        let self_addressed_verifier = verifier_with_logs(109, 10, vec![log.clone()])
+            .with_bridge_lock_root(tip5_from_b256(lock_root));
+        assert!(matches!(
+            self_addressed_verifier.verify(&tracked).await,
+            Err(SequencerBaseWithdrawalRejection::SelfAddressedLockRoot)
+        ));
+
+        let min_verifier =
+            verifier_with_logs(109, 10, vec![log.clone()]).with_minimum_event_nicks(100);
+        assert!(matches!(
+            min_verifier.verify(&tracked).await,
+            Err(SequencerBaseWithdrawalRejection::AmountBelowMinimum {
+                amount_nicks: 42,
+                minimum_nicks: 100
+            })
+        ));
+
+        let unaligned_verifier =
+            verifier_with_logs(109, 10, vec![log.clone()]).with_base_start_height(3);
+        assert!(matches!(
+            unaligned_verifier.verify(&tracked).await,
+            Err(SequencerBaseWithdrawalRejection::UnalignedBaseBatchEnd {
+                base_batch_end: 109,
+                base_start_height: 3,
+                base_blocks_chunk: 10
+            })
+        ));
+
+        let aligned_verifier = verifier_with_logs(109, 10, vec![log])
+            .with_base_start_height(0)
+            .with_minimum_event_nicks(42)
+            .with_bridge_lock_root(tip5_from_b256(b256_from_u64(0x9999)));
+        aligned_verifier
+            .verify(&tracked)
+            .await
+            .expect("aligned, non-self-addressed burn >= min must pass");
     }
 }

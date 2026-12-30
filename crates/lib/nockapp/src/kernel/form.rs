@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bincode::{config, Decode, Encode};
 use blake3::{Hash, Hasher};
 use byteorder::{LittleEndian, WriteBytesExt};
+use either::Either;
 use nockvm::hamt::Hamt;
 use nockvm::interpreter::{self, interpret, Error, Mote, NockCancelToken};
 use nockvm::jets::cold::{Cold, Nounable};
@@ -21,7 +22,7 @@ use nockvm::jets::nock::util::mook;
 use nockvm::jets::JetDispatchMode;
 use nockvm::mem::{AllocationError, NewStackError, NockStack};
 use nockvm::mug::met3_usize;
-use nockvm::noun::{Atom, Cell, DirectAtom, IndirectAtom, Noun, D, T};
+use nockvm::noun::{Atom, Cell, DirectAtom, IndirectAtom, Noun, NounSpace, D, T};
 use nockvm::offset::PmaOffsetWords;
 use nockvm::pma::{Pma, PmaCopy, PmaCopyFrom};
 use nockvm::trace::{path_to_cord, write_serf_trace_safe};
@@ -628,6 +629,49 @@ struct AcceptedEventMetadata {
 struct AcceptedPoke {
     effects: Noun,
     durable_event: Option<EventLogEntry>,
+    state_changed: bool,
+}
+
+const STATE_UNCHANGED_MAX_EQ_STEPS: usize = 256;
+
+/// Bounded structural equality check for detecting state-preserving pokes.
+///
+/// Exploits structural sharing (`raw_equals`) so kernels returning an unchanged
+/// state inside a freshly allocated wrapper core short-circuit in a handful of
+/// pointer comparisons. Conservatively returns `false` if the step budget is
+/// exceeded so real state updates are never skipped.
+fn nouns_structurally_equal_bounded(a: Noun, b: Noun, space: &NounSpace, max_steps: usize) -> bool {
+    let mut work = Vec::with_capacity(16);
+    work.push((a, b));
+    let mut steps = 0usize;
+    while let Some((lhs, rhs)) = work.pop() {
+        if unsafe { lhs.raw_equals(&rhs) } {
+            continue;
+        }
+        steps += 1;
+        if steps > max_steps {
+            return false;
+        }
+        if lhs.is_direct() || rhs.is_direct() {
+            return false;
+        }
+        match (
+            lhs.in_space(space).as_either_atom_cell(),
+            rhs.in_space(space).as_either_atom_cell(),
+        ) {
+            (Either::Left(la), Either::Left(ra)) => {
+                if la.as_ne_bytes() != ra.as_ne_bytes() {
+                    return false;
+                }
+            }
+            (Either::Right(lc), Either::Right(rc)) => {
+                work.push((lc.tail().noun(), rc.tail().noun()));
+                work.push((lc.head().noun(), rc.head().noun()));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 // Actions to request of the serf thread
@@ -1266,6 +1310,9 @@ fn serf_loop<C: SerfCheckpoint>(
                     slab.copy_into(cold_state_noun, &space);
                     slab
                 };
+                unsafe {
+                    serf.reclaim_scratch_stack();
+                }
                 let _ = result.send(cold_state_slab).inspect_err(|_e| {
                     debug!("Could not send cold state to dropped channel.");
                 });
@@ -1279,6 +1326,9 @@ fn serf_loop<C: SerfCheckpoint>(
             SerfAction::Checkpoint { result } => {
                 let metrics_checkpoint = serf.metrics.clone();
                 let checkpoint = create_checkpoint(&mut serf, &metrics_checkpoint);
+                unsafe {
+                    serf.reclaim_scratch_stack();
+                }
                 //result.send(checkpoint).expect("Could not send checkpoint");
                 if result.send(checkpoint).is_err() {
                     debug!(
@@ -1302,12 +1352,17 @@ fn serf_loop<C: SerfCheckpoint>(
                 } else {
                     let ovo_noun = ovo.copy_to_stack(serf.stack());
                     let noun_res = serf.peek(ovo_noun);
-                    let space = serf.context.stack.noun_space();
-                    let noun_slab_res = noun_res.map(|noun| {
-                        let mut slab = NounSlab::new();
-                        slab.copy_into(noun, &space);
-                        slab
-                    });
+                    let noun_slab_res = {
+                        let space = serf.context.stack.noun_space();
+                        noun_res.map(|noun| {
+                            let mut slab = NounSlab::new();
+                            slab.copy_into(noun, &space);
+                            slab
+                        })
+                    };
+                    unsafe {
+                        serf.reclaim_scratch_stack();
+                    }
                     let _ = result.send(noun_slab_res).inspect_err(|_e| {
                         debug!("Tried to send peek state to dropped channel");
                     });
@@ -1368,7 +1423,11 @@ fn serf_loop<C: SerfCheckpoint>(
                         Ok(accepted_poke) => {
                             let mut slab = NounSlab::new();
                             slab.copy_into(accepted_poke.effects, &space);
-                            (Ok(slab), true, accepted_poke.durable_event)
+                            (
+                                Ok(slab),
+                                accepted_poke.state_changed,
+                                accepted_poke.durable_event,
+                            )
                         }
                         Err(err) => (Err(err), false, None),
                     };
@@ -1402,6 +1461,10 @@ fn serf_loop<C: SerfCheckpoint>(
                             elapsed_ms = duration_ms(pma_start.elapsed()),
                             "poke cleanup stage done: preserve_event_update_leftovers"
                         );
+                    } else {
+                        unsafe {
+                            serf.reclaim_scratch_stack();
+                        }
                     }
                     let _ = result.send(noun_slab_res).inspect_err(|_e| {
                         debug!("Failed to send poke result from serf thread");
@@ -2226,11 +2289,8 @@ impl Serf {
     ///
     /// Result containing the poke response or an error.
     #[tracing::instrument(level = "info", skip_all)]
-    fn do_poke(
-        &mut self,
-        job: Noun,
-        metadata: Option<&AcceptedEventMetadata>,
-    ) -> Result<AcceptedPoke> {
+    fn do_poke(&mut self, job: Noun, wire: &WireRepr, cause: Noun) -> Result<AcceptedPoke> {
+        let prev_arvo = self.arvo;
         let space = self.context.stack.noun_space();
         match self.soft(job, POKE_AXIS, Some("poke".to_string())) {
             Ok(res) => {
@@ -2239,20 +2299,34 @@ impl Serf {
                     .as_cell()
                     .expect("serf: poke: +slam returned atom");
                 let fec = cell.head().noun();
+                let next_arvo = cell.tail().noun();
+                if nouns_structurally_equal_bounded(
+                    next_arvo, prev_arvo, &space, STATE_UNCHANGED_MAX_EQ_STEPS,
+                ) {
+                    self.context.scry_stack = D(0);
+                    return Ok(AcceptedPoke {
+                        effects: fec,
+                        durable_event: None,
+                        state_changed: false,
+                    });
+                }
+                let metadata = self.prepare_accepted_event_metadata(wire, cause)?;
                 let eve = self.event_num.load(Ordering::SeqCst);
 
                 unsafe {
-                    self.event_update(eve + 1, cell.tail().noun());
+                    self.event_update(eve + 1, next_arvo);
                 }
                 let durable_event = metadata
+                    .as_ref()
                     .map(|metadata| self.capture_accepted_event(job, eve + 1, metadata))
                     .transpose()?;
                 Ok(AcceptedPoke {
                     effects: fec,
                     durable_event,
+                    state_changed: true,
                 })
             }
-            Err(goof) => self.poke_swap(job, goof, metadata),
+            Err(goof) => self.poke_swap(job, goof, wire, cause),
         }
     }
 
@@ -2377,8 +2451,10 @@ impl Serf {
         &mut self,
         job: Noun,
         goof: Noun,
-        metadata: Option<&AcceptedEventMetadata>,
+        wire_repr: &WireRepr,
+        cause: Noun,
     ) -> Result<AcceptedPoke> {
+        let prev_arvo = self.arvo;
         let stack = &mut self.context.stack;
         let space = stack.noun_space();
         self.context.cache = Hamt::<Noun>::new(stack);
@@ -2415,17 +2491,31 @@ impl Serf {
                     .as_cell()
                     .expect("serf: poke: crud +slam returned atom");
                 let fec = cell.head().noun();
+                let next_arvo = cell.tail().noun();
+                if nouns_structurally_equal_bounded(
+                    next_arvo, prev_arvo, &space, STATE_UNCHANGED_MAX_EQ_STEPS,
+                ) {
+                    self.context.scry_stack = D(0);
+                    return Ok(AcceptedPoke {
+                        effects: fec,
+                        durable_event: None,
+                        state_changed: false,
+                    });
+                }
+                let metadata = self.prepare_accepted_event_metadata(wire_repr, cause)?;
                 let eve = self.event_num.load(Ordering::SeqCst);
 
                 unsafe {
-                    self.event_update(eve + 1, cell.tail().noun());
+                    self.event_update(eve + 1, next_arvo);
                 }
                 let durable_event = metadata
+                    .as_ref()
                     .map(|metadata| self.capture_accepted_event(ovo, eve + 1, metadata))
                     .transpose()?;
                 Ok(AcceptedPoke {
                     effects: fec,
                     durable_event,
+                    state_changed: true,
                 })
             }
             Err(goof_crud) => {
@@ -2489,7 +2579,6 @@ impl Serf {
         src = %wire.source
     ))]
     fn poke(&mut self, wire: WireRepr, cause: Noun) -> Result<AcceptedPoke> {
-        let metadata = self.prepare_accepted_event_metadata(&wire, cause)?;
         let random_bytes = rand::random::<u64>();
         let bytes = random_bytes.as_bytes()?;
         let eny: Atom = Atom::from_bytes(&mut self.context.stack, &bytes);
@@ -2503,13 +2592,13 @@ impl Serf {
 
         let event_num = D(self.event_num.load(Ordering::SeqCst) + 1);
         let base_wire_noun = wire_to_noun(&mut self.context.stack, &wire);
-        let wire = T(&mut self.context.stack, &[D(tas!(b"poke")), base_wire_noun]);
+        let wire_noun = T(&mut self.context.stack, &[D(tas!(b"poke")), base_wire_noun]);
         let poke = T(
             &mut self.context.stack,
-            &[event_num, wire, eny.as_noun(), our.as_noun(), now.as_noun(), cause],
+            &[event_num, wire_noun, eny.as_noun(), our.as_noun(), now.as_noun(), cause],
         );
 
-        self.do_poke(poke, metadata.as_ref())
+        self.do_poke(poke, &wire, cause)
     }
 
     fn prepare_accepted_event_metadata(
@@ -3349,6 +3438,37 @@ impl Serf {
         self.context.stack.flip_top_frame(0);
         log_preserve_component(event_num, "stack_flip_top_frame", flip_start.elapsed());
         self.trim_stack_free_gap(event_num);
+    }
+
+    /// Reclaims scratch `NockStack` allocations after read-only, failed, or
+    /// state-unchanged serf actions without mutating PMA or SQLite.
+    ///
+    /// # Safety
+    ///
+    /// Caller must copy any stack-allocated return value into an independent
+    /// `NounSlab` before calling this method.
+    unsafe fn reclaim_scratch_stack(&mut self) {
+        let event_num = self.event_num.load(Ordering::SeqCst);
+        self.context.scry_stack = D(0);
+        let cold_in_pma = self
+            .pma
+            .as_ref()
+            .is_some_and(|pma| self.context.cold.pma_offset(pma).is_some());
+        let stack = &mut self.context.stack;
+        stack.preserve(&mut self.context.warm);
+        stack.preserve(&mut self.context.test_jets);
+        stack.preserve(&mut self.context.hot);
+        if !cold_in_pma {
+            stack.preserve(&mut self.context.cold);
+        }
+        stack.preserve(&mut self.arvo);
+        self.flip_top_frame_and_trim_free_gap(event_num);
+        // `event_update` already resets `context.cache` to an empty HAMT on every
+        // state transition, so any entries added during a read-only peek or no-op
+        // poke live in the scratch frame that was just flipped. Allocating a fresh
+        // empty HAMT on the new frame prevents both dangling pointers and unbounded
+        // cross-peek memo retention without discarding durable state.
+        self.context.cache = Hamt::new(&mut self.context.stack);
     }
 
     fn trim_stack_free_gap(&self, event_num: u64) {
@@ -4402,6 +4522,95 @@ mod tests {
             other => {
                 panic!("kernel-hash mismatch must NOT invalidate the PMA, got {other:?}")
             }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn reclaim_scratch_stack_prevents_peek_and_noop_oom_with_and_without_pma() {
+        use crate::nockapp::wire::{SystemWire, Wire};
+
+        // 64 MiB NockStack (8M words); 200 * 512 KiB = 100 MiB of peek inputs
+        // must succeed without OOM because scratch allocations are reclaimed
+        // after every peek, checkpoint, and state-unchanged poke.
+        let tight_stack_words = 8 * 1024 * 1024;
+        let payload = Bytes::from(vec![0xCDu8; 512 * 1024]);
+
+        for use_pma in [false, true] {
+            let tmp = TempDir::new().expect("tempdir");
+            let pma = use_pma.then(|| PmaConfig {
+                path_0: tmp.path().join("0.pma"),
+                path_1: tmp.path().join("1.pma"),
+                words: 1 << 22,
+                reserved_words: None,
+                open_existing: false,
+                create_snapshots: false,
+                rotating_snapshot_interval_event_time: None,
+                restore_manifest: None,
+                gc_interval: None,
+            });
+
+            let mut serf = SerfThread::<SaveableCheckpoint>::new(
+                load_jam_bytes("test-ker.jam"),
+                None,
+                vec![],
+                tight_stack_words,
+                pma,
+                vec![],
+                TraceOpts::default(),
+            )
+            .await
+            .expect("init serf");
+
+            serf.poke(SystemWire.to_wire(), poke_request_increment())
+                .await
+                .expect("initial inc poke");
+            assert_eq!(serf.event_number.load(Ordering::SeqCst), 1);
+
+            for i in 0u64..200 {
+                // Copy a 512 KiB indirect atom onto the NockStack via peek
+                // (wrapping in a cell head so wrapper's `((soft path) arg)`
+                // rejects in O(1) without pretty-printing the atom). Total
+                // allocated input bytes (100 MiB) exceed the 64 MiB stack.
+                let mut peek_slab = NounSlab::new();
+                let blob = Atom::from_bytes(&mut peek_slab, &payload).as_noun();
+                let non_path = T(&mut peek_slab, &[blob, D(i)]);
+                let path = T(&mut peek_slab, &[non_path, D(0)]);
+                peek_slab.set_root(path);
+                let res = serf.peek(peek_slab).await;
+                assert!(
+                    matches!(res, Err(CrownError::InterpreterError(_))),
+                    "use_pma={use_pma} iter={i}: malformed peek must fail deterministically without OOMing serf, got {res:?}"
+                );
+
+                if i % 25 == 0 {
+                    let mut state_peek = NounSlab::new();
+                    let state_path = T(&mut state_peek, &[D(tas!(b"state")), D(0)]);
+                    state_peek.set_root(state_path);
+                    let _ = serf
+                        .peek(state_peek)
+                        .await
+                        .expect("valid state peek after reclaim should succeed");
+
+                    let mut noop_slab = NounSlab::new();
+                    let cause = T(&mut noop_slab, &[D(tas!(b"noop")), D(i)]);
+                    noop_slab.set_root(cause);
+                    serf.poke(SystemWire.to_wire(), noop_slab)
+                        .await
+                        .expect("noop poke should succeed");
+                }
+            }
+
+            assert_eq!(
+                serf.event_number.load(Ordering::SeqCst),
+                1,
+                "use_pma={use_pma}: noop pokes must not advance event_num"
+            );
+            serf.poke(SystemWire.to_wire(), poke_request_increment())
+                .await
+                .expect("post-reclaim inc poke should succeed");
+            assert_eq!(serf.event_number.load(Ordering::SeqCst), 2);
+            serf.stop().await.expect("stop serf");
         }
     }
 }

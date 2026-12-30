@@ -7,7 +7,6 @@ use noun_serde::{NounDecode, NounDecodeError, NounEncode};
 
 use super::common::*;
 use crate::noun_ext::{NounMathExt, NounMathExtHandle};
-use crate::structs::HoonMapIter;
 
 pub trait ZMapHasher<K, V> {
     type Output: Clone;
@@ -107,8 +106,10 @@ where
     K: NounDecode,
     V: NounDecode,
 {
-    HoonMapIter::new(&noun.in_space(space))
-        .filter(|entry| entry.is_cell())
+    let entries = crate::structs::collect_zmap_entries_strict(&noun.in_space(space))
+        .map_err(|_| NounDecodeError::Custom(format!("{context} must be a valid z-map")))?;
+    entries
+        .into_iter()
         .map(|entry| {
             let [key_raw, value_raw] = entry.uncell().map_err(|_| {
                 NounDecodeError::Custom(format!("{context} entry must be a key/value pair"))

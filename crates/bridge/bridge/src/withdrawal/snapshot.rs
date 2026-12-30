@@ -4,12 +4,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use futures::TryStreamExt;
 use nockapp_grpc::services::private_nockapp::client::PrivateNockAppGrpcClient;
 use nockchain_types::tx_engine::common::Name;
 use nockchain_types::tx_engine::v1::note::BalanceUpdate;
-use noun_serde::{NounDecode, NounEncode};
 use tracing::warn;
 use wallet_tx_builder::adapter::{
     normalize_balance_pages, NormalizeSnapshotError, NormalizedSnapshot,
@@ -55,7 +53,7 @@ pub struct ConfirmedBridgeNoteSnapshot {
 
 impl ConfirmedBridgeNoteSnapshot {
     pub fn height(&self) -> u64 {
-        self.normalized.metadata.height.0 .0
+        self.normalized.metadata.height.0.as_u64()
     }
 
     pub fn block_id(&self) -> &Tip5Hash {
@@ -125,21 +123,31 @@ impl BridgeNoteSnapshotSource for PrivateNockAppSnapshotSource {
             return Ok(Vec::new());
         }
 
-        let mut client = PrivateNockAppGrpcClient::connect(self.endpoint.clone())
+        let mut client = PrivateNockAppGrpcClient::connect_for_bridge_reader(self.endpoint.clone())
             .await
             .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
-        let mut request_index = 0i32;
         let mut pages = Vec::new();
 
         for first_name in &selectors.first_names {
-            if let Some(page) = fetch_private_balance_page(
-                &mut client, request_index, "balance-by-first-name", first_name,
-            )
-            .await?
+            let stream = client
+                .balance_by_first_name(first_name)
+                .await
+                .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
+            futures::pin_mut!(stream);
+            let before = pages.len();
+            while let Some(page) = stream
+                .try_next()
+                .await
+                .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?
             {
                 pages.push(page);
             }
-            request_index = request_index.wrapping_add(1);
+            // Even an empty balance must attest to a height and block ID.
+            if pages.len() == before {
+                return Err(BridgeError::EventMonitoring(
+                    "balance stream ended without snapshot metadata".into(),
+                ));
+            }
         }
 
         Ok(pages)
@@ -431,14 +439,17 @@ pub fn filter_spendable_inputs(
         .iter()
         .map(note_name_key)
         .collect::<BTreeSet<_>>();
-    let safe_tip = (snapshot.metadata.height.0)
+    let safe_tip = snapshot
+        .metadata
+        .height
         .0
+        .as_u64()
         .saturating_sub(nockchain_confirmation_depth);
 
     let candidates = snapshot
         .candidates
         .iter()
-        .filter(|candidate| (candidate.identity().origin_page.0).0 <= safe_tip)
+        .filter(|candidate| candidate.identity().origin_page.0.as_u64() <= safe_tip)
         .filter(|candidate| !reserved.contains(&note_name_key(&candidate.identity().name)))
         .cloned()
         .collect();
@@ -454,7 +465,7 @@ fn validate_selected_inputs_safe_in_snapshot(
     selected_inputs: &[Name],
     nockchain_confirmation_depth: u64,
 ) -> Result<(), SpendableInputValidationError> {
-    let snapshot_height = (snapshot.metadata.height.0).0;
+    let snapshot_height = snapshot.metadata.height.0.as_u64();
     let safe_tip = snapshot_height.saturating_sub(nockchain_confirmation_depth);
     let candidates = snapshot
         .candidates
@@ -475,7 +486,7 @@ fn validate_selected_inputs_safe_in_snapshot(
                 snapshot_height,
             });
         };
-        let origin_page = (origin_page.0).0;
+        let origin_page = origin_page.0.as_u64();
         if origin_page > safe_tip {
             return Err(SpendableInputValidationError::InputNotSafe {
                 name: input,
@@ -488,38 +499,6 @@ fn validate_selected_inputs_safe_in_snapshot(
     }
 
     Ok(())
-}
-
-async fn fetch_private_balance_page(
-    client: &mut PrivateNockAppGrpcClient,
-    request_index: i32,
-    root: &str,
-    value: &str,
-) -> Result<Option<BalanceUpdate>, BridgeError> {
-    let mut path_slab = NounSlab::<NockJammer>::new();
-    let path_noun = vec![root.to_string(), value.to_string()].to_noun(&mut path_slab);
-    path_slab.set_root(path_noun);
-    let path_bytes = path_slab.jam().to_vec();
-
-    let response = client
-        .peek(request_index, path_bytes)
-        .await
-        .map_err(|err| BridgeError::EventMonitoring(err.to_string()))?;
-
-    decode_private_balance_payload(response)
-}
-
-fn decode_private_balance_payload(response: Vec<u8>) -> Result<Option<BalanceUpdate>, BridgeError> {
-    let mut slab: NounSlab<NockJammer> = NounSlab::new();
-    let noun = slab
-        .cue_into(Bytes::from(response))
-        .map_err(|err| BridgeError::Runtime(format!("failed to cue balance response: {err}")))?;
-    let space = slab.noun_space();
-    let payload: Option<Option<BalanceUpdate>> =
-        Option::<Option<BalanceUpdate>>::from_noun(&noun, &space).map_err(|err| {
-            BridgeError::Runtime(format!("failed to decode private balance response: {err}"))
-        })?;
-    Ok(payload.flatten())
 }
 
 fn note_name_key(name: &Name) -> ([u64; 5], [u64; 5]) {
@@ -654,7 +633,7 @@ mod tests {
     }
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("based")
     }
 
     fn name(v: u64) -> Name {
@@ -667,7 +646,7 @@ mod tests {
             OwnedBasedNoun::try_atom(value).expect("fixture raw note-data value must be based"),
         )]);
         Note::V1(NoteV1::new(
-            BlockHeight(Belt(origin_page)),
+            BlockHeight(Belt::try_from(origin_page).expect("based")),
             name,
             note_data,
             Nicks(assets as usize),
@@ -676,7 +655,7 @@ mod tests {
 
     fn page(height: u64, block_id: u64, notes: Vec<(Name, Note)>) -> BalanceUpdate {
         BalanceUpdate {
-            height: BlockHeight(Belt(height)),
+            height: BlockHeight(Belt::try_from(height).expect("based")),
             block_id: hash(block_id),
             notes: Balance(notes),
         }
@@ -699,14 +678,14 @@ mod tests {
             ),
             page(10, 100, vec![(name(2), note_v1(name(2), 10, 7, "k", 2))]),
         ];
-        let stable = vec![page(
-            10,
-            99,
-            vec![
-                (note.clone(), note_v1(note.clone(), 10, 5, "k", 1)),
-                (name(2), note_v1(name(2), 10, 7, "k", 2)),
-            ],
-        )];
+        let stable = vec![
+            page(
+                10,
+                99,
+                vec![(note.clone(), note_v1(note.clone(), 10, 5, "k", 1))],
+            ),
+            page(10, 99, vec![(name(2), note_v1(name(2), 10, 7, "k", 2))]),
+        ];
 
         let source = Arc::new(FakeSnapshotSource::new(vec![Ok(drift), Ok(stable)]));
         let service =
@@ -1019,7 +998,7 @@ mod tests {
             .spendable_snapshot(std::slice::from_ref(&note_a))
             .expect("spendable snapshot");
 
-        assert_eq!(spendable.metadata.height, BlockHeight(Belt(40)));
+        assert_eq!(spendable.metadata.height, BlockHeight(Belt::new_const(40)));
         assert_eq!(spendable.metadata.block_id, hash(399));
         assert_eq!(spendable.candidates.len(), 1);
         assert!(matches!(

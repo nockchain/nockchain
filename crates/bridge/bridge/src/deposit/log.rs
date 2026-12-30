@@ -563,14 +563,14 @@ impl DepositLogEntry {
         })?;
         Ok(Self {
             block_height,
-            tx_id: Tip5Hash::from_be_limb_bytes(&row.tx_id)
+            tx_id: Tip5Hash::try_from_be_limb_bytes(&row.tx_id)
                 .map_err(|e| BridgeError::Runtime(format!("invalid tx_id bytes: {e}")))?,
-            as_of: Tip5Hash::from_be_limb_bytes(&row.as_of)
+            as_of: Tip5Hash::try_from_be_limb_bytes(&row.as_of)
                 .map_err(|e| BridgeError::Runtime(format!("invalid as_of bytes: {e}")))?,
             name: Name::new(
-                Tip5Hash::from_be_limb_bytes(&row.name_first)
+                Tip5Hash::try_from_be_limb_bytes(&row.name_first)
                     .map_err(|e| BridgeError::Runtime(format!("invalid name_first bytes: {e}")))?,
-                Tip5Hash::from_be_limb_bytes(&row.name_last)
+                Tip5Hash::try_from_be_limb_bytes(&row.name_last)
                     .map_err(|e| BridgeError::Runtime(format!("invalid name_last bytes: {e}")))?,
             ),
             recipient: EthAddress(recipient),
@@ -1199,7 +1199,7 @@ pub(crate) fn fetch_deposit_log_snapshot(
                 .saturating_sub(descending_index);
             let nonce = first_epoch_nonce.saturating_add(ascending_index);
 
-            let tx_hash = Tip5Hash::from_be_limb_bytes(&tx_id_bytes)
+            let tx_hash = Tip5Hash::try_from_be_limb_bytes(&tx_id_bytes)
                 .map_err(|err| BridgeError::Runtime(format!("invalid tx_id bytes: {err}")))?;
             out.push(crate::observability::tui::types::DepositLogRow {
                 nonce,
@@ -1228,7 +1228,6 @@ pub(crate) fn fetch_deposit_log_snapshot(
 mod tests {
     use std::sync::Arc;
 
-    use nockchain_math::belt::Belt;
     use tempfile::TempDir;
 
     use super::*;
@@ -1236,7 +1235,7 @@ mod tests {
 
     fn tip5(a: u64, b: u64, c: u64, d: u64, e: u64) -> Tip5Hash {
         // Helper for creating deterministic Tip5 hashes in tests.
-        Tip5Hash([Belt(a), Belt(b), Belt(c), Belt(d), Belt(e)])
+        Tip5Hash::try_from_limbs(&[a, b, c, d, e]).expect("based")
     }
 
     fn addr(byte: u8) -> EthAddress {

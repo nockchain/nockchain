@@ -5,7 +5,7 @@ use nockvm::jets::JetErr;
 use nockvm::noun::{Atom, Noun, D};
 use noun_serde::{NounDecode, NounEncode};
 
-use crate::form::belt::{based_check, Belt};
+use crate::form::belt::Belt;
 use crate::form::crypto::cheetah::{CheetahPoint, F6lt, A_ID};
 
 pub fn ser_a_pt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr> {
@@ -21,12 +21,12 @@ pub fn ser_a_pt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr
 
     for (i, belt) in pt.x.0.iter().enumerate() {
         let offset = i * 8;
-        bytes[offset..offset + 8].copy_from_slice(&belt.0.to_le_bytes());
+        bytes[offset..offset + 8].copy_from_slice(&belt.as_u64().to_le_bytes());
     }
 
     for (i, belt) in pt.y.0.iter().enumerate() {
         let offset = (i + 6) * 8;
-        bytes[offset..offset + 8].copy_from_slice(&belt.0.to_le_bytes());
+        bytes[offset..offset + 8].copy_from_slice(&belt.as_u64().to_le_bytes());
     }
 
     bytes[96] = 1;
@@ -68,26 +68,13 @@ pub fn de_a_pt_jet(context: &mut Context, subject: Noun) -> Result<Noun, JetErr>
         *word = u64::from_le_bytes(buf);
     }
 
-    if !words[..12].iter().all(|&w| based_check(w)) {
-        return Err(BAIL_EXIT);
+    let mut limbs = [Belt::zero(); 12];
+    for (dst, &w) in limbs.iter_mut().zip(&words[..12]) {
+        *dst = Belt::try_from(w).map_err(|_| BAIL_EXIT)?;
     }
 
-    let x = F6lt([
-        Belt(words[0]),
-        Belt(words[1]),
-        Belt(words[2]),
-        Belt(words[3]),
-        Belt(words[4]),
-        Belt(words[5]),
-    ]);
-    let y = F6lt([
-        Belt(words[6]),
-        Belt(words[7]),
-        Belt(words[8]),
-        Belt(words[9]),
-        Belt(words[10]),
-        Belt(words[11]),
-    ]);
+    let x = F6lt([limbs[0], limbs[1], limbs[2], limbs[3], limbs[4], limbs[5]]);
+    let y = F6lt([limbs[6], limbs[7], limbs[8], limbs[9], limbs[10], limbs[11]]);
 
     let pt = CheetahPoint { x, y, inf: false };
     if !pt.in_curve() {
@@ -166,7 +153,7 @@ mod tests {
     fn test_ser_a_pt_off_curve_fails() {
         let mut context = init_context();
         let mut bad = A_GEN;
-        bad.x.0[0] = Belt(bad.x.0[0].0.wrapping_add(1));
+        bad.x.0[0] = bad.x.0[0] + Belt::one();
         assert!(!bad.in_curve(), "test point must be off-curve");
 
         let bad_noun = bad.to_noun(&mut context.stack);
@@ -181,17 +168,17 @@ mod tests {
     fn test_de_a_pt_off_curve_fails() {
         let mut context = init_context();
         let mut bad = A_GEN;
-        bad.x.0[0] = Belt(bad.x.0[0].0.wrapping_add(1));
+        bad.x.0[0] = bad.x.0[0] + Belt::one();
         assert!(!bad.in_curve(), "test point must be off-curve");
 
         let mut bytes = [0u8; 104];
         for (i, belt) in bad.x.0.iter().enumerate() {
             let offset = i * 8;
-            bytes[offset..offset + 8].copy_from_slice(&belt.0.to_le_bytes());
+            bytes[offset..offset + 8].copy_from_slice(&belt.as_u64().to_le_bytes());
         }
         for (i, belt) in bad.y.0.iter().enumerate() {
             let offset = (i + 6) * 8;
-            bytes[offset..offset + 8].copy_from_slice(&belt.0.to_le_bytes());
+            bytes[offset..offset + 8].copy_from_slice(&belt.as_u64().to_le_bytes());
         }
         bytes[96] = 1;
 
@@ -232,13 +219,13 @@ mod tests {
             let word = if i == 0 {
                 crate::form::belt::PRIME
             } else {
-                belt.0
+                belt.as_u64()
             };
             bytes[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
         }
         for (i, belt) in A_GEN.y.0.iter().enumerate() {
             let offset = (i + 6) * 8;
-            bytes[offset..offset + 8].copy_from_slice(&belt.0.to_le_bytes());
+            bytes[offset..offset + 8].copy_from_slice(&belt.as_u64().to_le_bytes());
         }
         bytes[96] = 1;
         let atom = Atom::from_bytes(&mut context.stack, &bytes[..97]);

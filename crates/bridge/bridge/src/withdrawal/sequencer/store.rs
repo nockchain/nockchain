@@ -7,7 +7,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use nockapp::noun::slab::{NockJammer, NounSlab};
-use nockapp::{Bytes, NounAllocator};
+use nockapp::NounAllocator;
 use noun_serde::{NounDecode, NounEncode};
 use prost::Message;
 use thiserror::Error;
@@ -5500,7 +5500,7 @@ fn ensure_tracked_withdrawal_ordering_tx(
             "withdrawal nonce {} is already assigned to {:?}",
             withdrawal_nonce,
             WithdrawalId {
-                as_of: Tip5Hash::from_be_limb_bytes(&existing.withdrawal_id_as_of).map_err(
+                as_of: Tip5Hash::try_from_be_limb_bytes(&existing.withdrawal_id_as_of).map_err(
                     |err| BridgeError::Runtime(format!("invalid stored sequencer as_of: {err}")),
                 )?,
                 base_event_id: existing.withdrawal_id_base_event_id.into(),
@@ -6692,9 +6692,15 @@ pub(crate) fn jam_transaction(
 pub(crate) fn cue_transaction(
     bytes: Vec<u8>,
 ) -> Result<nockchain_types::v1::Transaction, BridgeError> {
+    const STORE_CUE_MAX_NODES: usize = 4_000_000;
+    const STORE_CUE_MAX_DEPTH: usize = 65_536;
+    const STORE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = STORE_CUE_MAX_NODES;
     let noun = slab
-        .cue_into(Bytes::from(bytes))
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, STORE_CUE_MAX_DEPTH, STORE_CUE_MAX_LOGICAL_NODES,
+        )
         .map_err(|err| BridgeError::Runtime(format!("failed to cue transaction jam: {err}")))?;
     let space = slab.noun_space();
     nockchain_types::v1::Transaction::from_noun(&noun, &space)
@@ -6709,9 +6715,15 @@ fn jam_selected_inputs(inputs: &[nockchain_types::v1::Name]) -> Result<Vec<u8>, 
 }
 
 fn cue_selected_inputs(bytes: Vec<u8>) -> Result<Vec<nockchain_types::v1::Name>, BridgeError> {
+    const STORE_CUE_MAX_NODES: usize = 4_000_000;
+    const STORE_CUE_MAX_DEPTH: usize = 65_536;
+    const STORE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = STORE_CUE_MAX_NODES;
     let noun = slab
-        .cue_into(Bytes::from(bytes))
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, STORE_CUE_MAX_DEPTH, STORE_CUE_MAX_LOGICAL_NODES,
+        )
         .map_err(|err| BridgeError::Runtime(format!("failed to cue selected inputs jam: {err}")))?;
     let space = slab.noun_space();
     Vec::<nockchain_types::v1::Name>::from_noun(&noun, &space)
@@ -6766,7 +6778,7 @@ fn tip5_to_bytes(hash: &Tip5Hash) -> Vec<u8> {
 
 /// Converts a stored byte slice back into a Tip5 hash.
 fn tip5_from_bytes(bytes: &[u8]) -> Result<Tip5Hash, BridgeError> {
-    Tip5Hash::from_be_limb_bytes(bytes)
+    Tip5Hash::try_from_be_limb_bytes(bytes)
         .map_err(|err| BridgeError::Runtime(format!("failed to decode Tip5Hash: {err}")))
 }
 
@@ -6814,7 +6826,8 @@ mod tests {
     }
 
     fn shifted_hash(hash: &Tip5Hash, delta: u64) -> Tip5Hash {
-        Tip5Hash(hash.0.map(|belt| Belt(belt.0.wrapping_add(delta))))
+        let delta_belt = Belt::try_from(delta).expect("test delta must be based");
+        Tip5Hash(hash.0.map(|belt| belt + delta_belt))
     }
 
     fn shifted_name(name: &nockchain_types::v1::Name, delta: u64) -> nockchain_types::v1::Name {
@@ -6861,33 +6874,18 @@ mod tests {
 
     fn sample_withdrawal_id(seed: u64) -> WithdrawalId {
         WithdrawalId {
-            as_of: Tip5Hash([
-                Belt(seed + 1),
-                Belt(seed + 2),
-                Belt(seed + 3),
-                Belt(seed + 4),
-                Belt(seed + 5),
-            ]),
+            as_of: Tip5Hash::try_from_limbs(&[seed + 1, seed + 2, seed + 3, seed + 4, seed + 5])
+                .expect("based"),
             base_event_id: sample_base_event_id(seed as u8),
         }
     }
 
     fn sample_name(seed: u64) -> nockchain_types::v1::Name {
         nockchain_types::v1::Name::new(
-            Tip5Hash([
-                Belt(seed + 101),
-                Belt(seed + 102),
-                Belt(seed + 103),
-                Belt(seed + 104),
-                Belt(seed + 105),
-            ]),
-            Tip5Hash([
-                Belt(seed + 201),
-                Belt(seed + 202),
-                Belt(seed + 203),
-                Belt(seed + 204),
-                Belt(seed + 205),
-            ]),
+            Tip5Hash::try_from_limbs(&[seed + 101, seed + 102, seed + 103, seed + 104, seed + 105])
+                .expect("based"),
+            Tip5Hash::try_from_limbs(&[seed + 201, seed + 202, seed + 203, seed + 204, seed + 205])
+                .expect("based"),
         )
     }
 
@@ -6899,26 +6897,28 @@ mod tests {
         let transaction = sample_transaction(seed);
         WithdrawalProposalData {
             id: sample_withdrawal_id(seed),
-            recipient: Tip5Hash([
-                Belt(seed + 301),
-                Belt(seed + 302),
-                Belt(seed + 303),
-                Belt(seed + 304),
-                Belt(seed + 305),
-            ]),
+            recipient: Tip5Hash::try_from_limbs(&[
+                seed + 301,
+                seed + 302,
+                seed + 303,
+                seed + 304,
+                seed + 305,
+            ])
+            .expect("based"),
             amount: 9_000 + seed,
             burned_amount: 10_000 + seed,
             base_batch_end: 80 + seed,
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 500 + epoch,
-                block_id: Tip5Hash([
-                    Belt(seed + 401),
-                    Belt(seed + 402),
-                    Belt(seed + 403),
-                    Belt(seed + 404),
-                    Belt(seed + 405),
-                ]),
+                block_id: Tip5Hash::try_from_limbs(&[
+                    seed + 401,
+                    seed + 402,
+                    seed + 403,
+                    seed + 404,
+                    seed + 405,
+                ])
+                .expect("based"),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -9082,13 +9082,9 @@ mod tests {
     ) -> (WithdrawalProposalData, Tip5Hash) {
         let proposal = sample_proposal(seed, 0);
         let proposal_hash = proposal.proposal_hash().expect("proposal hash");
-        let confirmed_block_id = Tip5Hash([
-            Belt(seed + 900),
-            Belt(seed + 901),
-            Belt(seed + 902),
-            Belt(seed + 903),
-            Belt(seed + 904),
-        ]);
+        let confirmed_block_id =
+            Tip5Hash::try_from_limbs(&[seed + 900, seed + 901, seed + 902, seed + 903, seed + 904])
+                .expect("based");
 
         source
             .ensure_tracked_withdrawal_ordering(&tracked_from_proposal(&proposal, withdrawal_nonce))
@@ -10713,7 +10709,13 @@ mod tests {
         let (_dir, service) = open_service().await;
         let proposal_a = sample_proposal(26, 0);
         let proposal_b = sample_proposal(27, 0);
-        let confirmed_block_id = Tip5Hash([Belt(901), Belt(902), Belt(903), Belt(904), Belt(905)]);
+        let confirmed_block_id = Tip5Hash([
+            Belt::new_const(901),
+            Belt::new_const(902),
+            Belt::new_const(903),
+            Belt::new_const(904),
+            Belt::new_const(905),
+        ]);
 
         service
             .ensure_tracked_withdrawal_ordering(&tracked_from_proposal(&proposal_a, 1))
@@ -10991,8 +10993,20 @@ mod tests {
         let (_dir, service) = open_service().await;
         let proposal_a = sample_proposal(10, 0);
         let proposal_b = sample_proposal(20, 0);
-        let block_a = Tip5Hash([Belt(900), Belt(901), Belt(902), Belt(903), Belt(904)]);
-        let block_b = Tip5Hash([Belt(910), Belt(911), Belt(912), Belt(913), Belt(914)]);
+        let block_a = Tip5Hash([
+            Belt::new_const(900),
+            Belt::new_const(901),
+            Belt::new_const(902),
+            Belt::new_const(903),
+            Belt::new_const(904),
+        ]);
+        let block_b = Tip5Hash([
+            Belt::new_const(910),
+            Belt::new_const(911),
+            Belt::new_const(912),
+            Belt::new_const(913),
+            Belt::new_const(914),
+        ]);
 
         for (proposal, nonce) in [(&proposal_a, 1_u64), (&proposal_b, 2_u64)] {
             service
@@ -11065,7 +11079,13 @@ mod tests {
             .record_submit_outcome(&proposal, WithdrawalState::MempoolAccepted, 1, 111, None)
             .await
             .expect("record mempool-accepted submit outcome");
-        let confirmed_block_id = Tip5Hash([Belt(900), Belt(901), Belt(902), Belt(903), Belt(904)]);
+        let confirmed_block_id = Tip5Hash([
+            Belt::new_const(900),
+            Belt::new_const(901),
+            Belt::new_const(902),
+            Belt::new_const(903),
+            Belt::new_const(904),
+        ]);
         service
             .record_tx_confirmed(&proposal, 777, confirmed_block_id.clone())
             .await
@@ -11166,7 +11186,13 @@ mod tests {
     async fn confirmed_sequencer_state_persists_without_rebuild() {
         let (_dir, service) = open_service().await;
         let proposal = sample_proposal(60, 2);
-        let confirmed_block_id = Tip5Hash([Belt(990), Belt(991), Belt(992), Belt(993), Belt(994)]);
+        let confirmed_block_id = Tip5Hash([
+            Belt::new_const(990),
+            Belt::new_const(991),
+            Belt::new_const(992),
+            Belt::new_const(993),
+            Belt::new_const(994),
+        ]);
 
         service
             .ensure_tracked_withdrawal_ordering(&tracked_from_proposal(&proposal, 1))

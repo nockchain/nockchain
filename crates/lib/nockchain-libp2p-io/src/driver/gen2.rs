@@ -216,7 +216,10 @@ pub(super) async fn handle_outbound_request_failure_with_dispatcher(
         .lock()
         .await
         .remove_outbound_request(request_id);
-    driver_state.lock().await.record_request_failure(peer);
+    let local_resource_limit = is_local_resource_limit_error(&error);
+    if !local_resource_limit {
+        driver_state.lock().await.record_request_failure(peer);
+    }
     // Only an elders request failure releases the elders slot.
     let failed_elders_request = request_context.as_ref().is_some_and(|context| {
         matches!(&context.request, NockchainRequest::BatchRequest { items, .. }
@@ -228,10 +231,18 @@ pub(super) async fn handle_outbound_request_failure_with_dispatcher(
     if failed_elders_request {
         driver_state.lock().await.clear_elders_inflight(&peer);
     }
-    if peer_exclusions.record_peer_request_failure(peer) {
+    if !local_resource_limit && peer_exclusions.record_peer_request_failure(peer) {
         metrics.request_peer_cooldowns_created.increment();
     }
     let timed_out = matches!(&error, request_response::OutboundFailure::Timeout);
+    let malformed_response = matches!(
+        &error,
+        request_response::OutboundFailure::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported
+            )
+    );
     let transient_failure = transient_outbound_failure(&error);
     let exhausted_transient_retry = transient_failure
         && request_context
@@ -240,7 +251,7 @@ pub(super) async fn handle_outbound_request_failure_with_dispatcher(
     let mut skip_transient_retry = false;
     let mut retry_item_filter = None;
 
-    if timed_out || exhausted_transient_retry {
+    if timed_out || exhausted_transient_retry || malformed_response {
         if let Some(request_context) = request_context.as_ref() {
             match &request_context.request {
                 NockchainRequest::BatchRequest { items, .. } => {
@@ -579,13 +590,39 @@ pub(super) async fn queue_block_height_retry_to_alternate_peer(
     )
     .await
 }
+pub(super) fn is_local_resource_limit_error(error: &request_response::OutboundFailure) -> bool {
+    let request_response::OutboundFailure::Io(io_err) = error else {
+        return false;
+    };
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::Unsupported
+    ) {
+        return false;
+    }
+    let lower = io_err.to_string().to_ascii_lowercase();
+    if io_err.kind() == std::io::ErrorKind::TimedOut
+        && lower.contains("global codec")
+        && (lower.contains("budget exhausted") || lower.contains("upgrade queue full"))
+    {
+        return true;
+    }
+    lower.contains("max") && (lower.contains("sub-stream") || lower.contains("stream"))
+}
+
 pub(super) fn transient_outbound_failure(error: &request_response::OutboundFailure) -> bool {
-    matches!(
-        error,
+    match error {
         request_response::OutboundFailure::Timeout
-            | request_response::OutboundFailure::ConnectionClosed
-            | request_response::OutboundFailure::Io(_)
-    )
+        | request_response::OutboundFailure::ConnectionClosed => true,
+        request_response::OutboundFailure::Io(io_err) => !matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported
+        ),
+        _ => false,
+    }
 }
 pub(super) fn retryable_batch_error_class(error: Option<BatchErrorClass>) -> bool {
     matches!(
@@ -923,4 +960,43 @@ pub(super) async fn handle_request_response(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_data_cannot_spoof_local_resource_limit_or_transient_retry() {
+        for spoofed in [
+            "unknown variant `global codec budget exhausted`, expected `Ack` or `BatchResult`",
+            "unknown variant `global codec large-read upgrade queue full`",
+            "unknown variant `max sub-stream`",
+        ] {
+            let err = request_response::OutboundFailure::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                spoofed,
+            ));
+            assert!(
+                !is_local_resource_limit_error(&err),
+                "InvalidData must never classify as local resource limit: {spoofed}"
+            );
+            assert!(
+                !transient_outbound_failure(&err),
+                "InvalidData must not retry back to the same peer: {spoofed}"
+            );
+        }
+
+        let local_codec_budget = request_response::OutboundFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "global codec large-read budget exhausted",
+        ));
+        assert!(is_local_resource_limit_error(&local_codec_budget));
+        assert!(transient_outbound_failure(&local_codec_budget));
+
+        let local_substream =
+            request_response::OutboundFailure::Io(std::io::Error::other("reached max sub-streams"));
+        assert!(is_local_resource_limit_error(&local_substream));
+        assert!(transient_outbound_failure(&local_substream));
+    }
 }

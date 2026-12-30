@@ -134,11 +134,11 @@ pub fn normalize_balance_pages(
     )?;
 
     let mut deduped = BTreeMap::<NoteNameKey, CandidateNote>::new();
-    let snapshot_height = (metadata.height.0).0;
+    let snapshot_height = metadata.height.0.as_u64();
     for page in pages {
         for (name, note) in &page.notes.0 {
             let candidate = CandidateNote::from_note(name, note);
-            let origin_page = (candidate.identity().origin_page.0).0;
+            let origin_page = candidate.identity().origin_page.0.as_u64();
             if origin_page > snapshot_height {
                 return Err(
                     CandidateNormalizationError::NoteOriginExceedsSnapshotHeight {
@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn name(v: u64) -> Name {
@@ -221,7 +221,7 @@ mod tests {
             OwnedBasedNoun::try_atom(value).expect("fixture raw note-data value must be based"),
         )]);
         Note::V1(NoteV1::new(
-            BlockHeight(Belt(origin_page)),
+            BlockHeight(Belt::try_from(origin_page).expect("valid test height")),
             name,
             note_data,
             Nicks(assets as usize),
@@ -230,7 +230,7 @@ mod tests {
 
     fn page(height: u64, block_id: u64, notes: Vec<(Name, Note)>) -> BalanceUpdate {
         BalanceUpdate {
-            height: BlockHeight(Belt(height)),
+            height: BlockHeight(Belt::try_from(height).expect("valid test height")),
             block_id: hash(block_id),
             notes: Balance(notes),
         }
@@ -244,7 +244,7 @@ mod tests {
 
         let normalized = normalize_balance_pages(&[p1, p2]).expect("normalized");
         assert_eq!(normalized.candidates.len(), 1);
-        assert_eq!(normalized.metadata.height, BlockHeight(Belt(10)));
+        assert_eq!(normalized.metadata.height, BlockHeight(Belt::new_const(10)));
         assert_eq!(normalized.metadata.block_id, hash(99));
     }
 

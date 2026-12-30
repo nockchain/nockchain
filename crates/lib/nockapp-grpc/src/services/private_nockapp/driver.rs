@@ -1,7 +1,7 @@
 use nockapp::driver::{make_driver, IODriverFn, NockAppHandle};
 use nockapp::noun::slab::NounSlab;
 use nockapp::wire::{WireRepr, WireTag as AppWireTag};
-use nockapp::{Bytes, NockAppError, Noun};
+use nockapp::{NockAppError, Noun};
 use nockvm::noun::{NounAllocator, NounSpace, D, T};
 use nockvm_macros::tas;
 use noun_serde::prelude::*;
@@ -155,7 +155,8 @@ pub fn grpc_listener_driver(addr: String) -> IODriverFn {
                             //  [%grpc-bind result=*]
                             //  on wire /grpc/1/pid/typ
                             let mut payload_slab: NounSlab = NounSlab::new();
-                            let res_noun = payload_slab.cue_into(Bytes::from(jam_bytes))?;
+                            let res_noun =
+                                super::cue_private_payload(&mut payload_slab, &jam_bytes)?;
                             let tag_noun = "grpc-bind".to_string().to_noun(&mut payload_slab);
                             let cause = T(&mut payload_slab, &[tag_noun, res_noun]);
                             payload_slab.set_root(cause);

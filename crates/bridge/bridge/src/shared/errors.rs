@@ -61,6 +61,9 @@ pub enum BridgeError {
     #[error("Event monitoring failed: {0}")]
     EventMonitoring(String),
 
+    #[error("Failed to cue Nockchain response: {0}")]
+    NockResponseCue(#[from] nockapp::noun::slab::CueError),
+
     #[error("Value conversion failed: {0}")]
     ValueConversion(String),
 

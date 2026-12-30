@@ -252,6 +252,7 @@ impl NoteDataEntry {
         noun: Noun,
         space: &NounSpace,
     ) -> Result<Self, NounDecodeError> {
+        validate_note_data_key(&key)?;
         let value = NoteDataValue::decode_for_key(&key, noun, space).map_err(|err| {
             NounDecodeError::Custom(format!(
                 "failed to decode note-data blob for key {key:?}: {err}"
@@ -334,9 +335,17 @@ impl NoteDataValue {
                     .ok_or_else(|| V1NounEncodeError::new("failed to encode bridge-deposit"))
             }
             Self::BridgeWithdrawal(bridge) => {
-                if !bridge.beid.iter().all(|belt| based_check(belt.0))
-                    || !bridge.base_hash.0.iter().all(|belt| based_check(belt.0))
-                    || !bridge.lock_root.0.iter().all(|belt| based_check(belt.0))
+                if !bridge.beid.iter().all(|belt| based_check(belt.as_u64()))
+                    || !bridge
+                        .base_hash
+                        .0
+                        .iter()
+                        .all(|belt| based_check(belt.as_u64()))
+                    || !bridge
+                        .lock_root
+                        .0
+                        .iter()
+                        .all(|belt| based_check(belt.as_u64()))
                     || !based_check(bridge.base_batch_end)
                 {
                     return Err(V1NounEncodeError::new(
@@ -363,15 +372,16 @@ impl NoteDataValue {
     ) -> Result<Self, NounDecodeError> {
         Ok(match key {
             NOTE_DATA_KEY_LOCK => match LockPayloadNoun::from_noun(&raw_value, space) {
-                Ok(LockPayloadNoun::V0(lock)) => Self::Lock {
+                Ok(LockPayloadNoun::V0(lock)) if lock_is_based(&lock) => Self::Lock {
                     lock: Box::new(lock),
                 },
-                Err(_) => Self::raw_noun_value(raw_value, space)?,
+                _ => Self::raw_noun_value(raw_value, space)?,
             },
             NOTE_DATA_KEY_BRIDGE_DEPOSIT => {
                 match BridgeDepositPayloadNoun::from_noun(&raw_value, space) {
                     Ok(BridgeDepositPayloadNoun::V0(network, evm_address_based))
-                        if network == BRIDGE_DEPOSIT_NETWORK_BASE =>
+                        if network == BRIDGE_DEPOSIT_NETWORK_BASE
+                            && evm_address_based.iter().all(|&word| based_check(word)) =>
                     {
                         Self::BridgeDeposit(BridgeDepositNoteData { evm_address_based })
                     }
@@ -385,18 +395,29 @@ impl NoteDataValue {
                         base_hash,
                         lock_root,
                         base_batch_end,
-                    )) => Self::BridgeWithdrawal(BridgeWithdrawalNoteData {
-                        beid,
-                        base_hash,
-                        lock_root,
-                        base_batch_end,
-                    }),
-                    Err(_) => Self::raw_noun_value(raw_value, space)?,
+                    )) if based_check(base_batch_end) => {
+                        Self::BridgeWithdrawal(BridgeWithdrawalNoteData {
+                            beid,
+                            base_hash,
+                            lock_root,
+                            base_batch_end,
+                        })
+                    }
+                    _ => Self::raw_noun_value(raw_value, space)?,
                 }
             }
             _ => Self::raw_noun_value(raw_value, space)?,
         })
     }
+}
+
+fn lock_is_based(lock: &Lock) -> bool {
+    lock.flatten_spend_conditions().iter().all(|sc| {
+        sc.0.iter().all(|prim| match prim {
+            crate::tx_engine::v1::LockPrimitive::Pkh(pkh) => based_check(pkh.m),
+            _ => true,
+        })
+    })
 }
 
 impl From<OwnedBasedNoun> for NoteDataValue {
@@ -477,6 +498,7 @@ impl NounDecode for NoteData {
                         "failed to convert note-data key to string: {err}"
                     ))
                 })?;
+                validate_note_data_key(&key)?;
 
                 let raw_value = raw_value.noun();
                 let value =
@@ -602,6 +624,44 @@ mod tests {
             err.to_string()
                 .contains("owned based noun atom exceeded u64 range"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn typed_note_data_rejects_non_based_fields() {
+        let mut stack = NockStack::new(8 << 10 << 10, 0);
+        let deposit =
+            BridgeDepositPayloadNoun::V0(BRIDGE_DEPOSIT_NETWORK_BASE.to_string(), [1, PRIME, 3])
+                .to_noun(&mut stack);
+        let space = stack.noun_space();
+        assert!(
+            NoteData::from_noun_entry_value(&deposit, NOTE_DATA_KEY_BRIDGE_DEPOSIT, &space)
+                .is_err(),
+            "non-based evm_address_based limb must be rejected"
+        );
+
+        let withdrawal = BridgeWithdrawalPayloadNoun::V0(
+            vec![Belt::new_const(1)],
+            Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("valid hash"),
+            Hash::try_from_limbs(&[6, 7, 8, 9, 10]).expect("valid hash"),
+            PRIME,
+        )
+        .to_noun(&mut stack);
+        let space = stack.noun_space();
+        assert!(
+            NoteData::from_noun_entry_value(&withdrawal, NOTE_DATA_KEY_BRIDGE_WITHDRAWAL, &space)
+                .is_err(),
+            "non-based base_batch_end must be rejected"
+        );
+
+        // Oversized (> 8 byte) note-data keys must be rejected by NoteData::from_noun.
+        let bad_key = make_tas(&mut stack, "toolongkey").as_noun();
+        let entry = nockvm::noun::T(&mut stack, &[bad_key, D(7)]);
+        let map = nockvm::noun::T(&mut stack, &[entry, D(0), D(0)]);
+        let space = stack.noun_space();
+        assert!(
+            NoteData::from_noun(&map, &space).is_err(),
+            "non-based oversized note-data key must be rejected"
         );
     }
 }

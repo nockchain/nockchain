@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use libp2p::peer_store::Store;
 use libp2p::request_response::ResponseChannel;
 use libp2p::{PeerId, Swarm};
 use nockapp::NockAppError;
@@ -17,8 +17,24 @@ use crate::ip_block::{ExclusionOutcome, PeerExclusions};
 use crate::messages::{NockchainRequest, NockchainResponse};
 use crate::metrics::NockchainP2PMetrics;
 use crate::p2p_state::{OutboundRequestContext, P2PState};
-use crate::p2p_util::{log_fail2ban_ipv4, log_fail2ban_ipv6};
+use crate::p2p_util::{log_fail2ban_ipv4, log_fail2ban_ipv6, MultiaddrExt};
 use crate::tracked_join_set::TrackedJoinSet;
+
+pub(super) fn is_fail2ban_safe_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !is_link_local && !v6.is_multicast()
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum SwarmAction {
@@ -335,28 +351,37 @@ pub(super) async fn process_swarm_action(
             warn!("SAction: Blocking peer {peer_id}");
             swarm.behaviour_mut().allow_block_list.block_peer(peer_id);
             {
-                let peer_addresses = swarm
-                    .behaviour_mut()
-                    .peer_store
-                    .store()
-                    .addresses_of_peer(&peer_id);
-                if let Some(peer_multi_addrs) = peer_addresses {
-                    for multi_addr in peer_multi_addrs {
-                        for protocol in multi_addr.iter() {
-                            match protocol {
-                                libp2p::core::multiaddr::Protocol::Ip4(ip) => {
-                                    log_fail2ban_ipv4(&peer_id, &ip);
-                                }
-                                libp2p::core::multiaddr::Protocol::Ip6(ip) => {
-                                    log_fail2ban_ipv6(&peer_id, &ip);
-                                }
-                                _ => {}
+                let verified_ips: BTreeSet<IpAddr> = {
+                    let state = driver_state.lock().await;
+                    let mut ips = BTreeSet::new();
+                    if let Some(conns) = state.peer_connections.get(&peer_id) {
+                        for addr in conns.values() {
+                            if let Some(ip) = addr.canonical_ip_addr() {
+                                ips.insert(ip);
                             }
                         }
                     }
-                } else {
-                    error!("Failed to get peer IP address for peer id: {peer_id}");
+                    if let Some(recent_addr) = state.peer_abuse_address(&peer_id) {
+                        if let Some(ip) = recent_addr.canonical_ip_addr() {
+                            ips.insert(ip);
+                        }
+                    }
+                    ips
                 };
+                if verified_ips.is_empty() {
+                    error!("Failed to get verified transport IP address for peer id: {peer_id}");
+                } else {
+                    for ip in verified_ips {
+                        if !is_fail2ban_safe_ip(ip) || peer_exclusions.is_ip_allowlisted(&ip) {
+                            trace!("Skipping non-routable or allowlisted fail2ban IP {ip} for peer {peer_id}");
+                            continue;
+                        }
+                        match ip {
+                            IpAddr::V4(v4) => log_fail2ban_ipv4(&peer_id, &v4),
+                            IpAddr::V6(v6) => log_fail2ban_ipv6(&peer_id, &v6),
+                        }
+                    }
+                }
             }
             let _ = swarm.disconnect_peer_id(peer_id);
             Ok(())

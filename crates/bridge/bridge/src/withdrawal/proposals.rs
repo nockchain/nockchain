@@ -1295,7 +1295,7 @@ fn record_withdrawal_projection_cursor_metrics(cursor: &KernelProjectionCursor) 
 impl WithdrawalRow {
     fn withdrawal_id(&self) -> Result<WithdrawalId, BridgeError> {
         Ok(WithdrawalId {
-            as_of: Tip5Hash::from_be_limb_bytes(&self.base_as_of)
+            as_of: Tip5Hash::try_from_be_limb_bytes(&self.base_as_of)
                 .map_err(|err| BridgeError::Runtime(format!("invalid withdrawal as_of: {err}")))?,
             base_event_id: self.base_event_id.clone().into(),
         })
@@ -1310,7 +1310,7 @@ impl WithdrawalRow {
     }
 
     fn try_into_tracked_request(self) -> Result<TrackedWithdrawalRequest, BridgeError> {
-        let recipient = Tip5Hash::from_be_limb_bytes(&self.recipient)
+        let recipient = Tip5Hash::try_from_be_limb_bytes(&self.recipient)
             .map_err(|err| BridgeError::Runtime(format!("invalid withdrawal recipient: {err}")))?;
         let amount = u64::try_from(self.gross_burned_amount)
             .map_err(|err| BridgeError::ValueConversion(format!("amount overflow: {err}")))?;
@@ -1331,7 +1331,7 @@ impl WithdrawalRow {
         &self,
         request: &NockWithdrawalRequestKernelData,
     ) -> Result<bool, BridgeError> {
-        let recipient = Tip5Hash::from_be_limb_bytes(&self.recipient)
+        let recipient = Tip5Hash::try_from_be_limb_bytes(&self.recipient)
             .map_err(|err| BridgeError::Runtime(format!("invalid withdrawal recipient: {err}")))?;
         let amount = u64::try_from(self.gross_burned_amount)
             .map_err(|err| BridgeError::ValueConversion(format!("amount overflow: {err}")))?;
@@ -2306,7 +2306,7 @@ fn withdrawal_row_to_tui_row(row: WithdrawalRow) -> Result<WithdrawalTuiRow, Bri
     let id = row.withdrawal_id()?;
     let state = parse_state_tag(&row.state)?;
     let recipient = Some(
-        Tip5Hash::from_be_limb_bytes(&row.recipient)
+        Tip5Hash::try_from_be_limb_bytes(&row.recipient)
             .map_err(|err| BridgeError::Runtime(format!("invalid withdrawal recipient: {err}")))?,
     );
     let amount = Some(
@@ -2356,7 +2356,7 @@ fn build_live_withdrawal_view(
     Ok(Some(LiveWithdrawalView {
         id,
         recipient: Some(
-            Tip5Hash::from_be_limb_bytes(&row.recipient).map_err(|err| {
+            Tip5Hash::try_from_be_limb_bytes(&row.recipient).map_err(|err| {
                 BridgeError::Runtime(format!("invalid withdrawal recipient: {err}"))
             })?,
         ),
@@ -2543,10 +2543,22 @@ mod tests {
     fn sample_request() -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(0xaa),
-            recipient: Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
+            recipient: Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
             amount: 123_456,
             base_batch_end: 777,
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         }
     }
 
@@ -2556,10 +2568,22 @@ mod tests {
     ) -> NockWithdrawalRequestKernelData {
         NockWithdrawalRequestKernelData {
             base_event_id: sample_base_event_id(event_start),
-            recipient: Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
+            recipient: Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
             amount: 123_456 + u64::from(event_start),
             base_batch_end,
-            as_of: Tip5Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            as_of: Tip5Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         }
     }
 
@@ -2596,7 +2620,13 @@ mod tests {
             epoch,
             snapshot: WithdrawalSnapshot {
                 height: 42 + epoch,
-                block_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             },
             selected_inputs: transaction.normalized_input_names(),
             transaction,
@@ -2728,7 +2758,13 @@ mod tests {
             .mark_proposal_confirmed(
                 &proposal,
                 123,
-                Tip5Hash([Belt(51), Belt(52), Belt(53), Belt(54), Belt(55)]),
+                Tip5Hash([
+                    Belt::new_const(51),
+                    Belt::new_const(52),
+                    Belt::new_const(53),
+                    Belt::new_const(54),
+                    Belt::new_const(55),
+                ]),
             )
             .await
             .expect("mark confirmed");
@@ -3031,7 +3067,13 @@ mod tests {
             .mark_proposal_confirmed(
                 &confirmed,
                 123,
-                Tip5Hash([Belt(51), Belt(52), Belt(53), Belt(54), Belt(55)]),
+                Tip5Hash([
+                    Belt::new_const(51),
+                    Belt::new_const(52),
+                    Belt::new_const(53),
+                    Belt::new_const(54),
+                    Belt::new_const(55),
+                ]),
             )
             .await
             .expect("confirmed");

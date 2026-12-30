@@ -1,11 +1,16 @@
 use nockchain_math::belt::*;
+use nockchain_math::noun_ext::NounMathExt;
 use nockvm::interpreter::Context;
 use nockvm::jets::bits::util::rip;
-use nockvm::jets::util::{bite, slot, BAIL_FAIL};
+use nockvm::jets::util::{bite, slot};
 use nockvm::jets::{JetErr, Result};
 use nockvm::mem::NockStack;
 use nockvm::noun::{Atom, Noun, NounSpace, D, NO, T, YES};
-use tracing::debug;
+
+#[inline(always)]
+fn decode_belt(noun: Noun, space: &NounSpace) -> std::result::Result<Belt, JetErr> {
+    noun.as_belt(space).map_err(|_| JetErr::Punt)
+}
 
 // base field jets
 //
@@ -26,14 +31,8 @@ pub fn badd_jet(context: &mut Context, subject: Noun) -> Result {
     let a = slot(sam, 2, &space)?;
     let b = slot(sam, 3, &space)?;
 
-    let (Ok(a_atom), Ok(b_atom)) = (a.as_atom(), b.as_atom()) else {
-        debug!("a or b was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let (a_belt, b_belt): (Belt, Belt) = (
-        a_atom.in_space(&space).as_u64()?.into(),
-        b_atom.in_space(&space).as_u64()?.into(),
-    );
+    let a_belt = decode_belt(a, &space)?;
+    let b_belt = decode_belt(b, &space)?;
     Ok(Atom::new(&mut context.stack, (a_belt + b_belt).into()).as_noun())
 }
 
@@ -43,14 +42,8 @@ pub fn bsub_jet(context: &mut Context, subject: Noun) -> Result {
     let a = slot(sam, 2, &space)?;
     let b = slot(sam, 3, &space)?;
 
-    let (Ok(a_atom), Ok(b_atom)) = (a.as_atom(), b.as_atom()) else {
-        debug!("a or b was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let (a_belt, b_belt): (Belt, Belt) = (
-        a_atom.in_space(&space).as_u64()?.into(),
-        b_atom.in_space(&space).as_u64()?.into(),
-    );
+    let a_belt = decode_belt(a, &space)?;
+    let b_belt = decode_belt(b, &space)?;
 
     Ok(Atom::new(&mut context.stack, (a_belt - b_belt).into()).as_noun())
 }
@@ -58,11 +51,7 @@ pub fn bsub_jet(context: &mut Context, subject: Noun) -> Result {
 pub fn bneg_jet(context: &mut Context, subject: Noun) -> Result {
     let space = context.stack.noun_space();
     let a = slot(subject, 6, &space)?;
-    let Ok(a_atom) = a.as_atom() else {
-        debug!("a was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let a_belt: Belt = a_atom.in_space(&space).as_u64()?.into();
+    let a_belt = decode_belt(a, &space)?;
 
     Ok(Atom::new(&mut context.stack, (-a_belt).into()).as_noun())
 }
@@ -70,11 +59,10 @@ pub fn bneg_jet(context: &mut Context, subject: Noun) -> Result {
 pub fn binv_jet(context: &mut Context, subject: Noun) -> Result {
     let space = context.stack.noun_space();
     let x = slot(subject, 6, &space)?;
-    let Ok(x_atom) = x.as_atom() else {
-        debug!("x was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let x_belt: Belt = x_atom.in_space(&space).as_u64()?.into();
+    let x_belt = decode_belt(x, &space)?;
+    if x_belt.is_zero() {
+        return Err(JetErr::Punt);
+    }
 
     Ok(Atom::new(&mut context.stack, x_belt.inv().into()).as_noun())
 }
@@ -85,14 +73,8 @@ pub fn bmul_jet(context: &mut Context, subject: Noun) -> Result {
     let a = slot(sam, 2, &space)?;
     let b = slot(sam, 3, &space)?;
 
-    let (Ok(a_atom), Ok(b_atom)) = (a.as_atom(), b.as_atom()) else {
-        debug!("a or b was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let (a_belt, b_belt): (Belt, Belt) = (
-        a_atom.in_space(&space).as_u64()?.into(),
-        b_atom.in_space(&space).as_u64()?.into(),
-    );
+    let a_belt = decode_belt(a, &space)?;
+    let b_belt = decode_belt(b, &space)?;
 
     Ok(Atom::new(&mut context.stack, (a_belt * b_belt).into()).as_noun())
 }
@@ -103,14 +85,11 @@ pub fn bdiv_jet(context: &mut Context, subject: Noun) -> Result {
     let a = slot(sam, 2, &space)?;
     let b = slot(sam, 3, &space)?;
 
-    let (Ok(a_atom), Ok(b_atom)) = (a.as_atom(), b.as_atom()) else {
-        debug!("a or b was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let (a_belt, b_belt): (Belt, Belt) = (
-        a_atom.in_space(&space).as_u64()?.into(),
-        b_atom.in_space(&space).as_u64()?.into(),
-    );
+    let a_belt = decode_belt(a, &space)?;
+    let b_belt = decode_belt(b, &space)?;
+    if b_belt.is_zero() {
+        return Err(JetErr::Punt);
+    }
 
     Ok(Atom::new(&mut context.stack, (a_belt / b_belt).into()).as_noun())
 }
@@ -119,13 +98,9 @@ pub fn ordered_root_jet(context: &mut Context, subject: Noun) -> Result {
     let space = context.stack.noun_space();
     let n = slot(subject, 6, &space)?;
 
-    let Ok(n_atom) = n.as_atom() else {
-        debug!("n was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let n_u64 = Belt(n_atom.in_space(&space).as_u64()?);
-    // TODO: clean this up
-    let res_atom = Atom::new(&mut context.stack, n_u64.ordered_root()?.into());
+    let n_belt = decode_belt(n, &space)?;
+    let root = n_belt.ordered_root().map_err(|_| JetErr::Punt)?;
+    let res_atom = Atom::new(&mut context.stack, root.into());
     Ok(res_atom.as_noun())
 }
 
@@ -135,16 +110,15 @@ pub fn bpow_jet(context: &mut Context, subject: Noun) -> Result {
     let x = slot(sam, 2, &space)?;
     let n = slot(sam, 3, &space)?;
 
-    let (Ok(x_atom), Ok(n_atom)) = (x.as_atom(), n.as_atom()) else {
-        debug!("x or n was not an atom");
-        return Err(BAIL_FAIL);
-    };
-    let (x_belt, n_belt) = (
-        x_atom.in_space(&space).as_u64()?,
-        n_atom.in_space(&space).as_u64()?,
-    );
+    let x_belt = decode_belt(x, &space)?;
+    let n_belt = n
+        .in_space(&space)
+        .as_atom()
+        .map_err(|_| JetErr::Punt)?
+        .as_u64()
+        .map_err(|_| JetErr::Punt)?;
 
-    Ok(Atom::new(&mut context.stack, bpow(x_belt, n_belt)).as_noun())
+    Ok(Atom::new(&mut context.stack, bpow(x_belt.as_u64(), n_belt)).as_noun())
 }
 
 pub fn rip_correct_jet(context: &mut Context, subject: Noun) -> Result {
@@ -344,5 +318,121 @@ mod levy_based_tests {
         assert_eq!(levy_based(proper, &space).ok(), Some(true));
         let empty = D(0);
         assert_eq!(levy_based(empty, &space).ok(), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use nockvm::jets::util::test::{assert_jet_err, init_context};
+    use nockvm::noun::{IndirectAtom, DIRECT_MAX};
+
+    use super::*;
+
+    fn wide_two_64(stack: &mut NockStack) -> Noun {
+        unsafe { IndirectAtom::new_raw(stack, 2, [0u64, 1u64].as_ptr()) }.as_noun()
+    }
+
+    fn as_belt_val(noun: Noun, space: &NounSpace) -> u64 {
+        noun.in_space(space)
+            .as_atom()
+            .expect("atom")
+            .as_u64()
+            .expect("u64")
+    }
+
+    #[test]
+    fn base_jets_punt_on_out_of_field_and_zero_divisors() {
+        let c = &mut init_context();
+        let bad_words = [
+            Atom::new(&mut c.stack, PRIME).as_noun(),
+            Atom::new(&mut c.stack, PRIME + 1).as_noun(),
+            Atom::new(&mut c.stack, u64::MAX).as_noun(),
+            wide_two_64(&mut c.stack),
+            T(&mut c.stack, &[D(1), D(2)]),
+        ];
+
+        for bad in bad_words {
+            for jet in [badd_jet, bsub_jet, bmul_jet, bdiv_jet] {
+                let lhs_bad = T(&mut c.stack, &[bad, D(1)]);
+                let rhs_bad = T(&mut c.stack, &[D(1), bad]);
+                assert_jet_err(c, jet, lhs_bad, JetErr::Punt);
+                assert_jet_err(c, jet, rhs_bad, JetErr::Punt);
+            }
+            for jet in [bneg_jet, binv_jet, ordered_root_jet] {
+                assert_jet_err(c, jet, bad, JetErr::Punt);
+            }
+            let pow_bad_base = T(&mut c.stack, &[bad, D(2)]);
+            assert_jet_err(c, bpow_jet, pow_bad_base, JetErr::Punt);
+        }
+
+        let two_64 = wide_two_64(&mut c.stack);
+        let pow_bad_exp = T(&mut c.stack, &[D(2), two_64]);
+        assert_jet_err(c, bpow_jet, pow_bad_exp, JetErr::Punt);
+
+        assert_jet_err(c, binv_jet, D(0), JetErr::Punt);
+        let div_zero = T(&mut c.stack, &[D(7), D(0)]);
+        assert_jet_err(c, bdiv_jet, div_zero, JetErr::Punt);
+        assert_jet_err(c, ordered_root_jet, D(0), JetErr::Punt);
+        assert_jet_err(c, ordered_root_jet, D(3), JetErr::Punt);
+    }
+
+    #[test]
+    fn base_jets_match_u128_modular_reference_across_boundaries() {
+        let c = &mut init_context();
+        let vals = [0u64, 1, 2, 7, DIRECT_MAX - 1, DIRECT_MAX, PRIME - 2, PRIME - 1];
+        let p = PRIME_128;
+
+        for &a in &vals {
+            let a_noun = Atom::new(&mut c.stack, a).as_noun();
+            let neg_subj = T(&mut c.stack, &[D(0), a_noun, D(0)]);
+            let neg_noun = bneg_jet(c, neg_subj).expect("bneg valid");
+            let space = c.stack.noun_space();
+            let neg = as_belt_val(neg_noun, &space);
+            assert!(neg < PRIME);
+            assert_eq!(
+                neg as u128,
+                if a == 0 { 0 } else { p - (a as u128) },
+                "bneg mismatch for {a}"
+            );
+
+            if a != 0 {
+                let inv_subj = T(&mut c.stack, &[D(0), a_noun, D(0)]);
+                let inv_noun = binv_jet(c, inv_subj).expect("binv nonzero");
+                let space = c.stack.noun_space();
+                let inv = as_belt_val(inv_noun, &space);
+                assert!(inv < PRIME);
+                assert_eq!(((a as u128) * (inv as u128)) % p, 1);
+            }
+
+            for &b in &vals {
+                let b_noun = Atom::new(&mut c.stack, b).as_noun();
+                let sam = T(&mut c.stack, &[a_noun, b_noun]);
+                let subj = T(&mut c.stack, &[D(0), sam, D(0)]);
+
+                let add_val = as_belt_val(badd_jet(c, subj).expect("badd"), &c.stack.noun_space());
+                let sub_val = as_belt_val(bsub_jet(c, subj).expect("bsub"), &c.stack.noun_space());
+                let mul_val = as_belt_val(bmul_jet(c, subj).expect("bmul"), &c.stack.noun_space());
+
+                assert_eq!(add_val as u128, ((a as u128) + (b as u128)) % p);
+                assert_eq!(sub_val as u128, ((a as u128) + p - (b as u128)) % p);
+                assert_eq!(mul_val as u128, ((a as u128) * (b as u128)) % p);
+
+                if b != 0 {
+                    let div_val =
+                        as_belt_val(bdiv_jet(c, subj).expect("bdiv"), &c.stack.noun_space());
+                    assert_eq!(((div_val as u128) * (b as u128)) % p, a as u128);
+                }
+            }
+
+            // bpow allows any u64 exponent, including >= PRIME.
+            let exp_noun = Atom::new(&mut c.stack, PRIME).as_noun();
+            let pow_sam = T(&mut c.stack, &[a_noun, exp_noun]);
+            let pow_subj = T(&mut c.stack, &[D(0), pow_sam, D(0)]);
+            let pow_val = as_belt_val(
+                bpow_jet(c, pow_subj).expect("bpow u64 exponent"),
+                &c.stack.noun_space(),
+            );
+            assert_eq!(pow_val, a, "Fermat's little theorem x^PRIME == x mod PRIME");
+        }
     }
 }

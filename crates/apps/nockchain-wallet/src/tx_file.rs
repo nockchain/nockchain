@@ -6,15 +6,15 @@ use std::sync::LazyLock;
 use nockapp::noun::slab::NounSlab;
 use nockapp::{CrownError, NockAppError};
 use nockchain_math::zoon::zmap::ZMap;
-use nockchain_types::tx_engine::common::{FirstName, Hash, Name, Signature};
+use nockchain_types::tx_engine::common::{FirstName, Hash, Name, Signature, Source};
 use nockchain_types::tx_engine::v1::hashable::{hash_leaf_atom, hash_pair, HashHashable};
 use nockchain_types::tx_engine::v1::note::{
     NoteDataValue, NOTE_DATA_KEY_BRIDGE_DEPOSIT, NOTE_DATA_KEY_BRIDGE_WITHDRAWAL,
     NOTE_DATA_KEY_LOCK,
 };
 use nockchain_types::tx_engine::v1::tx::{
-    LegacyLockMetadata, LockMerkleProof, LockMetadata, LockPrimitive, Spend, SpendCondition,
-    Spends, VersionedLockMetadata, Witness,
+    LegacyLockMetadata, LockMerkleProof, LockMetadata, LockPrimitive, Seed, Seeds, Spend,
+    SpendCondition, Spends, VersionedLockMetadata, Witness,
 };
 use nockchain_types::v0;
 use nockvm::noun::{Noun, NounAllocator, NounSpace};
@@ -259,12 +259,18 @@ fn is_multisig(sc: &SpendCondition) -> bool {
         .is_some_and(|m| m >= 2 && thresholds.all(|threshold| threshold == m))
 }
 
+#[derive(Default)]
+struct OutputGroup<'a> {
+    seeds: Vec<&'a Seed>,
+    data: BTreeMap<&'a str, &'a NoteDataValue>,
+}
+
 fn validate_outputs(
     spends: &Spends,
     metadata: ZMap<Hash, LockMetadata>,
 ) -> Result<(), NockAppError> {
     // Consensus assembles one output per lock root and merges its seed note-data.
-    let mut merged: BTreeMap<[u64; 5], BTreeMap<&str, &NoteDataValue>> = BTreeMap::new();
+    let mut merged: BTreeMap<[u64; 5], OutputGroup<'_>> = BTreeMap::new();
     for (_, spend) in &spends.0 {
         let seeds = match spend {
             Spend::Legacy(spend) => &spend.seeds.0,
@@ -273,10 +279,17 @@ fn validate_outputs(
         if seeds.is_empty() {
             return Err(invalid("Transaction input has no output seeds"));
         }
+        let expected_parent_hash = &seeds[0].parent_hash;
         for seed in seeds {
-            let data = merged.entry(seed.lock_root.to_array()).or_default();
+            if &seed.parent_hash != expected_parent_hash {
+                return Err(invalid(
+                    "Transaction spend seeds must share a single parent_hash",
+                ));
+            }
+            let group = merged.entry(seed.lock_root.to_array()).or_default();
+            group.seeds.push(seed);
             for entry in seed.note_data.iter() {
-                if let Some(previous) = data.insert(&entry.key, &entry.value) {
+                if let Some(previous) = group.data.insert(&entry.key, &entry.value) {
                     if previous != &entry.value {
                         return Err(invalid(
                             "Conflicting note-data on a merged transaction output",
@@ -306,10 +319,32 @@ fn validate_outputs(
         if derived.as_hash() != &first {
             return Err(mismatch());
         }
-        let data = merged.remove(&lock_root.to_array()).ok_or_else(mismatch)?;
-        let lock_data = data.get(NOTE_DATA_KEY_LOCK).copied();
-        let deposit = data.get(NOTE_DATA_KEY_BRIDGE_DEPOSIT).copied();
-        let withdrawal = data.get(NOTE_DATA_KEY_BRIDGE_WITHDRAWAL).copied();
+        let group = merged.remove(&lock_root.to_array()).ok_or_else(mismatch)?;
+        let normalized_seeds: Vec<Seed> = group
+            .seeds
+            .iter()
+            .map(|seed| {
+                let mut cloned = (*seed).clone();
+                cloned.output_source = None;
+                cloned
+            })
+            .collect();
+        let expected_source = Source {
+            hash: Seeds(normalized_seeds)
+                .hash_digest()
+                .map_err(|err| invalid(format!("Invalid output seed set: {err}")))?,
+            is_coinbase: false,
+        };
+        if group.seeds.iter().any(|seed| {
+            seed.output_source
+                .as_ref()
+                .is_some_and(|src| src != &expected_source)
+        }) {
+            return Err(mismatch());
+        }
+        let lock_data = group.data.get(NOTE_DATA_KEY_LOCK).copied();
+        let deposit = group.data.get(NOTE_DATA_KEY_BRIDGE_DEPOSIT).copied();
+        let withdrawal = group.data.get(NOTE_DATA_KEY_BRIDGE_WITHDRAWAL).copied();
         let matches = match claimed {
             LockMetadata::Legacy(LegacyLockMetadata { lock, include_data })
             | LockMetadata::Versioned(VersionedLockMetadata::Lock { lock, include_data }) => {
@@ -327,10 +362,22 @@ fn validate_outputs(
                 lock_data.is_none() && deposit.is_none() && withdrawal.is_none()
             }
             LockMetadata::Versioned(VersionedLockMetadata::BridgeDeposit { addr, .. }) => {
+                let expected_based = crate::recipient::evm_address_to_based(addr);
                 lock_data.is_none()
                     && withdrawal.is_none()
                     && matches!(deposit, Some(NoteDataValue::BridgeDeposit(committed))
-                        if committed.evm_address_based == crate::recipient::evm_address_to_based(addr))
+                        if committed.evm_address_based == expected_based)
+                    && group.seeds.iter().all(|seed| {
+                        seed.output_source.as_ref() == Some(&expected_source)
+                            && seed.note_data.iter().any(|entry| {
+                                entry.key == NOTE_DATA_KEY_BRIDGE_DEPOSIT
+                                    && matches!(
+                                        &entry.value,
+                                        NoteDataValue::BridgeDeposit(committed)
+                                            if committed.evm_address_based == expected_based
+                                    )
+                            })
+                    })
             }
             // This variant already exists in serialized wallet files.
             LockMetadata::Versioned(VersionedLockMetadata::BridgeWithdrawal {
@@ -344,6 +391,20 @@ fn validate_outputs(
                     && matches!(withdrawal, Some(NoteDataValue::BridgeWithdrawal(committed))
                         if committed.lock_root == root && committed.beid == beid
                         && committed.base_hash == base_hash && committed.base_batch_end == base_batch_end)
+                    && group.seeds.iter().all(|seed| {
+                        seed.output_source.as_ref() == Some(&expected_source)
+                            && seed.note_data.iter().any(|entry| {
+                                entry.key == NOTE_DATA_KEY_BRIDGE_WITHDRAWAL
+                                    && matches!(
+                                        &entry.value,
+                                        NoteDataValue::BridgeWithdrawal(committed)
+                                            if committed.lock_root == root
+                                                && committed.beid == beid
+                                                && committed.base_hash == base_hash
+                                                && committed.base_batch_end == base_batch_end
+                                    )
+                            })
+                    })
             }
         };
         if !matches {
@@ -458,7 +519,7 @@ mod tests {
 
         let sc = SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(
             1,
-            vec![Hash::from_limbs(&[11, 0, 0, 0, 0])],
+            vec![Hash::try_from_limbs(&[11, 0, 0, 0, 0]).expect("valid limbs")],
         ))]);
         let leaf = sc.hash_digest().expect("spend-condition digest");
         let first = FirstName::from_lock_root(&leaf).expect("stub first-name");

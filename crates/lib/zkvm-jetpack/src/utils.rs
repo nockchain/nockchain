@@ -10,12 +10,16 @@ use nockvm::noun::{Atom, IndirectAtom, Noun, NounSpace, D, DIRECT_MAX, NONE, T};
 pub use tracing::{debug, trace};
 
 use crate::form::belt::*;
+use crate::form::noun_ext::NounMathExtHandle;
 
-// tests whether a felt atom has the leading 1. we cannot actually test
-// Felt, because it doesn't include the leading 1.
 pub fn felt_atom_is_valid(felt_atom: IndirectAtom, space: &NounSpace) -> bool {
-    let dat_ptr = felt_atom.as_atom().in_space(space).data_pointer();
-    unsafe { *(dat_ptr.add(3)) == 0x1 }
+    let atom = felt_atom.as_atom().in_space(space);
+    if atom.is_direct() || atom.size() != 4 {
+        return false;
+    }
+    let dat_ptr = atom.data_pointer();
+    let words = unsafe { std::slice::from_raw_parts(dat_ptr, 4) };
+    words[3] == 0x1 && all_based(&words[..3])
 }
 
 fn copy_noun_into_stack(stack: &mut NockStack, noun: Noun, space: &NounSpace) -> Noun {
@@ -101,7 +105,7 @@ pub fn fits_in_u128(bits: &BitSlice<u64, Lsb0>) -> bool {
 // convert a belt to noun
 #[inline(always)]
 pub fn belt_as_noun(stack: &mut NockStack, res: Belt) -> Noun {
-    u128_as_noun(stack, res.0 as u128)
+    u128_as_noun(stack, res.as_u64() as u128)
 }
 
 // convert a u128 to noun
@@ -119,8 +123,11 @@ pub fn hoon_list_to_vecbelt(list: Noun, space: &NounSpace) -> Result<Vec<Belt>, 
     let mut input_iterate = list;
     let mut input_vec: Vec<Belt> = Vec::new();
     while !is_hoon_list_end(&input_iterate) {
-        let input_cell = input_iterate.in_space(space).as_cell()?;
-        let head_belt = Belt(input_cell.head().as_atom()?.as_u64()?);
+        let input_cell = input_iterate
+            .in_space(space)
+            .as_cell()
+            .map_err(|_| JetErr::Punt)?;
+        let head_belt = input_cell.head().as_belt().map_err(|_| JetErr::Punt)?;
         input_vec.push(head_belt);
         input_iterate = input_cell.tail().noun();
     }
@@ -184,5 +191,61 @@ mod tests {
             copied_list.in_space(&dest_space),
             expected_list.in_space(&dest_space),
         ));
+    }
+
+    #[test]
+    fn hoon_list_to_vecbelt_and_felt_atom_is_valid_enforce_field_bounds() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        let max_belt = Atom::new(&mut stack, PRIME - 1).as_noun();
+        let valid_list = T(&mut stack, &[D(0), max_belt, D(0)]);
+        {
+            let space = stack.noun_space();
+            assert_eq!(
+                hoon_list_to_vecbelt(valid_list, &space).expect("valid list"),
+                vec![Belt::new_const(0), Belt::new_const(PRIME - 1)]
+            );
+            assert_eq!(
+                hoon_list_to_vecbelt(D(0), &space).expect("empty list"),
+                Vec::<Belt>::new()
+            );
+        }
+
+        let two_64 =
+            unsafe { IndirectAtom::new_raw(&mut stack, 2, [0u64, 1u64].as_ptr()) }.as_noun();
+        let bad_words = [
+            Atom::new(&mut stack, PRIME).as_noun(),
+            Atom::new(&mut stack, PRIME + 1).as_noun(),
+            Atom::new(&mut stack, u64::MAX).as_noun(),
+            two_64,
+            T(&mut stack, &[D(1), D(2)]),
+        ];
+        for bad in bad_words {
+            let list = T(&mut stack, &[bad, D(0)]);
+            let space = stack.noun_space();
+            assert!(matches!(
+                hoon_list_to_vecbelt(list, &space),
+                Err(JetErr::Punt)
+            ));
+        }
+
+        let improper = T(&mut stack, &[D(1), D(2)]);
+        {
+            let space = stack.noun_space();
+            assert!(matches!(
+                hoon_list_to_vecbelt(improper, &space),
+                Err(JetErr::Punt)
+            ));
+        }
+
+        let valid_felt =
+            unsafe { IndirectAtom::new_raw(&mut stack, 4, [0u64, 1, PRIME - 1, 1].as_ptr()) };
+        let bad_marker_felt =
+            unsafe { IndirectAtom::new_raw(&mut stack, 4, [0u64, 1, 2, 2].as_ptr()) };
+        let bad_limb_felt =
+            unsafe { IndirectAtom::new_raw(&mut stack, 4, [0u64, PRIME, 2, 1].as_ptr()) };
+        let space = stack.noun_space();
+        assert!(felt_atom_is_valid(valid_felt, &space));
+        assert!(!felt_atom_is_valid(bad_marker_felt, &space));
+        assert!(!felt_atom_is_valid(bad_limb_felt, &space));
     }
 }

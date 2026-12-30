@@ -45,6 +45,25 @@ const RECENT_ADDRESS_CAP: usize = 16_384;
 const RECENT_ADDRESS_TTL: Duration = Duration::from_secs(120);
 const MAX_IDLE_IP_BUCKETS: usize = 16_384;
 const IP_BUCKET_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const INBOUND_CODEC_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const INBOUND_CODEC_FAILURE_CLOSE_THRESHOLD: usize = 3;
+const INBOUND_CODEC_CLOSE_STRIKE_WINDOW: Duration = Duration::from_secs(300);
+const INBOUND_CODEC_BLOCK_STRIKE_THRESHOLD: usize = 2;
+const INBOUND_CODEC_TRACKER_CAP: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundCodecFailureAction {
+    WeakAbuseOnly,
+    CloseAndStrongAbuse,
+    CloseStrongAbuseAndBlockPeer,
+}
+
+#[derive(Default)]
+struct InboundCodecFailureTracker {
+    recent_failures: VecDeque<(Instant, bool)>,
+    closed_connections: VecDeque<(ConnectionId, Instant, bool)>,
+    last_seen: Option<Instant>,
+}
 
 fn record_bounded_recent_address<K: Ord + Copy>(
     entries: &mut BTreeMap<K, (Multiaddr, Instant, u64)>,
@@ -797,6 +816,7 @@ pub struct P2PState {
     inbound_replay_by_peer: BTreeMap<PeerId, PeerReplayCache>,
     inbound_replay_order: VecDeque<(PeerId, RequestReplayKey)>,
     inbound_replay_total_count: usize,
+    inbound_codec_failures: BTreeMap<PeerId, InboundCodecFailureTracker>,
     pub seen_blocks: BTreeSet<String>,
     seen_block_order: VecDeque<String>,
     /// Block ids the kernel reported as `%failed-pow-check`. That verdict is
@@ -953,6 +973,7 @@ impl P2PState {
             inbound_replay_by_peer: BTreeMap::new(),
             inbound_replay_order: VecDeque::new(),
             inbound_replay_total_count: 0,
+            inbound_codec_failures: BTreeMap::new(),
             seen_blocks: BTreeSet::new(),
             seen_block_order: VecDeque::new(),
             rejected_pow_blocks: BTreeSet::new(),
@@ -1358,6 +1379,59 @@ impl P2PState {
                 .is_some_and(|alias| same_endpoint_without_p2p(alias, address))
     }
 
+    /// Returns true when a connection belongs to any configured initial, backbone,
+    /// or force peer (matching either an explicit `/p2p/<peer_id>`, an outbound
+    /// dial target / DNS alias, or an inbound connection from a configured IP).
+    pub(crate) fn is_configured_peer_connection(
+        &self,
+        connection_id: ConnectionId,
+        peer_id: PeerId,
+        initial: &[Multiaddr],
+        backbone: &[Multiaddr],
+        force: &[Multiaddr],
+    ) -> bool {
+        let is_outbound = self.outbound_connections.contains_key(&connection_id);
+        let current_addr = self
+            .peer_connections
+            .get(&peer_id)
+            .and_then(|connections| connections.get(&connection_id));
+        let alias_addr = self.outbound_connection_aliases.get(&connection_id);
+        let current_ip = current_addr.and_then(|addr| addr.canonical_ip_addr());
+        initial
+            .iter()
+            .chain(backbone)
+            .chain(force)
+            .any(|configured| {
+                let mut has_p2p = false;
+                let mut p2p_matches = true;
+                for protocol in configured.iter() {
+                    if let libp2p::multiaddr::Protocol::P2p(expected) = protocol {
+                        has_p2p = true;
+                        if expected != peer_id {
+                            p2p_matches = false;
+                        }
+                    }
+                }
+                if !p2p_matches {
+                    return false;
+                }
+                if has_p2p {
+                    return true;
+                }
+                if is_outbound
+                    && (current_addr
+                        .is_some_and(|addr| same_endpoint_without_p2p(configured, addr))
+                        || alias_addr
+                            .is_some_and(|alias| same_endpoint_without_p2p(configured, alias)))
+                {
+                    return true;
+                }
+                // Protect inbound connections from configured IP-based peers without
+                // `/p2p/<peer_id>` (whose inbound source port is ephemeral).
+                current_ip.is_some() && configured.canonical_ip_addr() == current_ip
+            })
+    }
+
     /// Transport outages at an intended endpoint use configured redial backoff,
     /// not discovery quarantine. A matching PeerId alone is insufficient.
     pub(crate) fn is_configured_transport_endpoint(
@@ -1580,6 +1654,100 @@ impl P2PState {
         self.prune_inbound_replay_cache_for_peer(peer_id, max_per_peer);
         self.prune_inbound_replay_total_cap();
         InboundReplayAdmission::Accepted
+    }
+
+    pub(crate) fn record_inbound_codec_failure(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        kind: std::io::ErrorKind,
+    ) -> InboundCodecFailureAction {
+        self.record_inbound_codec_failure_at(peer_id, connection_id, kind, Instant::now())
+    }
+
+    pub(crate) fn record_inbound_codec_failure_at(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        kind: std::io::ErrorKind,
+        now: Instant,
+    ) -> InboundCodecFailureAction {
+        let is_corrupt_framing = matches!(
+            kind,
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported
+        );
+        if !self.inbound_codec_failures.contains_key(&peer_id)
+            && self.inbound_codec_failures.len() >= INBOUND_CODEC_TRACKER_CAP
+        {
+            self.inbound_codec_failures.retain(|_, tracker| {
+                tracker.last_seen.is_some_and(|seen| {
+                    now.saturating_duration_since(seen) <= INBOUND_CODEC_CLOSE_STRIKE_WINDOW
+                })
+            });
+            if self.inbound_codec_failures.len() >= INBOUND_CODEC_TRACKER_CAP {
+                if let Some(oldest_peer) = self
+                    .inbound_codec_failures
+                    .iter()
+                    .min_by_key(|(_, tracker)| tracker.last_seen)
+                    .map(|(peer, _)| *peer)
+                {
+                    self.inbound_codec_failures.remove(&oldest_peer);
+                }
+            }
+        }
+
+        let tracker = self.inbound_codec_failures.entry(peer_id).or_default();
+        tracker.last_seen = Some(now);
+
+        while tracker
+            .closed_connections
+            .front()
+            .is_some_and(|(_, closed_at, _)| {
+                now.saturating_duration_since(*closed_at) > INBOUND_CODEC_CLOSE_STRIKE_WINDOW
+            })
+        {
+            tracker.closed_connections.pop_front();
+        }
+        while tracker
+            .recent_failures
+            .front()
+            .is_some_and(|(failed_at, _)| {
+                now.saturating_duration_since(*failed_at) > INBOUND_CODEC_FAILURE_WINDOW
+            })
+        {
+            tracker.recent_failures.pop_front();
+        }
+
+        if tracker
+            .closed_connections
+            .iter()
+            .any(|(closed_conn, _, _)| *closed_conn == connection_id)
+        {
+            return InboundCodecFailureAction::WeakAbuseOnly;
+        }
+
+        tracker.recent_failures.push_back((now, is_corrupt_framing));
+        if tracker.recent_failures.len() < INBOUND_CODEC_FAILURE_CLOSE_THRESHOLD {
+            return InboundCodecFailureAction::WeakAbuseOnly;
+        }
+
+        let batch_had_corrupt_framing = tracker.recent_failures.iter().any(|(_, corrupt)| *corrupt);
+        tracker.recent_failures.clear();
+        tracker
+            .closed_connections
+            .push_back((connection_id, now, batch_had_corrupt_framing));
+        let corrupt_framing_strikes = tracker
+            .closed_connections
+            .iter()
+            .filter(|(_, _, corrupt)| *corrupt)
+            .count();
+        if batch_had_corrupt_framing
+            && corrupt_framing_strikes >= INBOUND_CODEC_BLOCK_STRIKE_THRESHOLD
+        {
+            InboundCodecFailureAction::CloseStrongAbuseAndBlockPeer
+        } else {
+            InboundCodecFailureAction::CloseAndStrongAbuse
+        }
     }
 
     pub(crate) fn admit_request_from_connection(
@@ -9136,5 +9304,187 @@ mod tests {
         assert!(state.ip_bucket_info.contains_key(&recent_req_bucket));
         let oldest_bucket = IpBucket::from_ip(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_ffffu32)));
         assert!(!state.ip_bucket_info.contains_key(&oldest_bucket));
+    }
+
+    #[test]
+    fn inbound_codec_failures_escalate_to_close_and_block_without_double_counting_same_connection()
+    {
+        let mut state = P2PState::new(isolated_test_metrics(), 60);
+        let peer = PeerId::random();
+        let conn1 = ConnectionId::new_unchecked(101);
+        let conn2 = ConnectionId::new_unchecked(102);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            state.record_inbound_codec_failure_at(peer, conn1, std::io::ErrorKind::InvalidData, t0),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn1,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(1)
+            ),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn1,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(2)
+            ),
+            InboundCodecFailureAction::CloseAndStrongAbuse
+        );
+        // Remaining concurrent streams erroring out on the already-closing connection must
+        // neither add a second strike nor leak into the next connection's failure window.
+        for extra in 0..4 {
+            assert_eq!(
+                state.record_inbound_codec_failure_at(
+                    peer,
+                    conn1,
+                    std::io::ErrorKind::InvalidData,
+                    t0 + Duration::from_secs(3 + extra)
+                ),
+                InboundCodecFailureAction::WeakAbuseOnly
+            );
+        }
+
+        // Reconnecting on a second connection and repeating 3 failures escalates to peer block.
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn2,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(10)
+            ),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn2,
+                std::io::ErrorKind::Unsupported,
+                t0 + Duration::from_secs(11)
+            ),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn2,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(12)
+            ),
+            InboundCodecFailureAction::CloseStrongAbuseAndBlockPeer
+        );
+    }
+
+    #[test]
+    fn inbound_codec_eof_and_timeout_never_escalate_to_permanent_peer_block() {
+        let mut state = P2PState::new(isolated_test_metrics(), 60);
+        let peer = PeerId::random();
+        let t0 = Instant::now();
+
+        for (round, kind) in [
+            (0u64, std::io::ErrorKind::UnexpectedEof),
+            (1u64, std::io::ErrorKind::TimedOut),
+            (2u64, std::io::ErrorKind::UnexpectedEof),
+        ] {
+            let conn = ConnectionId::new_unchecked((300 + round) as usize);
+            let base = t0 + Duration::from_secs(round * 10);
+            assert_eq!(
+                state.record_inbound_codec_failure_at(peer, conn, kind, base),
+                InboundCodecFailureAction::WeakAbuseOnly
+            );
+            assert_eq!(
+                state.record_inbound_codec_failure_at(
+                    peer,
+                    conn,
+                    kind,
+                    base + Duration::from_secs(1)
+                ),
+                InboundCodecFailureAction::WeakAbuseOnly
+            );
+            assert_eq!(
+                state.record_inbound_codec_failure_at(
+                    peer,
+                    conn,
+                    kind,
+                    base + Duration::from_secs(2)
+                ),
+                InboundCodecFailureAction::CloseAndStrongAbuse,
+                "pure EOF/timeout failures must close and score abuse without permanent BlockPeer"
+            );
+        }
+    }
+
+    #[test]
+    fn is_configured_peer_connection_protects_inbound_ip_peer_without_peer_id() {
+        let mut state = P2PState::new(isolated_test_metrics(), 60);
+        let peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let conn = ConnectionId::new_unchecked(401);
+        let configured_ip_only: Multiaddr = "/ip4/203.0.113.10/udp/3006/quic-v1".parse().unwrap();
+        let inbound_ephemeral: Multiaddr = "/ip4/203.0.113.10/udp/51234/quic-v1".parse().unwrap();
+        let local_addr: Multiaddr = "/ip4/127.0.0.1/udp/3006/quic-v1".parse().unwrap();
+
+        state.track_connection(
+            conn,
+            peer,
+            &inbound_ephemeral,
+            ConnectedPoint::Listener {
+                local_addr: local_addr.clone(),
+                send_back_addr: inbound_ephemeral.clone(),
+            },
+        );
+        assert!(
+            state.is_configured_peer_connection(conn, peer, &[configured_ip_only], &[], &[]),
+            "inbound connection from configured IP without /p2p/<peer_id> must be protected"
+        );
+
+        // If the configured multiaddr pins a DIFFERENT peer ID, IP match alone must NOT protect.
+        let pinned_other: Multiaddr =
+            format!("/ip4/203.0.113.10/udp/3006/quic-v1/p2p/{other_peer}")
+                .parse()
+                .unwrap();
+        assert!(
+            !state.is_configured_peer_connection(conn, peer, &[pinned_other], &[], &[]),
+            "configured entry pinned to a different peer ID must not protect another peer"
+        );
+    }
+
+    #[test]
+    fn inbound_codec_failures_track_across_voluntary_reconnects() {
+        let mut state = P2PState::new(isolated_test_metrics(), 60);
+        let peer = PeerId::random();
+        let conn1 = ConnectionId::new_unchecked(201);
+        let conn2 = ConnectionId::new_unchecked(202);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            state.record_inbound_codec_failure_at(peer, conn1, std::io::ErrorKind::InvalidData, t0),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn1,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(1)
+            ),
+            InboundCodecFailureAction::WeakAbuseOnly
+        );
+        // Peer drops conn1 voluntarily before threshold and triggers 1 more on conn2.
+        assert_eq!(
+            state.record_inbound_codec_failure_at(
+                peer,
+                conn2,
+                std::io::ErrorKind::InvalidData,
+                t0 + Duration::from_secs(2)
+            ),
+            InboundCodecFailureAction::CloseAndStrongAbuse
+        );
     }
 }

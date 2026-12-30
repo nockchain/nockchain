@@ -17,6 +17,7 @@ fn rejected_startup(env: &[(&str, &str)], args: &[&str], expected: &str) {
         .env("NOCKAPP_HOME", dir.path())
         .env_remove("NOCKCHAIN_PRIVATE_GRPC_AUTH_TOKEN")
         .env_remove("NOCKCHAIN_PRIVATE_GRPC_MINER_TOKEN")
+        .env_remove("NOCKCHAIN_PRIVATE_GRPC_BRIDGE_READER_TOKEN")
         .env_remove("NOCKCHAIN_ALLOW_UNAUTHENTICATED_PRIVATE_GRPC")
         .arg("--data-dir")
         .arg(&data)

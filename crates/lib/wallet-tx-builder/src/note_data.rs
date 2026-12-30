@@ -108,12 +108,28 @@ impl LockDataPayload {
     /// Cues and parses a `%lock` payload blob.
     pub fn from_blob(blob: &Bytes) -> Result<Self, NoteDataDecodeError> {
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
-        let noun = slab
-            .cue_into(blob.clone())
-            .map_err(|error| NoteDataDecodeError::InvalidJam(error.to_string()))?;
+        let noun = cue_note_data_blob(&mut slab, blob)?;
         let space = slab.noun_space();
         Self::from_noun(&noun, &space)
     }
+}
+
+const MAX_NOTE_DATA_CUE_NODES: usize = 1_000_000;
+const MAX_NOTE_DATA_CUE_DEPTH: usize = 4_096;
+const MAX_NOTE_DATA_CUE_LOGICAL_NODES: usize = 4_000_000;
+
+fn cue_note_data_blob(
+    slab: &mut NounSlab<NockJammer>,
+    blob: &Bytes,
+) -> Result<Noun, NoteDataDecodeError> {
+    let mut remaining_nodes = MAX_NOTE_DATA_CUE_NODES;
+    slab.cue_into_with_node_and_logical_budget(
+        blob.as_ref(),
+        &mut remaining_nodes,
+        MAX_NOTE_DATA_CUE_DEPTH,
+        MAX_NOTE_DATA_CUE_LOGICAL_NODES,
+    )
+    .map_err(|error| NoteDataDecodeError::InvalidJam(error.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,9 +198,7 @@ impl BridgeDepositDataPayload {
     /// Cues and parses a `%bridge` payload blob.
     pub fn from_blob(blob: &Bytes) -> Result<Self, NoteDataDecodeError> {
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
-        let noun = slab
-            .cue_into(blob.clone())
-            .map_err(|error| NoteDataDecodeError::InvalidJam(error.to_string()))?;
+        let noun = cue_note_data_blob(&mut slab, blob)?;
         let space = slab.noun_space();
         Self::from_noun(&noun, &space)
     }
@@ -233,9 +247,7 @@ impl BridgeWithdrawalDataPayload {
     /// Cues and parses a `%bridge-w` payload blob.
     pub fn from_blob(blob: &Bytes) -> Result<Self, NoteDataDecodeError> {
         let mut slab: NounSlab<NockJammer> = NounSlab::new();
-        let noun = slab
-            .cue_into(blob.clone())
-            .map_err(|error| NoteDataDecodeError::InvalidJam(error.to_string()))?;
+        let noun = cue_note_data_blob(&mut slab, blob)?;
         let space = slab.noun_space();
         Self::from_noun(&noun, &space)
     }
@@ -424,11 +436,11 @@ mod tests {
     }
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn hash_from_limbs(a: u64, b: u64, c: u64, d: u64, e: u64) -> Hash {
-        Hash::from_limbs(&[a, b, c, d, e])
+        Hash::try_from_limbs(&[a, b, c, d, e]).expect("valid test hash limbs")
     }
 
     fn canonical_beid(start: u64) -> Vec<Belt> {
@@ -438,14 +450,14 @@ mod tests {
                 2_314_601_845_482_878_064,
             ]
             .into_iter()
-            .map(Belt)
+            .map(Belt::new_const)
             .collect(),
             101 => vec![
                 7_812_454_979_964_206_717, 14_902_642_970_632_192_776, 10_053_298_209_039_376_093,
                 9_548_619_134_343_448_067,
             ]
             .into_iter()
-            .map(Belt)
+            .map(Belt::new_const)
             .collect(),
             other => panic!("unsupported canonical beid fixture start: {other}"),
         }
@@ -553,7 +565,7 @@ mod tests {
     #[test]
     fn typed_bridge_withdrawal_note_data_entry_encodes_and_decodes() {
         let entry = RawNoteDataEntry::from_bridge_withdrawal(
-            vec![Belt(1), Belt(2), Belt(3), Belt(4)],
+            vec![Belt::new_const(1), Belt::new_const(2), Belt::new_const(3), Belt::new_const(4)],
             hash_from_limbs(1, 2, 3, 4, 5),
             hash_from_limbs(6, 7, 8, 9, 10),
             57_600,
@@ -566,7 +578,12 @@ mod tests {
                 assert_eq!(bridge_payload.version, 0);
                 assert_eq!(
                     bridge_payload.beid,
-                    vec![Belt(1), Belt(2), Belt(3), Belt(4)]
+                    vec![
+                        Belt::new_const(1),
+                        Belt::new_const(2),
+                        Belt::new_const(3),
+                        Belt::new_const(4)
+                    ]
                 );
                 assert_eq!(bridge_payload.base_hash, hash_from_limbs(1, 2, 3, 4, 5));
                 assert_eq!(bridge_payload.lock_root, hash_from_limbs(6, 7, 8, 9, 10));
@@ -874,5 +891,21 @@ mod tests {
             wildcard_entry.payload,
             DecodedNoteDataPayload::Raw
         ));
+    }
+
+    #[test]
+    fn from_blob_rejects_diamond_dag_jam_bomb() {
+        let mut dag: NounSlab<NockJammer> = NounSlab::new();
+        let mut node = nockvm::noun::D(0);
+        for _ in 0..30 {
+            node = nockvm::noun::T(&mut dag, &[node, node]);
+        }
+        dag.set_root(node);
+        let bomb = dag.jam();
+        assert!(bomb.len() < 1024);
+
+        assert!(LockDataPayload::from_blob(&bomb).is_err());
+        assert!(BridgeDepositDataPayload::from_blob(&bomb).is_err());
+        assert!(BridgeWithdrawalDataPayload::from_blob(&bomb).is_err());
     }
 }

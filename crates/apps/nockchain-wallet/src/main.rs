@@ -967,9 +967,23 @@ impl Wallet {
         let mut slab = NounSlab::new();
         let mut constants = default_fakenet_blockchain_constants();
         if let Some(v1_phase) = v1_phase {
+            if !nockchain_math::belt::based_check(v1_phase) {
+                return Err(CrownError::Unknown(format!(
+                    "fakenet v1_phase {v1_phase} must be < {}",
+                    nockchain_math::belt::PRIME
+                ))
+                .into());
+            }
             constants = constants.with_v1_phase(v1_phase);
         }
         if let Some(bythos_phase) = bythos_phase {
+            if !nockchain_math::belt::based_check(bythos_phase) {
+                return Err(CrownError::Unknown(format!(
+                    "fakenet bythos_phase {bythos_phase} must be < {}",
+                    nockchain_math::belt::PRIME
+                ))
+                .into());
+            }
             constants = constants.with_bythos_phase(bythos_phase);
         }
         let constants_noun = constants.to_noun(&mut slab);
@@ -1130,7 +1144,7 @@ impl Wallet {
 
     fn derived_address_from_effects(effects: &[NounSlab]) -> Result<String, NockAppError> {
         let mut derived_address: Option<String> = None;
-        let mut markdown_blocks = Vec::new();
+        let mut markdown_block_count = 0usize;
 
         for effect in effects {
             if let Some(markdown) = Self::markdown_text_from_effect(effect)? {
@@ -1143,14 +1157,14 @@ impl Wallet {
                         }
                     }
                 }
-                markdown_blocks.push(markdown);
+                markdown_block_count += 1;
             }
         }
 
         derived_address.ok_or_else(|| {
             CrownError::Unknown(format!(
-                "derive-child batch could not extract a derived address from wallet output: {:?}",
-                markdown_blocks
+                "derive-child batch could not extract a derived address from wallet output ({} markdown block(s))",
+                markdown_block_count
             ))
             .into()
         })
@@ -1249,7 +1263,7 @@ impl Wallet {
         let mut slab = NounSlab::new();
 
         if let Some(idx) = index {
-            if idx >= 2 << 31 {
+            if idx >= 1u64 << 31 {
                 return Err(
                     CrownError::Unknown("Key index must not exceed 2^31 - 1".into()).into(),
                 );
@@ -1299,7 +1313,7 @@ impl Wallet {
         let mut slab = NounSlab::new();
 
         if let Some(idx) = index {
-            if idx >= 2 << 31 {
+            if idx >= 1u64 << 31 {
                 return Err(
                     CrownError::Unknown("Key index must not exceed 2^31 - 1".into()).into(),
                 );
@@ -1825,7 +1839,7 @@ impl Wallet {
         let index = index_str.trim().parse::<u64>().map_err(|err| {
             CrownError::Unknown(format!("Invalid key index '{}': {}", index_str.trim(), err))
         })?;
-        if index >= 2 << 31 {
+        if index >= 1u64 << 31 {
             return Err(CrownError::Unknown("Key index must not exceed 2^31 - 1".into()).into());
         }
         let hardened = if let Some(flag) = hardened_str {

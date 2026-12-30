@@ -35,7 +35,7 @@ pub fn compute_bridge_fee(amount: u64, nicks_fee_per_nock: u64) -> u64 {
 }
 
 pub fn compute_minimum_fee(inputs: FeeInputs) -> FeeBreakdown {
-    let effective_base_fee = if (inputs.height.0).0 < (inputs.bythos_phase.0).0 {
+    let effective_base_fee = if inputs.height.0.as_u64() < inputs.bythos_phase.0.as_u64() {
         inputs.base_fee.saturating_mul(2)
     } else {
         inputs.base_fee
@@ -68,7 +68,7 @@ pub fn witness_divisor(
     bythos_phase: BlockHeight,
     input_fee_divisor: u64,
 ) -> u64 {
-    if (height.0).0 >= (bythos_phase.0).0 {
+    if height.0.as_u64() >= bythos_phase.0.as_u64() {
         input_fee_divisor.max(DEFAULT_INPUT_FEE_DIVISOR)
     } else {
         DEFAULT_INPUT_FEE_DIVISOR
@@ -88,22 +88,30 @@ mod tests {
             base_fee: 0,
             input_fee_divisor: DEFAULT_INPUT_FEE_DIVISOR,
             min_fee: 0,
-            height: BlockHeight(Belt(0)),
-            bythos_phase: BlockHeight(Belt(0)),
+            height: BlockHeight(Belt::new_const(0)),
+            bythos_phase: BlockHeight(Belt::new_const(0)),
         }
     }
 
     #[test]
     fn pre_bythos_uses_divisor_one() {
         let bythos_divisor = 8;
-        let divisor = witness_divisor(BlockHeight(Belt(10)), BlockHeight(Belt(20)), bythos_divisor);
+        let divisor = witness_divisor(
+            BlockHeight(Belt::new_const(10)),
+            BlockHeight(Belt::new_const(20)),
+            bythos_divisor,
+        );
         assert_eq!(divisor, DEFAULT_INPUT_FEE_DIVISOR);
     }
 
     #[test]
     fn post_bythos_uses_input_divisor() {
         let bythos_divisor = 8;
-        let divisor = witness_divisor(BlockHeight(Belt(20)), BlockHeight(Belt(20)), bythos_divisor);
+        let divisor = witness_divisor(
+            BlockHeight(Belt::new_const(20)),
+            BlockHeight(Belt::new_const(20)),
+            bythos_divisor,
+        );
         assert_eq!(divisor, bythos_divisor);
     }
 
@@ -114,8 +122,8 @@ mod tests {
         inputs.witness_words = 8;
         inputs.base_fee = 5;
         inputs.input_fee_divisor = 4;
-        inputs.height = BlockHeight(Belt(9));
-        inputs.bythos_phase = BlockHeight(Belt(10));
+        inputs.height = BlockHeight(Belt::new_const(9));
+        inputs.bythos_phase = BlockHeight(Belt::new_const(10));
 
         let fee = compute_minimum_fee(inputs);
         assert_eq!(fee.seed_fee, 30);
@@ -132,8 +140,8 @@ mod tests {
         inputs.witness_words = 8;
         inputs.base_fee = 5;
         inputs.input_fee_divisor = 4;
-        inputs.height = BlockHeight(Belt(10));
-        inputs.bythos_phase = BlockHeight(Belt(10));
+        inputs.height = BlockHeight(Belt::new_const(10));
+        inputs.bythos_phase = BlockHeight(Belt::new_const(10));
 
         let fee = compute_minimum_fee(inputs);
         assert_eq!(fee.seed_fee, 15);

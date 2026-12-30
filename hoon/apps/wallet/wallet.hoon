@@ -444,13 +444,35 @@
       %-  (warn "%update-balance did not return a result: nothing")
       [~ state]
     =/  update=balance:wt  u.u.balance-result
-    =?  balance.state  (gte height.update height.balance.state)
+    =/  clean-notes=(z-map:zo nname:transact nnote:transact)
+      %-  ~(gas z-by:zo *(z-map:zo nname:transact nnote:transact))
+      %+  skim  ~(tap z-by:zo notes.update)
+      |=  [nn=nname:transact note=nnote:transact]
+      =/  inner-name=nname:transact
+        ?^  -.note  name.note
+        name.note
+      =(nn inner-name)
+    =.  notes.update  clean-notes
+    ?:  ?&  (gth height.balance.state 0)
+            =(height.update 0)
+        ==
+      %-  (warn "do-update-balance-grpc: ignoring rollback to height 0")
+      [~ state]
+    ?:  ?&  (gte height.balance.state bythos-phase.bc.state)
+            (lth height.update bythos-phase.bc.state)
+        ==
+      %-  (warn "do-update-balance-grpc: ignoring rollback below bythos-phase")
+      [~ state]
+    =.  balance.state
       ?:  ?&  =(height.update height.balance.state)
               =(block-id.balance.state block-id.update)
           ==
-          ~>  %slog.[0 'Received balance update from same block, adding update to current balance']
-          ::  If it is duplicate balance update for the same address, union should have no impact
-          update(notes (~(uni z-by:zo notes.balance.state) notes.update))
+        ~>  %slog.[0 'Received balance update from same block, adding update to current balance']
+        ::  If it is duplicate balance update for the same address, union should have no impact
+        update(notes (~(uni z-by:zo notes.balance.state) notes.update))
+      ?:  (lth height.update height.balance.state)
+        ~>  %slog.[0 'Received balance update at lower height than cached balance; replacing cached balance']
+        update
       ~>  %slog.[0 'Received balance update for new heaviest block, overwriting balance with update']
       update
     %-  (debug "balance state updated!")
@@ -509,7 +531,7 @@
         ?:  ?=(%prv -.key.coil)
           """
           - Type: Private
-          - Private Key: {(trip ~(key to-b58:coil:wt coil))}
+          - Private Key: [REDACTED]
           """
         """
         - Type: Public
@@ -719,13 +741,14 @@
           (some public-coil)
         previous-master
       =/  extended-type=tape  ?:(is-private "private" "public")
+      =/  displayed-key=tape  ?:(is-private "[REDACTED]" (trip extended-key.cause))
       :_  state
       :~  :-  %markdown
           %-  crip
           """
           ## Imported {extended-type} key
 
-          - Imported Extended Key: {(trip extended-key.cause)}
+          - Imported Extended Key: {displayed-key}
           - Assigned Label: {(trip key-label)}
           - {?~(previous-master "Set as active master key" "Active master key unchanged")}
           """
@@ -776,13 +799,14 @@
     ::  key is valid, proceed with import
     =.  keys.state  (key:put:v imported-coil `ind:core `key-label)
     =/  extended-type=tape  ?:(is-private "private" "public")
+    =/  displayed-key=tape  ?:(is-private "[REDACTED]" (trip extended-key.cause))
     :_  state
     :~  :-  %markdown
         %-  crip
         """
         ## Imported {extended-type} Key
 
-        - Imported Extended Key: {(trip extended-key.cause)}
+        - Imported Extended Key: {displayed-key}
         - Assigned Label: {(trip key-label)}
         - Index: {<ind:core>}
         - Verified as child of active master key
@@ -846,7 +870,6 @@
   ++  do-import-master-pubkey
     |=  =cause:wt
     ?>  ?=(%import-master-pubkey -.cause)
-    %-  (debug "import-master-pubkey: {<coil.cause>}")
     =/  raw-coil=*  coil.cause
     =/  master-pubkey-coil=coil:wt
       ;;  coil:wt
@@ -860,6 +883,13 @@
       ::  old coil-v0 format, convert to coil-v3
       ::  raw-coil is coil-data [=key =cc], wrap as [%0 coil-data]
       [%0 +.raw-coil]
+    =/  coil-key  ~(key get:coil:wt master-pubkey-coil)
+    ?.  ?=(%pub -.coil-key)
+      :_  state
+      :~  :-  %markdown
+          '## Invalid Master Public Key\0a\0aExpected a public key coil, not a private key.'
+          [%exit 1]
+      ==
     =.  active-master.state  (some master-pubkey-coil)
     =/  label  `(crip "master-public-{<(end [3 4] p.key.master-pubkey-coil)>}")
     =.  keys.state  (key:put:v master-pubkey-coil ~ label)
@@ -918,7 +948,6 @@
     =.  keys.state  (key:put:v master-privkey-coil ~ private-label)
     =.  keys.state  (key:put:v master-pubkey-coil ~ public-label)
     =.  keys.state  (seed:put:v seed-phrase.cause)
-    %-  (debug "active-master.state: {<active-master.state>}")
     =/  version=@  version.cause
     =/  address=@t  ~(address to-b58:coil:wt master-pubkey-coil)
     :_  state
@@ -1183,7 +1212,7 @@
       ?-  -.meta
           %coil  (summarize-coil p.meta)
           %label  "label {<p.meta>}"
-          %seed  "seed {<p.meta>}"
+          %seed  "seed [REDACTED]"
           %watch-key  "watch-key {<p.meta>}"
           %first-name  (summarize-first-name indent +.meta)
       ==
@@ -2187,6 +2216,14 @@
         ==
       (reject-transaction 'Co-signing requires v1 multisig spends.')
     =/  =spends:v1:transact  spends.transaction
+    ::  Refuse to co-sign any input note missing from synced local balance so
+    ::  parent-hash and gift/fee conservation are verified against real notes.
+    =/  all-inputs-synced=?
+      %+  levy  ~(tap z-by:zo p.inputs.metadata.transaction)
+      |=  [nn=nname:transact *]
+      ?=(^ (mole |.((get-note:v nn))))
+    ?.  all-inputs-synced
+      (reject-transaction 'Refusing to co-sign: all input notes must be present in synced wallet balance.')
     ::  Proofs and witness data are bound above. Retain co-signing's narrower
     ::  scope: every input must use the same multisig first-name.
     =/  first-lock-name=hash:transact

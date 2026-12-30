@@ -492,6 +492,11 @@ impl NounDecode for BlockchainConstants {
             .as_cell()
             .map_err(|_| NounDecodeError::ExpectedCell)?;
         let bythos_phase = u64::from_noun(&outer.head().noun(), space)?;
+        if !nockchain_math::belt::based_check(bythos_phase) {
+            return Err(NounDecodeError::Custom(format!(
+                "blockchain-constants bythos_phase is not based: {bythos_phase}"
+            )));
+        }
         outer = outer
             .tail()
             .as_cell()

@@ -22,13 +22,13 @@ pub struct DepositId {
 impl std::hash::Hash for DepositId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         for limb in &self.as_of.0 {
-            limb.0.hash(state);
+            limb.as_u64().hash(state);
         }
         for limb in &self.name.first.0 {
-            limb.0.hash(state);
+            limb.as_u64().hash(state);
         }
         for limb in &self.name.last.0 {
-            limb.0.hash(state);
+            limb.as_u64().hash(state);
         }
     }
 }
@@ -48,13 +48,13 @@ impl DepositId {
         let mut bytes = Vec::with_capacity(120);
 
         for limb in &self.as_of.0 {
-            bytes.extend_from_slice(&limb.0.to_be_bytes());
+            bytes.extend_from_slice(&limb.as_u64().to_be_bytes());
         }
         for limb in &self.name.first.0 {
-            bytes.extend_from_slice(&limb.0.to_be_bytes());
+            bytes.extend_from_slice(&limb.as_u64().to_be_bytes());
         }
         for limb in &self.name.last.0 {
-            bytes.extend_from_slice(&limb.0.to_be_bytes());
+            bytes.extend_from_slice(&limb.as_u64().to_be_bytes());
         }
 
         bytes
@@ -70,11 +70,12 @@ impl DepositId {
             ));
         }
 
-        let as_of = Tip5Hash::from_be_limb_bytes(&bytes[0..40]).map_err(|err| err.to_string())?;
+        let as_of =
+            Tip5Hash::try_from_be_limb_bytes(&bytes[0..40]).map_err(|err| err.to_string())?;
         let name_first =
-            Tip5Hash::from_be_limb_bytes(&bytes[40..80]).map_err(|err| err.to_string())?;
+            Tip5Hash::try_from_be_limb_bytes(&bytes[40..80]).map_err(|err| err.to_string())?;
         let name_last =
-            Tip5Hash::from_be_limb_bytes(&bytes[80..120]).map_err(|err| err.to_string())?;
+            Tip5Hash::try_from_be_limb_bytes(&bytes[80..120]).map_err(|err| err.to_string())?;
 
         Ok(Self {
             as_of,

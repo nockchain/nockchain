@@ -238,15 +238,15 @@ impl NockBlockEvent {
     fn identity_material(&self) -> Vec<u8> {
         let mut material = Vec::new();
         for limb in self.block.digest.0.iter() {
-            material.extend_from_slice(&limb.0.to_be_bytes());
+            material.extend_from_slice(&limb.as_u64().to_be_bytes());
         }
         for limb in self.block.parent.0.iter() {
-            material.extend_from_slice(&limb.0.to_be_bytes());
+            material.extend_from_slice(&limb.as_u64().to_be_bytes());
         }
         material.extend_from_slice(&self.block.height.to_be_bytes());
         for (tx_id, _raw_tx) in &self.txs {
             for limb in tx_id.0.iter() {
-                material.extend_from_slice(&limb.0.to_be_bytes());
+                material.extend_from_slice(&limb.as_u64().to_be_bytes());
             }
         }
         material
@@ -259,7 +259,7 @@ impl NockBlockEvent {
     pub fn block_hash(&self) -> [u8; 32] {
         let mut raw = [0u8; 40];
         for (idx, limb) in self.block.digest.0.iter().enumerate() {
-            raw[idx * 8..(idx + 1) * 8].copy_from_slice(&limb.0.to_be_bytes());
+            raw[idx * 8..(idx + 1) * 8].copy_from_slice(&limb.as_u64().to_be_bytes());
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw[8..]);
@@ -269,7 +269,7 @@ impl NockBlockEvent {
     pub fn parent_hash(&self) -> [u8; 32] {
         let mut raw = [0u8; 40];
         for (idx, limb) in self.block.parent.0.iter().enumerate() {
-            raw[idx * 8..(idx + 1) * 8].copy_from_slice(&limb.0.to_be_bytes());
+            raw[idx * 8..(idx + 1) * 8].copy_from_slice(&limb.as_u64().to_be_bytes());
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw[8..]);
@@ -760,7 +760,7 @@ impl BridgeRuntimeHandle {
             return Ok(None);
         };
 
-        let slab = cue_bytes(bytes)?;
+        let slab = cue_local_kernel_bytes(bytes)?;
         let noun = unsafe { slab.root() };
         let space = slab.noun_space();
         let decoded = T::from_noun(noun, &space).map_err(|err| {
@@ -1213,7 +1213,28 @@ fn make_event_id(kind: BridgeEventKind, material: &[u8]) -> EventId {
     }
 }
 
+const BRIDGE_CUE_MAX_NODES: usize = 4_000_000;
+const BRIDGE_CUE_MAX_DEPTH: usize = 65_536;
+const BRIDGE_CUE_MAX_LOGICAL_NODES: usize = 64_000_000;
+
 fn cue_bytes(bytes: Vec<u8>) -> Result<NounSlab<NockJammer>, BridgeError> {
+    let mut slab: NounSlab<NockJammer> = NounSlab::new();
+    let mut remaining_nodes = BRIDGE_CUE_MAX_NODES;
+    let noun = slab
+        .cue_into_with_node_and_logical_budget(
+            &bytes, &mut remaining_nodes, BRIDGE_CUE_MAX_DEPTH, BRIDGE_CUE_MAX_LOGICAL_NODES,
+        )
+        .map_err(|err| BridgeError::Runtime(err.to_string()))?;
+    slab.set_root(noun);
+    Ok(slab)
+}
+
+/// Decodes a response produced by the trusted local in-process bridge kernel.
+/// Hashchain and unsettled-list peeks return right-skewed Hoon `(list ...)` nouns
+/// whose depth grows linearly with list length (`len + ~7`), so enforcing a 65,536
+/// depth cap here would deterministically break backfill/recovery once history
+/// exceeds ~65k entries.
+fn cue_local_kernel_bytes(bytes: Vec<u8>) -> Result<NounSlab<NockJammer>, BridgeError> {
     let mut slab: NounSlab<NockJammer> = NounSlab::new();
     let noun = slab
         .cue_into(Bytes::from(bytes))
@@ -1580,9 +1601,10 @@ mod tests {
         use nockchain_types::tx_engine::common::{BigNum, CoinbaseSplit, Hash, Page};
 
         let page = Page {
-            digest: Hash([Belt(0); 5]),
+            version: nockchain_types::tx_engine::common::PageVersion::V1,
+            digest: Hash([Belt::new_const(0); 5]),
             pow: None,
-            parent: Hash([Belt(0); 5]),
+            parent: Hash([Belt::new_const(0); 5]),
             tx_ids: vec![],
             coinbase: CoinbaseSplit::V0(vec![]),
             timestamp: 0,
@@ -1725,11 +1747,23 @@ mod tests {
 
     fn sample_create_withdrawal_tx_request() -> CreateWithdrawalTxData {
         let name = nockchain_types::tx_engine::common::Name::new(
-            Tip5Hash([Belt(101), Belt(102), Belt(103), Belt(104), Belt(105)]),
-            Tip5Hash([Belt(201), Belt(202), Belt(203), Belt(204), Belt(205)]),
+            Tip5Hash([
+                Belt::new_const(101),
+                Belt::new_const(102),
+                Belt::new_const(103),
+                Belt::new_const(104),
+                Belt::new_const(105),
+            ]),
+            Tip5Hash([
+                Belt::new_const(201),
+                Belt::new_const(202),
+                Belt::new_const(203),
+                Belt::new_const(204),
+                Belt::new_const(205),
+            ]),
         );
         let note = nockchain_types::v1::Note::V1(nockchain_types::v1::NoteV1::new(
-            nockchain_types::tx_engine::common::BlockHeight(Belt(7)),
+            nockchain_types::tx_engine::common::BlockHeight(Belt::new_const(7)),
             name.clone(),
             nockchain_types::v1::NoteData::new(vec![
                 nockchain_types::v1::NoteDataEntry::bridge_deposit([111, 222, 333]),
@@ -1739,19 +1773,37 @@ mod tests {
 
         CreateWithdrawalTxData {
             id: WithdrawalId {
-                as_of: Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+                as_of: Tip5Hash([
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                    Belt::new_const(13),
+                    Belt::new_const(14),
+                    Belt::new_const(15),
+                ]),
                 base_event_id: crate::shared::types::BaseEventId(
                     (0..32).map(|offset| offset + 1).collect(),
                 ),
             },
-            recipient: Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+            recipient: Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25),
+            ]),
             amount: 6_534_088_928,
             burned_amount: 6_553_600_000,
             base_batch_end: 11_072,
             epoch: 0,
             snapshot: WithdrawalSnapshot {
                 height: 19,
-                block_id: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+                block_id: Tip5Hash([
+                    Belt::new_const(31),
+                    Belt::new_const(32),
+                    Belt::new_const(33),
+                    Belt::new_const(34),
+                    Belt::new_const(35),
+                ]),
             },
             fee: 40_467_925,
             selected_notes: vec![SelectedWithdrawalNoteData { name, note }],
@@ -1864,10 +1916,22 @@ mod tests {
                         base_event_id: crate::shared::types::BaseEventId(
                             (0..32).map(|offset| offset + 1).collect(),
                         ),
-                        recipient: Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+                        recipient: Tip5Hash([
+                            Belt::new_const(11),
+                            Belt::new_const(12),
+                            Belt::new_const(13),
+                            Belt::new_const(14),
+                            Belt::new_const(15),
+                        ]),
                         amount: 5,
                         base_batch_end: 42,
-                        as_of: Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+                        as_of: Tip5Hash([
+                            Belt::new_const(21),
+                            Belt::new_const(22),
+                            Belt::new_const(23),
+                            Belt::new_const(24),
+                            Belt::new_const(25),
+                        ]),
                     }])),
                 });
                 let _ = request.respond_to.send(Ok(Some(bytes)));
@@ -1942,15 +2006,39 @@ mod tests {
                 );
                 let bytes = jam_deposit_requests_peek(NockDepositRequestsPeek {
                     inner: Some(Some(vec![NockDepositRequestKernelData {
-                        tx_id: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                        tx_id: Tip5Hash([
+                            Belt::new_const(1),
+                            Belt::new_const(2),
+                            Belt::new_const(3),
+                            Belt::new_const(4),
+                            Belt::new_const(5),
+                        ]),
                         name: nockchain_types::tx_engine::common::Name::new(
-                            Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
-                            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+                            Tip5Hash([
+                                Belt::new_const(11),
+                                Belt::new_const(12),
+                                Belt::new_const(13),
+                                Belt::new_const(14),
+                                Belt::new_const(15),
+                            ]),
+                            Tip5Hash([
+                                Belt::new_const(21),
+                                Belt::new_const(22),
+                                Belt::new_const(23),
+                                Belt::new_const(24),
+                                Belt::new_const(25),
+                            ]),
                         ),
                         recipient: EthAddress([0xaa; 20]),
                         amount: 7,
                         block_height: 51,
-                        as_of: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+                        as_of: Tip5Hash([
+                            Belt::new_const(31),
+                            Belt::new_const(32),
+                            Belt::new_const(33),
+                            Belt::new_const(34),
+                            Belt::new_const(35),
+                        ]),
                     }])),
                 });
                 let _ = request.respond_to.send(Ok(Some(bytes)));
@@ -2014,17 +2102,35 @@ mod tests {
             .expect("peek receiver missing");
 
         let pending = PendingBaseBlockCommit {
-            blocks_hash: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             first_height: 40,
             last_height: 41,
             withdrawals: vec![NockWithdrawalRequestKernelData {
                 base_event_id: crate::shared::types::BaseEventId(
                     (0..32).map(|offset| offset + 7).collect(),
                 ),
-                recipient: Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+                recipient: Tip5Hash([
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                    Belt::new_const(13),
+                    Belt::new_const(14),
+                    Belt::new_const(15),
+                ]),
                 amount: 5,
                 base_batch_end: 41,
-                as_of: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                as_of: Tip5Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             }],
         };
         let expected = pending.clone();
@@ -2065,7 +2171,13 @@ mod tests {
             .take()
             .expect("poke receiver missing");
         let ack = BaseBlockCommitAck {
-            blocks_hash: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             first_height: 40,
             last_height: 41,
         };
@@ -2232,7 +2344,13 @@ mod tests {
             .take()
             .expect("poke receiver missing");
         let ack = BaseBlockCommitAck {
-            blocks_hash: Tip5Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+            blocks_hash: Tip5Hash([
+                Belt::new_const(1),
+                Belt::new_const(2),
+                Belt::new_const(3),
+                Belt::new_const(4),
+                Belt::new_const(5),
+            ]),
             first_height: 40,
             last_height: 41,
         };
@@ -2323,7 +2441,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xaa; 20]),
                 amount: NICKS_PER_NOCK + 5,
-                lock_root: Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                    Belt::new_const(13),
+                    Belt::new_const(14),
+                    Belt::new_const(15),
+                ]),
             },
         };
         let newer_event_1 = BaseEvent {
@@ -2333,7 +2457,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xbb; 20]),
                 amount: NICKS_PER_NOCK + 7,
-                lock_root: Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(21),
+                    Belt::new_const(22),
+                    Belt::new_const(23),
+                    Belt::new_const(24),
+                    Belt::new_const(25),
+                ]),
             },
         };
         let newer_event_2 = BaseEvent {
@@ -2343,7 +2473,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xcc; 20]),
                 amount: NICKS_PER_NOCK + 9,
-                lock_root: Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(31),
+                    Belt::new_const(32),
+                    Belt::new_const(33),
+                    Belt::new_const(34),
+                    Belt::new_const(35),
+                ]),
             },
         };
 
@@ -2383,13 +2519,25 @@ mod tests {
         assert_eq!(since_forty_one[0].base_batch_end, 41);
         assert_eq!(
             since_forty_one[0].recipient,
-            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)])
+            Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25)
+            ])
         );
         assert_eq!(since_forty_one[1].amount, NICKS_PER_NOCK + 9);
         assert_eq!(since_forty_one[1].base_batch_end, 41);
         assert_eq!(
             since_forty_one[1].recipient,
-            Tip5Hash([Belt(31), Belt(32), Belt(33), Belt(34), Belt(35)])
+            Tip5Hash([
+                Belt::new_const(31),
+                Belt::new_const(32),
+                Belt::new_const(33),
+                Belt::new_const(34),
+                Belt::new_const(35)
+            ])
         );
         assert!(since_forty_one[0].as_of == since_forty_one[1].as_of);
         assert!(since_forty_one
@@ -2445,7 +2593,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xdd; 20]),
                 amount: NICKS_PER_NOCK + 11,
-                lock_root: Tip5Hash([Belt(41), Belt(42), Belt(43), Belt(44), Belt(45)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(41),
+                    Belt::new_const(42),
+                    Belt::new_const(43),
+                    Belt::new_const(44),
+                    Belt::new_const(45),
+                ]),
             },
         };
         let batch = sample_base_burn_batch(start_height, vec![0x61], vec![0x60], vec![event]);
@@ -2485,7 +2639,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xaa; 20]),
                 amount: BELOW_MINIMUM_EVENT_NOCKS * NICKS_PER_NOCK,
-                lock_root: Tip5Hash([Belt(11), Belt(12), Belt(13), Belt(14), Belt(15)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(11),
+                    Belt::new_const(12),
+                    Belt::new_const(13),
+                    Belt::new_const(14),
+                    Belt::new_const(15),
+                ]),
             },
         };
         let exact_floor = BaseEvent {
@@ -2495,7 +2655,13 @@ mod tests {
             content: BaseEventContent::BurnForWithdrawal {
                 burner: EthAddress([0xbb; 20]),
                 amount: MINIMUM_EVENT_NOCKS * NICKS_PER_NOCK,
-                lock_root: Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)]),
+                lock_root: Tip5Hash([
+                    Belt::new_const(21),
+                    Belt::new_const(22),
+                    Belt::new_const(23),
+                    Belt::new_const(24),
+                    Belt::new_const(25),
+                ]),
             },
         };
 
@@ -2513,7 +2679,13 @@ mod tests {
         assert_eq!(withdrawals[0].amount, MINIMUM_EVENT_NOCKS * NICKS_PER_NOCK);
         assert_eq!(
             withdrawals[0].recipient,
-            Tip5Hash([Belt(21), Belt(22), Belt(23), Belt(24), Belt(25)])
+            Tip5Hash([
+                Belt::new_const(21),
+                Belt::new_const(22),
+                Belt::new_const(23),
+                Belt::new_const(24),
+                Belt::new_const(25)
+            ])
         );
 
         Ok(())
@@ -2689,6 +2861,27 @@ mod tests {
         assert!(!hold);
 
         responder.await.expect("responder task failed");
+        Ok(())
+    }
+
+    #[test]
+    fn cue_local_kernel_bytes_handles_lists_deeper_than_65536() -> Result<(), BridgeError> {
+        let mut src: NounSlab<NockJammer> = NounSlab::new();
+        let mut list = nockvm::noun::D(0);
+        for i in 0..70_000u64 {
+            list = nockvm::noun::T(&mut src, &[nockvm::noun::D(i), list]);
+        }
+        src.set_root(list);
+        let jammed = src.jam().to_vec();
+
+        assert!(
+            cue_bytes(jammed.clone()).is_err(),
+            "bounded cue_bytes enforces the 65,536 depth cap"
+        );
+        let decoded = cue_local_kernel_bytes(jammed)?;
+        let space = decoded.noun_space();
+        let root = unsafe { decoded.root() };
+        assert!(root.in_space(&space).as_cell().is_ok());
         Ok(())
     }
 }

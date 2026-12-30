@@ -20,12 +20,12 @@ fn base58_belts<const N: usize>(value: &str) -> [Belt; N] {
     assert!(!bytes.is_empty());
     let mut big = BigUint::from_bytes_be(&bytes);
     let prime = BigUint::from(PRIME);
-    let mut belts = [Belt(0); N];
+    let mut belts = [Belt::new_const(0); N];
     for belt in belts.iter_mut() {
-        let rem = (&big % &prime)
+        let rem: u64 = (&big % &prime)
             .try_into()
             .expect("Failed to convert remainder to u64");
-        *belt = Belt(rem);
+        *belt = Belt::try_from(rem).expect("remainder mod PRIME is based");
         big /= &prime;
     }
     assert!(big == BigUint::from(0u8));

@@ -359,7 +359,7 @@ mod tests {
             raw_page_bytes: Some(4096),
             msg: Some(PageMsg {
                 raw: vec![1, 2, 3],
-                decoded: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -373,7 +373,7 @@ mod tests {
             raw_page_bytes: None,
             msg: Some(PageMsg {
                 raw: vec![1, 2, 3, 4],
-                decoded: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };

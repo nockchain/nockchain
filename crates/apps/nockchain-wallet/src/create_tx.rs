@@ -278,15 +278,42 @@ impl NounDecode for PlannerBlockchainConstantsNoun {
             u64::from_noun_handle(&legacy_fields[9])?
         };
 
+        let v1_phase = u64::from_noun_handle(&fields[0])?;
+        let bythos_phase = u64::from_noun_handle(&fields[1])?;
+        for (field, value) in [
+            ("v1_phase", v1_phase),
+            ("bythos_phase", bythos_phase),
+            ("coinbase_timelock_min", coinbase_timelock_min),
+        ] {
+            if !nockchain_math::belt::based_check(value) {
+                return Err(NounDecodeError::Custom(format!(
+                    "blockchain constants {field} is not based: {value}"
+                )));
+            }
+        }
+
         Ok(Self {
-            _v1_phase: u64::from_noun_handle(&fields[0])?,
-            bythos_phase: u64::from_noun_handle(&fields[1])?,
+            _v1_phase: v1_phase,
+            bythos_phase,
             data: PlannerNoteDataConstantsNoun::from_noun_handle(&fields[2])?,
             base_fee: u64::from_noun_handle(&fields[3])?,
             input_fee_divisor: u64::from_noun_handle(&fields[4])?,
             coinbase_timelock_min,
         })
     }
+}
+
+pub(crate) fn checked_block_height(
+    value: u64,
+    field: &'static str,
+) -> Result<nockchain_types::tx_engine::common::BlockHeight, String> {
+    let belt = nockchain_math::belt::Belt::try_from(value).map_err(|_| {
+        format!(
+            "{field} value {value} is not based (must be < {})",
+            nockchain_math::belt::PRIME
+        )
+    })?;
+    Ok(nockchain_types::tx_engine::common::BlockHeight(belt))
 }
 
 /// Effective recovery policy for one explicit candidate height. Fund identity is
@@ -544,7 +571,7 @@ impl PlannerBlockchainConstantsNoun {
 /// that can be satisfied by locally held signer keys.
 /// Multisig or otherwise complex lock forms are intentionally not matched here.
 pub(crate) struct SigningKeyLockMatcher {
-    signer_pkhs: std::collections::BTreeSet<[u64; 5]>,
+    signer_pkhs: std::collections::BTreeMap<[u64; 5], Hash>,
 }
 
 impl SigningKeyLockMatcher {
@@ -552,8 +579,8 @@ impl SigningKeyLockMatcher {
     pub(crate) fn from_signer_keys(signer_keys: &[Hash]) -> Self {
         let signer_pkhs = signer_keys
             .iter()
-            .map(Hash::to_array)
-            .collect::<std::collections::BTreeSet<_>>();
+            .map(|hash| (hash.to_array(), hash.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
         Self { signer_pkhs }
     }
 }
@@ -587,7 +614,7 @@ impl LockMatcher for SigningKeyLockMatcher {
         if !pkh
             .hashes
             .iter()
-            .any(|hash| self.signer_pkhs.contains(&hash.to_array()))
+            .any(|hash| self.signer_pkhs.contains_key(&hash.to_array()))
         {
             return false;
         }
@@ -617,7 +644,7 @@ impl LockMatcher for SigningKeyLockMatcher {
             }
         }
 
-        for signer_pkh in self.signer_pkhs.iter().map(|hash| Hash::from_limbs(hash)) {
+        for signer_pkh in self.signer_pkhs.values() {
             let simple = SpendCondition::simple_pkh(signer_pkh.clone());
             if self.matches(request.note_first_name, &simple) {
                 return LockResolution {
@@ -630,7 +657,7 @@ impl LockMatcher for SigningKeyLockMatcher {
         }
 
         if let Some(relative_min) = request.coinbase_relative_min {
-            for signer_pkh in self.signer_pkhs.iter().map(|hash| Hash::from_limbs(hash)) {
+            for signer_pkh in self.signer_pkhs.values() {
                 let coinbase = SpendCondition::coinbase_pkh(signer_pkh.clone(), relative_min);
                 if self.matches(request.note_first_name, &coinbase) {
                     return LockResolution {
@@ -1452,7 +1479,7 @@ impl Wallet {
             }
         };
         if let Err(err) = validate_balance_height_for_fee_regime(
-            (snapshot.metadata.height.0).0,
+            snapshot.metadata.height.0.as_u64(),
             planner_constants.bythos_phase,
         ) {
             return planner_error(err);
@@ -1475,7 +1502,8 @@ impl Wallet {
         );
         let order_direction = Self::planner_order_direction(note_selection);
         let fund_policy = if multisig_lock.is_some() {
-            let candidate_height = match fund_candidate_height((snapshot.metadata.height.0).0) {
+            let candidate_height = match fund_candidate_height(snapshot.metadata.height.0.as_u64())
+            {
                 Ok(height) => height,
                 Err(err) => return planner_error(err.to_string()),
             };
@@ -1491,6 +1519,11 @@ impl Wallet {
             None
         };
 
+        let bythos_phase =
+            match checked_block_height(planner_constants.bythos_phase, "bythos_phase") {
+                Ok(height) => height,
+                Err(err) => return planner_error(err),
+            };
         let request = PlanRequest {
             planning_mode: CreateTxPlanningMode::Standard,
             selection_mode: selection_mode.clone(),
@@ -1498,9 +1531,7 @@ impl Wallet {
             include_data,
             chain_context: ChainContext {
                 height: snapshot.metadata.height.clone(),
-                bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                    nockchain_math::belt::Belt(planner_constants.bythos_phase),
-                ),
+                bythos_phase,
                 base_fee: planner_constants.base_fee,
                 input_fee_divisor: planner_constants.input_fee_divisor,
                 min_fee: planner_constants.data.min_fee,
@@ -1761,7 +1792,7 @@ impl Wallet {
             ))
         })?;
         validate_balance_height_for_fee_regime(
-            (snapshot.metadata.height.0).0,
+            snapshot.metadata.height.0.as_u64(),
             planner_constants.bythos_phase,
         )
         .map_err(|err| CrownError::Unknown(format!("migrate-v0-notes planner failed: {err}")))?;
@@ -1788,11 +1819,13 @@ impl Wallet {
         let refund_output =
             planner_refund_output_template(Some(&destination_hash), &destination_hash, true)
                 .expect("p2pkh migration refund template should build");
+        let bythos_phase = checked_block_height(planner_constants.bythos_phase, "bythos_phase")
+            .map_err(|err| {
+                CrownError::Unknown(format!("migrate-v0-notes planner failed: {err}"))
+            })?;
         let chain_context = ChainContext {
             height: snapshot.metadata.height.clone(),
-            bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                nockchain_math::belt::Belt(planner_constants.bythos_phase),
-            ),
+            bythos_phase,
             base_fee: planner_constants.base_fee,
             input_fee_divisor: planner_constants.input_fee_divisor,
             min_fee: planner_constants.data.min_fee,
@@ -1935,7 +1968,7 @@ impl Wallet {
             summary: MigrateV0NotesSummary {
                 destination,
                 block_id: snapshot.metadata.block_id.to_base58(),
-                height: (snapshot.metadata.height.0).0,
+                height: snapshot.metadata.height.0.as_u64(),
                 examined_signers: signer_summaries.len(),
                 created_count,
                 skipped_count,
@@ -2131,33 +2164,73 @@ impl Wallet {
         Ok(Some((merged, normalized)))
     }
 
-    #[cfg(test)]
-    /// Removes v1 notes that do not match tracked first-name filters.
+    /// Removes untracked notes and entries whose outer map key mismatches inner note name.
     ///
     /// Some balance endpoints can return broader result sets than requested.
     /// This keeps wallet state aligned with tracked keys/watch lists by
-    /// admitting only v1 notes whose first-name matches a tracked query.
-    fn filter_untracked_v1_notes_from_balance_update(
+    /// admitting only notes whose inner name matches the outer map key and
+    /// whose lock/first-name matches a tracked query.
+    fn filter_untracked_notes_from_balance_update(
         mut balance_update: v1::BalanceUpdate,
         tracked_first_names: &std::collections::BTreeSet<[u64; 5]>,
+        tracked_pubkeys: &[SchnorrPubkey],
     ) -> v1::BalanceUpdate {
-        if tracked_first_names.is_empty() {
-            return balance_update;
-        }
-
         let before = balance_update.notes.0.len();
         balance_update.notes.0.retain(|(name, note)| match note {
-            v1::Note::V1(_) => tracked_first_names.contains(&name.first.to_array()),
-            v1::Note::V0(_) => true,
+            v1::Note::V1(note_v1) => {
+                note_v1.name == *name
+                    && tracked_first_names.contains(&note_v1.name.first.to_array())
+            }
+            v1::Note::V0(note_v0) => {
+                note_v0.tail.name == *name
+                    && (tracked_first_names.contains(&note_v0.tail.name.first.to_array())
+                        || (!tracked_pubkeys.is_empty()
+                            && note_v0
+                                .tail
+                                .lock
+                                .pubkeys
+                                .iter()
+                                .any(|pk| tracked_pubkeys.contains(pk))))
+            }
         });
         let removed = before.saturating_sub(balance_update.notes.0.len());
         if removed > 0 {
             info!(
-                "wallet balance sync dropped {} untracked v1 notes from one page",
+                "wallet balance sync dropped {} untracked or mismatched notes from one page",
                 removed
             );
         }
         balance_update
+    }
+
+    fn tracked_first_name_set(
+        first_names: &[String],
+    ) -> Result<std::collections::BTreeSet<[u64; 5]>, NockAppError> {
+        let mut tracked = std::collections::BTreeSet::new();
+        for name in first_names {
+            let hash = Hash::from_base58(name).map_err(|err| {
+                NockAppError::OtherError(format!(
+                    "Failed to decode tracked first name {}: {}",
+                    name, err
+                ))
+            })?;
+            tracked.insert(hash.to_array());
+        }
+        Ok(tracked)
+    }
+
+    fn tracked_pubkey_list(pubkeys: &[String]) -> Result<Vec<SchnorrPubkey>, NockAppError> {
+        let mut tracked = Vec::with_capacity(pubkeys.len());
+        for key in pubkeys {
+            let parsed = SchnorrPubkey::from_base58(key).map_err(|err| {
+                NockAppError::OtherError(format!(
+                    "Failed to decode tracked pubkey {}: {}",
+                    key, err
+                ))
+            })?;
+            tracked.push(parsed);
+        }
+        Ok(tracked)
     }
 
     #[cfg(test)]
@@ -2170,7 +2243,7 @@ impl Wallet {
             .into_iter()
             .map(|hash| hash.to_array())
             .collect::<std::collections::BTreeSet<_>>();
-        Self::filter_untracked_v1_notes_from_balance_update(balance_update, &tracked)
+        Self::filter_untracked_notes_from_balance_update(balance_update, &tracked, &[])
     }
 
     /// Collects one page set from the public API balance endpoints.
@@ -2179,6 +2252,8 @@ impl Wallet {
         pubkeys: &[String],
         first_names: &[String],
     ) -> Result<Vec<v1::BalanceUpdate>, NockAppError> {
+        let tracked_first_names = Self::tracked_first_name_set(first_names)?;
+        let tracked_pubkeys = Self::tracked_pubkey_list(pubkeys)?;
         let mut jobs = tokio::task::JoinSet::new();
 
         for first_name in first_names {
@@ -2227,7 +2302,10 @@ impl Wallet {
 
         let mut pages = Vec::<v1::BalanceUpdate>::with_capacity(first_names.len() + pubkeys.len());
         while let Some(job) = jobs.join_next().await {
-            pages.push(job.map_err(NockAppError::JoinError)??);
+            let page = job.map_err(NockAppError::JoinError)??;
+            pages.push(Self::filter_untracked_notes_from_balance_update(
+                page, &tracked_first_names, &tracked_pubkeys,
+            ));
         }
 
         Ok(pages)
@@ -2288,6 +2366,8 @@ impl Wallet {
         pubkeys: &[String],
         first_names: &[String],
     ) -> Result<Vec<v1::BalanceUpdate>, NockAppError> {
+        let tracked_first_names = Self::tracked_first_name_set(first_names)?;
+        let tracked_pubkeys = Self::tracked_pubkey_list(pubkeys)?;
         let mut jobs = tokio::task::JoinSet::new();
 
         for (request_index, first_name) in first_names.iter().cloned().enumerate() {
@@ -2313,7 +2393,7 @@ impl Wallet {
                 let balance = slab.cue_into_with_node_and_logical_budget(
                     response.as_ref(),
                     &mut cue_nodes,
-                    2_048,
+                    8_192,
                     8 << 20,
                 )?;
                 let space = slab.noun_space();
@@ -2344,7 +2424,7 @@ impl Wallet {
                 let balance = slab.cue_into_with_node_and_logical_budget(
                     response.as_ref(),
                     &mut cue_nodes,
-                    2_048,
+                    8_192,
                     8 << 20,
                 )?;
                 let space = slab.noun_space();
@@ -2357,7 +2437,9 @@ impl Wallet {
         let mut pages = Vec::<v1::BalanceUpdate>::with_capacity(first_names.len() + pubkeys.len());
         while let Some(job) = jobs.join_next().await {
             if let Some(balance_update) = job.map_err(NockAppError::JoinError)?? {
-                pages.push(balance_update);
+                pages.push(Self::filter_untracked_notes_from_balance_update(
+                    balance_update, &tracked_first_names, &tracked_pubkeys,
+                ));
             }
         }
 
@@ -2428,7 +2510,7 @@ mod tests {
     use super::*;
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid limbs")
     }
 
     fn name(first: u64, last: u64) -> Name {
@@ -2439,7 +2521,7 @@ mod tests {
         CandidateNote::V0(CandidateV0Note {
             identity: CandidateIdentity {
                 name: name(first, last),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             },
             assets: Nicks(1),
             lock: V0Lock {
@@ -2468,7 +2550,7 @@ mod tests {
         let selected = (0..input_count)
             .map(|i| CandidateIdentity {
                 name: name(i, i),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             })
             .collect();
         PlanResult {
@@ -2526,7 +2608,7 @@ mod tests {
         CandidateNote::V1(CandidateV1Note {
             identity: CandidateIdentity {
                 name: name(first, last),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             },
             assets: Nicks(1),
             raw_note_data: Vec::new(),

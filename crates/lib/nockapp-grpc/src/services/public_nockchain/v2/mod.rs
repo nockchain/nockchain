@@ -23,7 +23,7 @@ pub(crate) mod fixtures {
         }
 
         let update = v1::BalanceUpdate {
-            height: v1::BlockHeight(Belt((count as u64) + 1)),
+            height: v1::BlockHeight(Belt::try_from((count as u64) + 1).expect("based")),
             block_id: make_hash(99),
             notes: v1::Balance(notes),
         };
@@ -37,7 +37,7 @@ pub(crate) mod fixtures {
         let data: Vec<v1::NoteDataEntry> = vec![];
         let note = v1::NoteV1 {
             version: v1::Version::V1,
-            origin_page: v1::BlockHeight(Belt(seed)),
+            origin_page: v1::BlockHeight(Belt::try_from(seed).expect("based")),
             name: name.clone(),
             note_data: v1::NoteData(data),
             assets: v1::Nicks(seed as usize),
@@ -47,6 +47,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn make_hash(seed: u64) -> v1::Hash {
-        v1::Hash([Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4), Belt(seed + 5)])
+        v1::Hash::try_from_limbs(&[seed + 1, seed + 2, seed + 3, seed + 4, seed + 5])
+            .expect("based")
     }
 }

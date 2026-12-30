@@ -120,7 +120,7 @@ fn ensure_v0_nicks_based(nicks: &Nicks, field: &'static str) -> Result<(), V1Nou
 
 fn ensure_v0_hash_based(hash: &Hash, field: &'static str) -> Result<(), V1NounEncodeError> {
     for belt in &hash.0 {
-        ensure_v0_u64_based(belt.0, field)?;
+        ensure_v0_u64_based(belt.as_u64(), field)?;
     }
     Ok(())
 }
@@ -135,27 +135,27 @@ fn ensure_v0_pubkey_based(
     field: &'static str,
 ) -> Result<(), V1NounEncodeError> {
     for belt in pubkey.0.x.0.iter().chain(pubkey.0.y.0.iter()) {
-        ensure_v0_u64_based(belt.0, field)?;
+        ensure_v0_u64_based(belt.as_u64(), field)?;
     }
     Ok(())
 }
 
 fn ensure_v0_abs_range_based(range: &TimelockRangeAbsolute) -> Result<(), V1NounEncodeError> {
     if let Some(min) = &range.min {
-        ensure_v0_u64_based((min.0).0, "v0.timelock.absolute.min")?;
+        ensure_v0_u64_based(min.0.as_u64(), "v0.timelock.absolute.min")?;
     }
     if let Some(max) = &range.max {
-        ensure_v0_u64_based((max.0).0, "v0.timelock.absolute.max")?;
+        ensure_v0_u64_based(max.0.as_u64(), "v0.timelock.absolute.max")?;
     }
     Ok(())
 }
 
 fn ensure_v0_rel_range_based(range: &TimelockRangeRelative) -> Result<(), V1NounEncodeError> {
     if let Some(min) = &range.min {
-        ensure_v0_u64_based((min.0).0, "v0.timelock.relative.min")?;
+        ensure_v0_u64_based(min.0.as_u64(), "v0.timelock.relative.min")?;
     }
     if let Some(max) = &range.max {
-        ensure_v0_u64_based((max.0).0, "v0.timelock.relative.max")?;
+        ensure_v0_u64_based(max.0.as_u64(), "v0.timelock.relative.max")?;
     }
     Ok(())
 }
@@ -194,7 +194,7 @@ fn try_encode_v0_signature<A: NounAllocator>(
     for (pubkey, entry) in &signature.0 {
         ensure_v0_pubkey_based(pubkey, "v0.signature.pubkey")?;
         for belt in entry.chal.iter().chain(entry.sig.iter()) {
-            ensure_v0_u64_based(belt.0, "v0.signature.sig")?;
+            ensure_v0_u64_based(belt.as_u64(), "v0.signature.sig")?;
         }
     }
     let entries = signature
@@ -209,7 +209,7 @@ fn try_encode_v0_note<A: NounAllocator>(
     allocator: &mut A,
     note: &NoteV0,
 ) -> Result<Noun, V1NounEncodeError> {
-    ensure_v0_u64_based((note.head.origin_page.0).0, "v0.note.origin_page")?;
+    ensure_v0_u64_based(note.head.origin_page.0.as_u64(), "v0.note.origin_page")?;
     if let Some(intent) = &note.head.timelock.0 {
         ensure_v0_intent_based(intent)?;
     }

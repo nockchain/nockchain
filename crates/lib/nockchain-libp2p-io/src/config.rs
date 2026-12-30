@@ -870,12 +870,13 @@ impl LibP2PConfig {
 
     /// Get max idle timeout in milliseconds for QUIC
     pub fn max_idle_timeout_millisecs(&self) -> u32 {
-        self.connection_timeout().as_millis() as u32
+        u32::try_from(self.connection_timeout().as_millis()).unwrap_or(u32::MAX)
     }
 
-    /// Get request response max concurrent streams
+    /// Per-connection maximum concurrent request-response streams.
+    /// libp2p applies this limit per established connection rather than globally.
     pub fn request_response_max_concurrent_streams(&self) -> usize {
-        self.max_established_connections as usize * 8
+        64
     }
 
     pub fn gen2_batch_max_items(&self) -> usize {
@@ -1030,5 +1031,20 @@ mod tests {
 
         assert_eq!(config.gen2_block_batch_max_response_bytes, 262_144);
         assert!(!LibP2PConfig::gen2_block_batch_max_response_bytes_override_present());
+    }
+
+    #[test]
+    fn max_idle_timeout_millisecs_saturates_instead_of_truncating() {
+        let within_u32 = LibP2PConfig {
+            swarm_idle_timeout_secs: 60,
+            ..LibP2PConfig::default()
+        };
+        assert_eq!(within_u32.max_idle_timeout_millisecs(), 60_000);
+
+        let overflows_u32 = LibP2PConfig {
+            swarm_idle_timeout_secs: 5_000_000,
+            ..LibP2PConfig::default()
+        };
+        assert_eq!(overflows_u32.max_idle_timeout_millisecs(), u32::MAX);
     }
 }

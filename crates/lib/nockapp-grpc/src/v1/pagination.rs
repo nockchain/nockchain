@@ -35,7 +35,7 @@ impl PageCursor {
         PageCursor {
             key: PageKey {
                 address,
-                height: height.0 .0,
+                height: height.0.as_u64(),
                 block_id: block_id.clone(),
             },
             last_first: name.first.clone(),
@@ -48,7 +48,13 @@ impl PageCursor {
 }
 
 fn belts_to_array(belts: &[nockchain_math::belt::Belt; 5]) -> [u64; 5] {
-    [belts[0].0, belts[1].0, belts[2].0, belts[3].0, belts[4].0]
+    [
+        belts[0].as_u64(),
+        belts[1].as_u64(),
+        belts[2].as_u64(),
+        belts[3].as_u64(),
+        belts[4].as_u64(),
+    ]
 }
 
 // TODO: We can make the cursor opaque if folks abuse it
@@ -58,10 +64,17 @@ pub fn encode_cursor(cur: &PageCursor) -> String {
     hex::encode(bytes)
 }
 
+const MAX_CURSOR_HEX_LEN: usize = 2048;
+const MAX_CURSOR_DECODE_BYTES: usize = 1024;
+
 pub fn decode_cursor(s: &str) -> Option<PageCursor> {
+    if s.len() > MAX_CURSOR_HEX_LEN {
+        return None;
+    }
     let bytes = hex::decode(s).ok()?;
+    let config = bincode::config::standard().with_limit::<MAX_CURSOR_DECODE_BYTES>();
     let (cur, _len): (PageCursor, usize) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).ok()?;
+        bincode::serde::decode_from_slice(&bytes, config).ok()?;
     Some(cur)
 }
 
@@ -88,10 +101,28 @@ mod tests {
             key: PageKey {
                 address: A_GEN.into_base58().unwrap(),
                 height: 42,
-                block_id: v0::Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]),
+                block_id: v0::Hash([
+                    Belt::new_const(1),
+                    Belt::new_const(2),
+                    Belt::new_const(3),
+                    Belt::new_const(4),
+                    Belt::new_const(5),
+                ]),
             },
-            last_first: v0::Hash([Belt(10), Belt(20), Belt(30), Belt(40), Belt(50)]),
-            last_last: v0::Hash([Belt(11), Belt(22), Belt(33), Belt(44), Belt(55)]),
+            last_first: v0::Hash([
+                Belt::new_const(10),
+                Belt::new_const(20),
+                Belt::new_const(30),
+                Belt::new_const(40),
+                Belt::new_const(50),
+            ]),
+            last_last: v0::Hash([
+                Belt::new_const(11),
+                Belt::new_const(22),
+                Belt::new_const(33),
+                Belt::new_const(44),
+                Belt::new_const(55),
+            ]),
         };
         let s = encode_cursor(&cur);
         let cur2 = decode_cursor(&s).expect("decode ok");
@@ -104,5 +135,14 @@ mod tests {
     #[test]
     fn test_cursor_decode_invalid() {
         assert!(decode_cursor("not-hex").is_none());
+    }
+
+    #[test]
+    fn test_cursor_decode_rejects_oversized_length_prefix_without_allocating() {
+        // bincode standard varint 0xff + u64::MAX length prefix for PageKey.address
+        let forged_len = "ffffffffffffffffff";
+        assert!(decode_cursor(forged_len).is_none());
+        let oversized = "00".repeat(MAX_CURSOR_HEX_LEN / 2 + 1);
+        assert!(decode_cursor(&oversized).is_none());
     }
 }

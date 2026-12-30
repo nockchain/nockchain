@@ -39,7 +39,7 @@ fn main() -> Result<()> {
     let tip5_hash = Hash::from_noun(&digest_noun, &space)?;
     println!("Tip5 limbs (hex):");
     for (idx, limb) in tip5_hash.0.iter().enumerate() {
-        let belt_u64 = limb.0;
+        let belt_u64 = limb.as_u64();
         println!("  belt_u64[{idx}]: 0x{belt_u64:016x}");
     }
     println!("Base58: {}", tip5_hash.to_base58());

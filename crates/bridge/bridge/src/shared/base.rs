@@ -19,7 +19,6 @@ use alloy::transports::TransportError;
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use hex::encode as hex_encode;
-use nockchain_math::belt::PRIME;
 use nockchain_types::v1::Name;
 use op_alloy::network::Optimism;
 use tokio::time::{sleep, Duration};
@@ -874,10 +873,10 @@ impl BaseBridge {
 
             let base_tx_id = AtomBytes(tx_hash.as_slice().to_vec());
             let base_event_id = compute_base_event_id(tx_hash, log_index);
-            let nock_tx_id = tip5_from_limbs(&event.txIdFull.limbs);
-            let note_name_first = tip5_from_limbs(&event.nameFirst.limbs);
-            let note_name_last = tip5_from_limbs(&event.nameLast.limbs);
-            let as_of = tip5_from_limbs(&event.asOf.limbs);
+            let nock_tx_id = tip5_from_limbs(&event.txIdFull.limbs)?;
+            let note_name_first = tip5_from_limbs(&event.nameFirst.limbs)?;
+            let note_name_last = tip5_from_limbs(&event.nameLast.limbs)?;
+            let as_of = tip5_from_limbs(&event.asOf.limbs)?;
 
             let data = DepositSettlementData {
                 counterpart: nock_tx_id.clone(),
@@ -1176,8 +1175,9 @@ fn eth_address_from_alloy(addr: Address) -> EthAddress {
     EthAddress::from(addr)
 }
 
-fn tip5_from_limbs(limbs: &[u64; 5]) -> Tip5Hash {
-    Tip5Hash::from_limbs(limbs)
+fn tip5_from_limbs(limbs: &[u64; 5]) -> Result<Tip5Hash, BridgeError> {
+    Tip5Hash::try_from_limbs(limbs)
+        .map_err(|err| BridgeError::ValueConversion(format!("invalid tip5 limbs: {err}")))
 }
 
 pub(crate) fn compute_base_event_id(tx_hash: &B256, log_index: Option<u64>) -> BaseEventId {
@@ -1269,16 +1269,11 @@ fn parse_withdrawal_burn_calldata(
         });
     }
     let lock_root_bytes = &trailer[WITHDRAWAL_BURN_TRAILER_MAGIC.len()..];
-    let lock_root = Tip5Hash::from_be_limb_bytes(lock_root_bytes).map_err(|err| {
+    let lock_root = Tip5Hash::try_from_be_limb_bytes(lock_root_bytes).map_err(|err| {
         BurnForWithdrawalDecodeError::InvalidLockRoot {
             reason: err.to_string(),
         }
     })?;
-    if lock_root.to_array().iter().any(|limb| *limb >= PRIME) {
-        return Err(BurnForWithdrawalDecodeError::InvalidLockRoot {
-            reason: "one or more limbs are outside the base field".into(),
-        });
-    }
     Ok((amount_raw, commitment, lock_root))
 }
 
@@ -1613,7 +1608,7 @@ mod tests {
         let nock_contract_address = address_from_u64(0x1111);
         let burner = address_from_u64(0xdeadbeef);
         let amount_raw = U256::from(42u64) * U256::from(NOCK_BASE_PER_NICK);
-        let full_lock_root = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let full_lock_root = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         let calldata = encode_withdrawal_burn_calldata(
             nock_contract_address, burner, amount_raw, &full_lock_root,
         );
@@ -1648,7 +1643,7 @@ mod tests {
         let nock_contract_address = address_from_u64(0x1111);
         let burner = address_from_u64(0xdeadbeef);
         let amount_raw = U256::from(42u64) * U256::from(NOCK_BASE_PER_NICK);
-        let full_lock_root = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let full_lock_root = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         let calldata = encode_withdrawal_burn_calldata(
             nock_contract_address, burner, amount_raw, &full_lock_root,
         );
@@ -1678,7 +1673,7 @@ mod tests {
         let nock_contract_address = address_from_u64(0x1111);
         let burner = address_from_u64(0xdeadbeef);
         let amount_raw = U256::from(42u64) * U256::from(NOCK_BASE_PER_NICK);
-        let full_lock_root = Tip5Hash::from_limbs(&[1, 2, 3, 4, 5]);
+        let full_lock_root = Tip5Hash::try_from_limbs(&[1, 2, 3, 4, 5]).expect("based");
         let calldata = encode_withdrawal_burn_calldata(
             nock_contract_address, burner, amount_raw, &full_lock_root,
         );
@@ -2032,21 +2027,21 @@ mod tests {
         assert_eq!(event.nonce, nonce, "nonce should match");
 
         // Verify Tip5Hash extraction through the conversion function
-        let nock_tx_id = tip5_from_limbs(&event.txIdFull.limbs);
-        let note_name_first = tip5_from_limbs(&event.nameFirst.limbs);
-        let note_name_last = tip5_from_limbs(&event.nameLast.limbs);
-        let as_of = tip5_from_limbs(&event.asOf.limbs);
+        let nock_tx_id = tip5_from_limbs(&event.txIdFull.limbs).expect("valid txIdFull");
+        let note_name_first = tip5_from_limbs(&event.nameFirst.limbs).expect("valid nameFirst");
+        let note_name_last = tip5_from_limbs(&event.nameLast.limbs).expect("valid nameLast");
+        let as_of = tip5_from_limbs(&event.asOf.limbs).expect("valid asOf");
 
         // Verify each limb in the Tip5Hash
-        assert_eq!(nock_tx_id.0[0].0, tx_id_limbs[0]);
-        assert_eq!(nock_tx_id.0[1].0, tx_id_limbs[1]);
-        assert_eq!(nock_tx_id.0[2].0, tx_id_limbs[2]);
-        assert_eq!(nock_tx_id.0[3].0, tx_id_limbs[3]);
-        assert_eq!(nock_tx_id.0[4].0, tx_id_limbs[4]);
+        assert_eq!(nock_tx_id.0[0].as_u64(), tx_id_limbs[0]);
+        assert_eq!(nock_tx_id.0[1].as_u64(), tx_id_limbs[1]);
+        assert_eq!(nock_tx_id.0[2].as_u64(), tx_id_limbs[2]);
+        assert_eq!(nock_tx_id.0[3].as_u64(), tx_id_limbs[3]);
+        assert_eq!(nock_tx_id.0[4].as_u64(), tx_id_limbs[4]);
 
-        assert_eq!(note_name_first.0[0].0, name_first_limbs[0]);
-        assert_eq!(note_name_last.0[0].0, name_last_limbs[0]);
-        assert_eq!(as_of.0[0].0, as_of_limbs[0]);
+        assert_eq!(note_name_first.0[0].as_u64(), name_first_limbs[0]);
+        assert_eq!(note_name_last.0[0].as_u64(), name_last_limbs[0]);
+        assert_eq!(as_of.0[0].as_u64(), as_of_limbs[0]);
     }
 
     #[test]
@@ -2181,7 +2176,7 @@ mod tests {
             0xdeadbeefcafebabe,
         ];
 
-        let tip5 = Tip5Hash::from_limbs(&limbs);
+        let tip5 = Tip5Hash::try_from_limbs(&limbs).expect("based");
         let back = tip5.to_array();
 
         assert_eq!(limbs, back, "limbs should roundtrip through Tip5Hash");
@@ -2190,18 +2185,25 @@ mod tests {
     #[test]
     fn tip5_from_limbs_all_zeros() {
         let limbs: [u64; 5] = [0, 0, 0, 0, 0];
-        let tip5 = tip5_from_limbs(&limbs);
+        let tip5 = tip5_from_limbs(&limbs).expect("zero limbs are valid");
         for belt in tip5.0.iter() {
-            assert_eq!(belt.0, 0, "all limbs should be zero");
+            assert_eq!(belt.as_u64(), 0, "all limbs should be zero");
         }
     }
 
     #[test]
-    fn tip5_from_limbs_max_values() {
-        let limbs: [u64; 5] = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX];
-        let tip5 = tip5_from_limbs(&limbs);
+    fn tip5_from_limbs_enforces_base_field_bounds() {
+        let max_valid = [nockchain_math::belt::PRIME - 1; 5];
+        let tip5 = tip5_from_limbs(&max_valid).expect("PRIME - 1 limbs are valid");
         for (i, belt) in tip5.0.iter().enumerate() {
-            assert_eq!(belt.0, u64::MAX, "limb {} should be max u64", i);
+            assert_eq!(belt.as_u64(), nockchain_math::belt::PRIME - 1, "limb {i}");
+        }
+        for bad in [nockchain_math::belt::PRIME, u64::MAX] {
+            let limbs = [1, 2, bad, 4, 5];
+            assert!(
+                tip5_from_limbs(&limbs).is_err(),
+                "non-based limb {bad} must be rejected"
+            );
         }
     }
 
@@ -2262,7 +2264,7 @@ mod tests {
         let tip5_zero = Tip5Hash::from_be_bytes(&b256_to_array(zero_root));
         // All-zero input should produce all-zero Tip5Hash
         for belt in tip5_zero.0.iter() {
-            assert_eq!(belt.0, 0, "zero input should produce zero Tip5Hash");
+            assert_eq!(belt.as_u64(), 0, "zero input should produce zero Tip5Hash");
         }
 
         // Test all-0xFF (max bytes)

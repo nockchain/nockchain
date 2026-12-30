@@ -505,7 +505,7 @@ async fn fetch_heaviest_private_with_timeouts(
     let chain_data = peek_path(&mut client, chain_path, "heaviest-chain", addr, timeouts).await?;
     if let Some((height, hash)) = decode_heaviest_chain(chain_data)? {
         return Ok(PrivateHeadInfo {
-            height: height.0 .0,
+            height: height.0.as_u64(),
             block_id: Some(hash),
         });
     }

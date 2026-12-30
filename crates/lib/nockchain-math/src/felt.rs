@@ -12,7 +12,7 @@ use crate::poly::*;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
-pub struct Felt(pub [Belt; 3]);
+pub struct Felt([Belt; 3]);
 
 // Custom NounEncode implementation for Felt
 impl NounEncode for Felt {
@@ -37,28 +37,44 @@ impl NounDecode for Felt {
 
 impl Felt {
     #[inline(always)]
-    pub fn zero() -> Self {
-        Felt(Default::default())
+    pub const fn new(limbs: [Belt; 3]) -> Self {
+        Self(limbs)
     }
 
     #[inline(always)]
-    pub fn one() -> Self {
-        Self::from([1, 0, 0])
+    pub const fn as_belts(&self) -> &[Belt; 3] {
+        &self.0
     }
 
     #[inline(always)]
-    pub fn constant(a: u64) -> Self {
-        Felt([Belt(a), Belt::zero(), Belt::zero()])
+    pub fn as_belts_mut(&mut self) -> &mut [Belt; 3] {
+        &mut self.0
     }
 
     #[inline(always)]
-    pub fn lift(a: Belt) -> Self {
+    pub const fn zero() -> Self {
+        Felt([Belt::zero(); 3])
+    }
+
+    #[inline(always)]
+    pub const fn one() -> Self {
+        Self([Belt::one(), Belt::zero(), Belt::zero()])
+    }
+
+    #[inline(always)]
+    pub const fn constant(a: Belt) -> Self {
+        Felt([a, Belt::zero(), Belt::zero()])
+    }
+
+    #[inline(always)]
+    pub const fn lift(a: Belt) -> Self {
         Felt([a, Belt::zero(), Belt::zero()])
     }
 
     #[inline(always)]
     pub fn ordered_root(order: u64) -> Result<Self, FieldError> {
-        Ok(Self::constant(Belt(order).ordered_root()?.into()))
+        let order_belt = Belt::try_from(order).map_err(|_| FieldError::OrderedRootError)?;
+        Ok(Self::lift(order_belt.ordered_root()?))
     }
 
     #[inline(always)]
@@ -76,7 +92,7 @@ impl Felt {
     }
     #[inline(always)]
     pub fn unpack(self) -> [u64; 3] {
-        [self.0[0].0, self.0[1].0, self.0[2].0]
+        [self.0[0].as_u64(), self.0[1].as_u64(), self.0[2].as_u64()]
     }
 
     #[inline(always)]
@@ -108,10 +124,15 @@ impl From<[Belt; 3]> for Felt {
     }
 }
 
-impl From<[u64; 3]> for Felt {
+impl TryFrom<[u64; 3]> for Felt {
+    type Error = ();
+
     #[inline(always)]
-    fn from(f: [u64; 3]) -> Self {
-        Felt(f.map(Belt::from))
+    fn try_from(f: [u64; 3]) -> Result<Self, Self::Error> {
+        if !all_based(&f) {
+            return Err(());
+        }
+        Ok(Felt(f.map(Belt::from_reduced)))
     }
 }
 
@@ -120,10 +141,14 @@ impl TryFrom<&[u64]> for Felt {
 
     #[inline(always)]
     fn try_from(f: &[u64]) -> Result<Self, Self::Error> {
-        if f.len() != 3 {
+        if f.len() != 3 || !all_based(f) {
             return Err(());
         }
-        Ok(Felt([Belt::from(f[0]), Belt::from(f[1]), Belt::from(f[2])]))
+        Ok(Felt([
+            Belt::from_reduced(f[0]),
+            Belt::from_reduced(f[1]),
+            Belt::from_reduced(f[2]),
+        ]))
     }
 }
 
@@ -297,7 +322,12 @@ pub fn felt_to_bpoly(dat: &Felt) -> BPolyVec {
     PolyVec(vec![dat.0[0], dat.0[1], dat.0[2]])
 }
 
-pub const IRD: [Belt; 4] = [Belt(1), Belt(18446744069414584320), Belt(0), Belt(1)];
+pub const IRD: [Belt; 4] = [
+    Belt::new_const(1),
+    Belt::new_const(18446744069414584320),
+    Belt::new_const(0),
+    Belt::new_const(1),
+];
 
 // See hoon comments for full explanation
 #[inline(always)]
@@ -340,7 +370,12 @@ pub fn fscal_self(a: &Belt, b: &mut Felt) {
     b.0[2] = b.0[2] * *a;
 }
 
-const POLY: [Belt; 4] = [Belt(1), Belt(18446744069414584320), Belt(0), Belt(1)];
+const POLY: [Belt; 4] = [
+    Belt::new_const(1),
+    Belt::new_const(18446744069414584320),
+    Belt::new_const(0),
+    Belt::new_const(1),
+];
 
 pub const DUV_LEN: usize = 4;
 
@@ -348,9 +383,9 @@ pub const DUV_LEN: usize = 4;
 pub fn finv(a: &Felt, res: &mut Felt) {
     let poly_a: &[Belt] = a.into();
 
-    let mut poly_d = [Belt(0); DUV_LEN];
-    let mut poly_u = [Belt(0); DUV_LEN];
-    let mut poly_v = [Belt(0); DUV_LEN];
+    let mut poly_d = [Belt::new_const(0); DUV_LEN];
+    let mut poly_u = [Belt::new_const(0); DUV_LEN];
+    let mut poly_v = [Belt::new_const(0); DUV_LEN];
     let poly_bpoly = POLY.as_slice();
 
     bpegcd(
@@ -381,7 +416,7 @@ pub fn fpow_(term: &Felt, exponent: u64) -> Felt {
 pub fn fpow(term: &Felt, exponent: u64, c: &mut Felt) {
     let a: &mut Felt = &mut term.clone();
     let mut b: u64 = exponent;
-    *c = Felt::from([Belt(1), Belt(0), Belt(0)]);
+    *c = Felt::one();
     if b == 0 {
         return;
     }
@@ -413,4 +448,71 @@ pub fn fdiv_(a: &Felt, b: &Felt) -> Felt {
     let mut res: Felt = Felt::zero();
     fdiv(a, b, &mut res);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use nockvm::mem::{NockStack, NOCK_STACK_SIZE_TINY};
+    use nockvm::noun::D;
+
+    use super::*;
+
+    #[test]
+    fn felt_try_from_and_noun_decode_reject_invalid_limbs_and_markers() {
+        let valid = Felt::try_from([0u64, 1u64, PRIME - 1]).expect("valid felt array");
+        assert_eq!(
+            Felt::try_from(&[0u64, 1u64, PRIME - 1][..]).expect("valid felt slice"),
+            valid
+        );
+
+        assert!(Felt::try_from(&[1u64, 2u64][..]).is_err());
+        assert!(Felt::try_from(&[1u64, 2u64, 3u64, 4u64][..]).is_err());
+
+        for bad in [PRIME, PRIME + 1, u64::MAX] {
+            for pos in 0..3 {
+                let mut limbs = [1u64, 2, 3];
+                limbs[pos] = bad;
+                assert!(Felt::try_from(limbs).is_err());
+                assert!(Felt::try_from(&limbs[..]).is_err());
+            }
+        }
+
+        let mut stack = NockStack::new(NOCK_STACK_SIZE_TINY, 0);
+        let valid_noun = valid.to_noun(&mut stack);
+        let space = stack.noun_space();
+        assert_eq!(
+            Felt::from_noun(&valid_noun, &space).expect("canonical felt noun decodes"),
+            valid
+        );
+
+        assert!(Felt::from_noun(&D(0), &space).is_err());
+        assert!(Felt::from_noun(&D(1), &space).is_err());
+
+        let short =
+            unsafe { IndirectAtom::new_raw(&mut stack, 3, [1u64, 2, 1].as_ptr()) }.as_noun();
+        let long =
+            unsafe { IndirectAtom::new_raw(&mut stack, 5, [1u64, 2, 3, 1, 1].as_ptr()) }.as_noun();
+        let space = stack.noun_space();
+        assert!(Felt::from_noun(&short, &space).is_err());
+        assert!(Felt::from_noun(&long, &space).is_err());
+
+        for bad_marker in [0u64, 2, u64::MAX] {
+            let bad =
+                unsafe { IndirectAtom::new_raw(&mut stack, 4, [1u64, 2, 3, bad_marker].as_ptr()) }
+                    .as_noun();
+            let space = stack.noun_space();
+            assert!(Felt::from_noun(&bad, &space).is_err());
+        }
+
+        for bad in [PRIME, PRIME + 1, u64::MAX] {
+            for pos in 0..3 {
+                let mut words = [1u64, 2, 3, 1];
+                words[pos] = bad;
+                let bad_noun =
+                    unsafe { IndirectAtom::new_raw(&mut stack, 4, words.as_ptr()) }.as_noun();
+                let space = stack.noun_space();
+                assert!(Felt::from_noun(&bad_noun, &space).is_err());
+            }
+        }
+    }
 }

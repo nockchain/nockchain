@@ -204,7 +204,7 @@ impl SchnorrSignature {
         self.chal
             .iter()
             .chain(self.sig.iter())
-            .all(|limb| limb.0 < LIMB_BOUND)
+            .all(|limb| limb.as_u64() < LIMB_BOUND)
     }
 }
 
@@ -248,7 +248,7 @@ impl Spend1 {
             return Err(Spend1SignatureVerificationError::InvalidSignature);
         }
 
-        let mut hashable = vec![Belt(0); 6 * 4 + 5];
+        let mut hashable = vec![Belt::new_const(0); 6 * 4 + 5];
         hashable[0..6].copy_from_slice(&sum.x.0);
         hashable[6..12].copy_from_slice(&sum.y.0);
         hashable[12..18].copy_from_slice(&entry.pubkey.0.x.0);

@@ -20,7 +20,7 @@ fn decode_raw_tx_from_jam_v0() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(raw_tx.total_fees, v0::Nicks(0));
     assert_eq!(
         raw_tx.timelock_range.min,
-        Some(v0::BlockHeight(Belt(10))),
+        Some(v0::BlockHeight(Belt::new_const(10))),
         "timelock minimum page should match peek sample",
     );
     assert!(

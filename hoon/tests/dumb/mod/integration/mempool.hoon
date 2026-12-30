@@ -1,6 +1,7 @@
 /=  helpers  /tests/dumb/helpers
 /=  txe  /common/tx-engine
 /=  zoon  /common/zoon
+/=  z  /common/zeke
 /=  *  /common/test
 |%
 ++  h  ~(. helpers bc-v1-phase-provable:helpers)
@@ -1071,4 +1072,982 @@
   ?>  !(~(has-pending-block k-by:h waiting) bid)
   ?>  =(`raw (~(get-bnb-raw-tx k-by:h waiting) id.raw))
   (expect-eq !>(~) !>(~(consensus-invariants k-by:h waiting)))
+::::
+::  A %pkh-free (%tim) spend has no signature covering output-source, and
+::  +hashable:seed omits output-source. Both ~ and `[src %.n] share an
+::  identical tx-id and pass full validation while having different jammed
+::  bit-sizes. heard-tx must canonicalize to the minimal-size body so peers
+::  cannot be split on max-block-size.
+++  test-v1-pkh-free-output-source-size-canonicalization
+  =+  [nockchain honest]=(setup-v1-spendable-tx 256)
+  ?>  ?=(@ -.honest)
+  =/  [nam=nname:t original=spend:v1:t]
+    (snag 0 ~(tap z-by:zoon spends.honest))
+  ?>  ?=(%1 -.original)
+  ::  Create a v1 note locked by a %pkh-free spend-condition (%tim with no bounds).
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  =/  dep-sp=spend-1:v1:t  +.original
+  =/  dep-sed=seed:v1:t  (snag 0 ~(tap z-in:zoon seeds.dep-sp))
+  =.  dep-sp
+    dep-sp(seeds (~(put z-in:zoon *seeds:v1:t) dep-sed(lock-root tim-root)))
+  =.  dep-sp  (sign:spend-1:v1:t dep-sp s:default-keys-1:h)
+  =/  deposit=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 dep-sp]))
+  =/  parent=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-block=page:t  (stub-axis-child parent id.deposit)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx deposit] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-block] nockchain)
+  ?>  =(~(digest get:page:t dep-block) ~(heaviest-block k-by:h nockchain))
+  =/  built-dep=tx:t  (new:tx:t deposit ~(height get:page:t dep-block))
+  =/  dep-outs=outputs:t  ~(outputs get:tx:t built-dep)
+  ?>  ?=(%1 -.dep-outs)
+  =/  tim-note-out=nnote:t
+    ~(note get:output:t (snag 0 ~(tap z-in:zoon +.dep-outs)))
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  tim-coin=nnote:t  (~(got h-by:h bal) ~(name get:nnote:t tim-note-out))
+  ?>  ?=(@ -.tim-coin)
+  ::  Build small (~), bloated (`[src %.n]), and invalid (`[src %.y]) spends with identical tx-id.
+  =/  proof=lock-merkle-proof-full:v1:t
+    (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  small-sed=seed:v1:t
+    (make-seed:v1:h tim-root (sub assets.tim-coin 256) (hash:nnote:t tim-coin))
+  =/  small-seds=seeds:v1:t  (~(put z-in:zoon *seeds:v1:t) small-sed)
+  =/  pin=source:t  [(hash:seeds:v1:t small-seds) %.n]
+  =/  bloated-seds=seeds:v1:t
+    (~(put z-in:zoon *seeds:v1:t) small-sed(output-source `pin))
+  =/  bad-pin-seds=seeds:v1:t
+    (~(put z-in:zoon *seeds:v1:t) small-sed(output-source `[p.pin %.y]))
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  tim-nam=nname:t  ~(name get:nnote:t tim-coin)
+  =/  small-raw=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) tim-nam [%1 [wit small-seds 256]]))
+  =/  bloated-raw=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) tim-nam [%1 [wit bloated-seds 256]]))
+  =/  bad-pin-raw=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) tim-nam [%1 [wit bad-pin-seds 256]]))
+  ?>  !=(small-raw bloated-raw)
+  ?>  =(id.small-raw id.bloated-raw)
+  ?>  =(id.small-raw id.bad-pin-raw)
+  ?>  (validate:raw-tx:t small-raw)
+  ?>  (validate:raw-tx:t bloated-raw)
+  ?>  (lth ~(size get:raw-tx:t small-raw) ~(size get:raw-tx:t bloated-raw))
+  ::  1. Invalid output-source pin on %pkh-free spend must be rejected (never repaired).
+  =/  before-bad  ~(con k-by:h nockchain)
+  =^  bad-effs=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bad-pin-raw] nockchain)
+  ?>  =(before-bad ~(con k-by:h nockchain))
+  ?>  =(~ bad-effs)
+  ::  2. Mempool admission (is-needed=%.n) rejects bloated-raw without storing or
+  ::     marking seen, allowing small-raw to be admitted cleanly afterwards.
+  =/  pending-node=_nockchain:h  nockchain
+  =/  legacy-node=_nockchain:h  nockchain
+  =^  bloat-mem-effs=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bloated-raw] nockchain)
+  ?>  =(before-bad ~(con k-by:h nockchain))
+  ?>  =(~ bloat-mem-effs)
+  =^  effs-1=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx small-raw] nockchain)
+  ?>  =(`small-raw (~(get-excluded k-by:h nockchain) id.small-raw))
+  ?>  (~(has z-in:zoon (filter-heard-tx-effects:h effs-1)) small-raw)
+  =/  next-block=page:t  (stub-axis-child dep-block id.small-raw)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block next-block] nockchain)
+  ?>  =(~(digest get:page:t next-block) ~(heaviest-block k-by:h nockchain))
+  ::  3. Pending-block path (is-needed=%.y) still rejects bad-pin-raw, while
+  ::     accepting and O(N)-canonicalizing valid bloated-raw to small-raw.
+  =^  *  pending-node  (pok:h [%fact %0 %heard-block next-block] pending-node)
+  ?>  (~(has-pending-block k-by:h pending-node) ~(digest get:page:t next-block))
+  =/  before-pending-bad  ~(con k-by:h pending-node)
+  =^  *  pending-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bad-pin-raw] pending-node)
+  ?>  =(before-pending-bad ~(con k-by:h pending-node))
+  =^  *  pending-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bloated-raw] pending-node)
+  ?>  =(~(digest get:page:t next-block) ~(heaviest-block k-by:h pending-node))
+  ?>  =(`small-raw (~(get-bnb-raw-tx k-by:h pending-node) id.small-raw))
+  ::  4. Simulate pre-upgrade node already storing bloated-raw: receiving small-raw shrinks it.
+  =/  con-legacy  ~(con k-by:h legacy-node)
+  =.  raw-txs.con-legacy
+    (~(put h-by:h raw-txs.con-legacy) id.bloated-raw [bloated-raw ~(height get:page:t dep-block)])
+  =.  excluded-txs.con-legacy
+    (~(put h-in:h excluded-txs.con-legacy) id.bloated-raw)
+  =.  spent-by.con-legacy
+    (~(put h-ju:h spent-by.con-legacy) tim-nam id.bloated-raw)
+  =.  legacy-node  (~(with-con k-by:h legacy-node) con-legacy)
+  ?>  =(`bloated-raw (~(get-excluded k-by:h legacy-node) id.small-raw))
+  =^  *  legacy-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx small-raw] legacy-node)
+  ;:  weld
+    (expect-eq !>(`small-raw) !>((~(get-excluded k-by:h legacy-node) id.small-raw)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h pending-node)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h legacy-node)))
+  ==
+::::
+::  Pre-ai-pow-activation-height (height < 126.000) v1 spends skip parent-hash
+::  checks, so two spends can emit seeds identical except for output-source.
+::  canonicalize-raw-tx must NOT strip output-source if doing so would collapse
+::  distinct cross-spend seeds in build-outputs and break validate:outputs.
+++  test-v1-canonicalize-preserves-cross-spend-dedup-outputs
+  =+  [nockchain genesis]=init-nockchain:h
+  =^  pages  nockchain  (add-n-pages-integration:h genesis 3 nockchain)
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  coin-1=nnote:t  (get-coinbase-from-balance:v1:h (snag 1 pages) bal)
+  =/  coin-2=nnote:t  (get-coinbase-from-balance:v1:h (snag 2 pages) bal)
+  =/  pks=(list schnorr-pubkey:t)
+    ~(tap z-in:zoon pubkeys.p:default-keys-1:h)
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]
+    (make-coinbase-lock:v1:h (lent pks) pks)
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  ::  Create two distinct %tim-locked notes with equal assets.
+  =/  fee=coins:t  256
+  =/  gift-each=coins:t  (sub assets.coin-1 fee)
+  =/  dep-s1=seed:v1:t  (make-seed:v1:h tim-root gift-each (hash:nnote:t coin-1))
+  =/  dep-s2=seed:v1:t  (make-seed:v1:h tim-root gift-each (hash:nnote:t coin-2))
+  =/  [nam-1=nname:t sp-1=spend-1:v1:t]
+    (signed-spend coin-1 in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-s1) fee)
+  =/  [nam-2=nname:t sp-2=spend-1:v1:t]
+    (signed-spend coin-2 in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-s2) fee)
+  =/  dep-tx-1=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam-1 [%1 sp-1]))
+  =/  dep-tx-2=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam-2 [%1 sp-2]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-blk=page:t  (make-page-with-txs:v0:h tip ~[id.dep-tx-1 id.dep-tx-2])
+  ?>  ?=(@ -.dep-blk)
+  =.  dep-blk
+    dep-blk(coinbase (new:v1:coinbase-split:t (add (mul 2 fee) (emission-calc:coinbase:t ~(height get:page:t dep-blk))) default-keys-1-share-v1:h))
+  =/  dep-proven=page:t  (prove-page:h `page:t`dep-blk)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx-1] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx-2] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-proven] nockchain)
+  ?>  =(~(digest get:page:t dep-proven) ~(heaviest-block k-by:h nockchain))
+  =/  bal-after  ~(get-cur-balance k-by:h nockchain)
+  =/  outs-1=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx-1 ~(height get:page:t dep-proven)))
+  =/  outs-2=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx-2 ~(height get:page:t dep-proven)))
+  ?>  &(?=(%1 -.outs-1) ?=(%1 -.outs-2))
+  =/  t1=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.outs-1)))))
+  =/  t2=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.outs-2)))))
+  ?>  &(?=(@ -.t1) ?=(@ -.t2))
+  ::  Spend both t1 and t2 with identical (lock-root, note-data, gift, parent-hash),
+  ::  differing ONLY in output-source (~ vs `[src %.n]). Valid pre-126.000!
+  =/  proof=lock-merkle-proof-full:v1:t  (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  shared-gift=coins:t  (sub assets.t1 fee)
+  =/  shared-parent=hash:t  (hash:nnote:t t1)
+  =/  s1=seed:v1:t  (make-seed:v1:h tim-root shared-gift shared-parent)
+  =/  src=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s1)) %.n]
+  =/  s2=seed:v1:t  s1(output-source `src)
+  =/  raw=raw-tx:v1:t
+    %-  new:raw-tx:v1:t
+    %-  ~(gas z-by:zoon *spends:v1:t)
+    :~  [~(name get:nnote:t t1) [%1 [wit (~(put z-in:zoon *seeds:v1:t) s1) fee]]]
+        [~(name get:nnote:t t2) [%1 [wit (~(put z-in:zoon *seeds:v1:t) s2) fee]]]
+    ==
+  =/  cand-h=page-number:t  +(~(height get:page:t dep-proven))
+  ?>  (validate:outputs:t ~(outputs get:tx:t (new:tx:t raw cand-h)))
+  =/  blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.raw])
+  ?>  ?=(@ -.blk)
+  =.  blk
+    blk(coinbase (new:v1:coinbase-split:t (add (mul 2 fee) (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`blk)
+  =/  pending-node=_nockchain:h  nockchain
+  =/  reject-node=_nockchain:h  nockchain
+  =/  missing-id=tx-id:t  (hash-hashable:tip5:t leaf+1)
+  =/  pend-blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.raw missing-id])
+  ?>  ?=(@ -.pend-blk)
+  =.  pend-blk
+    pend-blk(coinbase (new:v1:coinbase-split:t (add (mul 2 fee) (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  pend-proven=page:t  (prove-page:h `page:t`pend-blk)
+  =/  bad-blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.raw])
+  ?>  ?=(@ -.bad-blk)
+  =.  bad-blk
+    bad-blk(coinbase (new:v1:coinbase-split:t 1 default-keys-1-share-v1:h))
+  =/  bad-proven=page:t  (prove-page:h `page:t`bad-blk)
+  =/  bad-stripped=raw-tx:v1:t
+    %-  new:raw-tx:v1:t
+    %-  ~(gas z-by:zoon *spends:v1:t)
+    :~  [~(name get:nnote:t t1) [%1 [wit (~(put z-in:zoon *seeds:v1:t) s1) fee]]]
+        [~(name get:nnote:t t2) [%1 [wit (~(put z-in:zoon *seeds:v1:t) s1) fee]]]
+    ==
+  ?>  =(id.raw id.bad-stripped)
+  ?>  (lth ~(size get:raw-tx:t bad-stripped) ~(size get:raw-tx:t raw))
+  ::  1. Pending block keeps raw unchanged; non-matching smaller variant is ignored without replacing.
+  =^  *  pending-node  (pok:h [%fact %0 %heard-block pend-proven] pending-node)
+  =^  *  pending-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] pending-node)
+  =^  pend-effs=(list effect:h)  pending-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bad-stripped] pending-node)
+  ::  2. Rejecting a pending block carrying context-valid non-canonical raw evicts
+  ::     it (via has-malleable-noncanonical in mempool-admissible) instead of
+  ::     injecting it into excluded-txs.
+  =^  *  reject-node  (pok:h [%fact %0 %heard-block bad-proven] reject-node)
+  =^  *  reject-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] reject-node)
+  ::  3. Accepted block keeps raw; later smaller variant short-circuits via in-accepted-block.
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block proven] nockchain)
+  =^  *  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] nockchain)
+  =^  acc-effs=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bad-stripped] nockchain)
+  ;:  weld
+    (expect-eq !>(~(digest get:page:t proven)) !>(~(heaviest-block k-by:h nockchain)))
+    (expect-eq !>(`raw) !>((~(get-bnb-raw-tx k-by:h nockchain) id.raw)))
+    (expect-eq !>(%.y) !>(=(~ acc-effs)))
+    (expect-eq !>(%.y) !>(=(~ pend-effs)))
+    (expect-eq !>(`raw) !>((~(get-bnb-raw-tx k-by:h pending-node) id.raw)))
+    (expect-eq !>(~) !>((~(get-excluded k-by:h reject-node) id.raw)))
+    (expect-eq !>(~) !>((~(get-bnb-raw-tx k-by:h reject-node) id.raw)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h pending-node)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h reject-node)))
+  ==
+::::
+::  A fund-note-firstname stub LMP omits axis from tx-id hashing; on pending
+::  blocks (is-needed=%.y), heard-tx shrinks axis > 1 to axis=1 and leaves
+::  axis=0 untouched (never inflating jammed size).
+++  test-v1-fund-stub-axis-size-canonicalization
+  =+  [nockchain raw honest]=setup-empty-fund-witness
+  ?>  ?=(@ -.raw)
+  =/  [nam=nname:t sp=spend:v1:t]  (snag 0 ~(tap z-by:zoon spends.raw))
+  ?>  ?=(%1 -.sp)
+  =/  sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  stub-0=lock-merkle-proof-stub:v1:t  [sc 0 [*hash:t ~]]
+  =/  stub-1=lock-merkle-proof-stub:v1:t  [sc 1 [*hash:t ~]]
+  =/  stub-big=lock-merkle-proof-stub:v1:t  [sc 0xffff.ffff.0000.0000 [*hash:t ~]]
+  =/  sp-0=spend-1:v1:t  +.sp
+  =.  lmp.witness.sp-0  stub-0
+  =/  sp-1=spend-1:v1:t  +.sp
+  =.  lmp.witness.sp-1  stub-1
+  =/  sp-big=spend-1:v1:t  +.sp
+  =.  lmp.witness.sp-big  stub-big
+  =/  raw-0=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 sp-0]))
+  =/  raw-1=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 sp-1]))
+  =/  raw-big=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 sp-big]))
+  ?>  !=(raw-1 raw-big)
+  ?>  =(id.raw-0 id.raw-1)
+  ?>  =(id.raw-1 id.raw-big)
+  ?>  (lth ~(size get:raw-tx:t raw-0) ~(size get:raw-tx:t raw-1))
+  ?>  (lth ~(size get:raw-tx:t raw-1) ~(size get:raw-tx:t raw-big))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  missing-id=tx-id:t  (hash-hashable:tip5:t leaf+1)
+  =/  cand=page:t  (make-page-with-txs:v0:h tip ~[id.raw-1 missing-id])
+  ?>  ?=(@ -.cand)
+  =.  cand
+    cand(coinbase (new:v1:coinbase-split:t (add 256 (emission-calc:coinbase:t ~(height get:page:t cand))) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`cand)
+  =/  zero-node=_nockchain:h  nockchain
+  =/  reject-node=_nockchain:h  nockchain
+  ::  1. axis > 1 shrinks to axis = 1 on is-needed=%.y, and canonical raw-1
+  ::     cannot subsequently be overwritten by smaller non-canonical raw-0.
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block proven] nockchain)
+  =^  *  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw-big] nockchain)
+  =^  downgrade-effs=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw-0] nockchain)
+  ::  2. axis = 0 is NOT inflated to axis = 1 on is-needed=%.y.
+  =^  *  zero-node  (pok:h [%fact %0 %heard-block proven] zero-node)
+  =^  *  zero-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw-0] zero-node)
+  ::  3. Rejecting a pending block carrying non-canonical raw-0 evicts it
+  ::     instead of injecting it into excluded-txs via mempool-admissible.
+  =/  bad-cand=page:t  (make-page-with-txs:v0:h tip ~[id.raw-0])
+  ?>  ?=(@ -.bad-cand)
+  =.  bad-cand
+    bad-cand(coinbase (new:v1:coinbase-split:t 1 default-keys-1-share-v1:h))
+  =/  bad-proven=page:t  (prove-page:h `page:t`bad-cand)
+  =^  *  reject-node  (pok:h [%fact %0 %heard-block bad-proven] reject-node)
+  =^  *  reject-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw-0] reject-node)
+  ;:  weld
+    (expect-eq !>(`raw-1) !>((~(get-bnb-raw-tx k-by:h nockchain) id.raw-1)))
+    (expect-eq !>(%.y) !>(=(~ downgrade-effs)))
+    (expect-eq !>(`raw-0) !>((~(get-bnb-raw-tx k-by:h zero-node) id.raw-0)))
+    (expect-eq !>(~) !>((~(get-excluded k-by:h reject-node) id.raw-0)))
+    (expect-eq !>(~) !>((~(get-bnb-raw-tx k-by:h reject-node) id.raw-0)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h zero-node)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h reject-node)))
+  ==
+::::
+::  A canonical signed transaction with output-source pinned (e.g. bridge
+::  deposit/withdrawal) must short-circuit variant replacement immediately when
+::  a peer submits a smaller output-source-stripped variant with the same tx-id.
+++  test-v1-signed-pinned-variant-short-circuits
+  =+  [nockchain raw bad]=(setup-v1-output-source-pair %.y %.n)
+  ?>  &(?=(@ -.raw) ?=(@ -.bad))
+  ::  Admit valid signed pinned tx (honest has output-source=`, bad has ~)
+  =^  *  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx raw] nockchain)
+  ?>  =(`raw (~(get-excluded k-by:h nockchain) id.raw))
+  ::  Construct strictly smaller invalid variant stripping output-source on signed spend
+  =/  stripped-spends=spends:v1:t
+    %-  ~(urn z-by:zoon spends.raw)
+    |=  [nam=nname:t sp=spend:v1:t]
+    ^-  spend:v1:t
+    ?>  ?=(%1 -.sp)
+    =/  sen=spend-1:v1:t  +.sp
+    =.  seeds.sen
+      %-  ~(gas z-in:zoon *seeds:v1:t)
+      %+  turn  ~(tap z-in:zoon seeds.sen)
+      |=(s=seed:v1:t s(output-source ~))
+    [%1 sen]
+  =/  stripped=raw-tx:v1:t  raw(spends stripped-spends)
+  ?>  =(id.raw (compute-id:raw-tx:t stripped))
+  ?>  (lth ~(size get:raw-tx:t stripped) ~(size get:raw-tx:t raw))
+  =^  effs=(list effect:h)  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx stripped] nockchain)
+  ;:  weld
+    (expect-eq !>(`raw) !>((~(get-excluded k-by:h nockchain) id.raw)))
+    (expect-eq !>(%.y) !>(=(~ effs)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+  ==
+::::
+::  An off-curve schnorr-pubkey with x == (sig * G).x, y == 0, chal == 1 drives
+::  ch-add-unsafe f6-div by zero inside batch-verify. heard-tx must catch the
+::  deterministic crash and emit %liar-peer rather than aborting ++poke.
+++  test-v1-heard-tx-off-curve-pk-emits-liar-peer
+  =+  [nockchain raw]=(setup-v1-spendable-tx 256)
+  ?>  ?=(@ -.raw)
+  =/  [nam=nname:t sp=spend:v1:t]  (snag 0 ~(tap z-by:zoon spends.raw))
+  ?>  ?=(%1 -.sp)
+  =/  sig-atom=@ux  0xfedc.ba98.7654.3210
+  =/  resp=a-pt:curve:cheetah:z
+    (ch-scal:affine:curve:cheetah:z sig-atom a-gen:curve:cheetah:z)
+  =/  bad-pk=schnorr-pubkey:t  [x.resp f6-zero:cheetah:z %.n]
+  =/  bad-sig=schnorr-signature:t
+    :-  (atom-to-t8:belt-schnorr:cheetah:z 0x1)
+    (atom-to-t8:belt-schnorr:cheetah:z sig-atom)
+  =/  bad-pkh=pkh-signature:v1:t
+    (~(put z-by:zoon *pkh-signature:v1:t) (hash:schnorr-pubkey:t bad-pk) [bad-pk bad-sig])
+  =/  bad-sp=spend-1:v1:t  +.sp
+  =.  pkh.witness.bad-sp  bad-pkh
+  =/  bad-raw=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 bad-sp]))
+  ?>  (based:raw-tx:t bad-raw)
+  =/  before  ~(con k-by:h nockchain)
+  =/  res
+    %-  mule
+    |.((pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bad-raw] nockchain))
+  ?>  ?=(%& -.res)
+  ;:  weld
+    (expect-eq !>(%.y) !>(=(~[[%liar-peer 'peer' %tx-invalid]] -.p.res)))
+    (expect-eq !>(before) !>(~(con k-by:h +.p.res)))
+  ==
+::::
+::  A small shared-DAG note-data bomb (17 seeds sharing lock-root, each with a
+::  depth-16 binary cell DAG = 65,536 leaves -> 1,114,130 merged leaves > 2^20)
+::  triggers num_of_leaves_jet BAIL_EXIT in meets-min-fee / process:tx-acc.
+::  Must NEVER crash ++poke on mempool admission (emitting %liar-peer on real
+::  UTXO), on ready-block validation (cleanly rejecting + evicting), or on
+::  pending-block rejection / load discard.
+++  test-v1-note-data-dag-bomb-no-crash
+  =+  [nockchain raw]=(setup-v1-spendable-tx 256)
+  ?>  ?=(@ -.raw)
+  =/  [nam=nname:t sp=spend:v1:t]  (snag 0 ~(tap z-by:zoon spends.raw))
+  ?>  ?=(%1 -.sp)
+  ::  Build depth-16 shared DAG T16 (16 cells, 65,536 logical leaves).
+  =/  dag=*
+    =/  d=@ud  0
+    =/  n=*  0
+    |-
+    ?:  =(16 d)  n
+    $(d +(d), n [n n])
+  =/  shared-root=hash:t  *hash:t
+  =/  keys=(list @tas)
+    ~[%a %b %c %d %e %f %g %h %i %j %k %l %m %n %o %p %q]
+  =/  bomb-seeds=seeds:v1:t
+    =/  ks=(list @tas)  keys
+    =/  acc=seeds:v1:t  *seeds:v1:t
+    |-
+    ?~  ks  acc
+    =/  nd=note-data:v1:t  (~(put z-by:zoon *note-data:v1:t) i.ks dag)
+    =/  sed=seed:v1:t
+      :*  output-source=~
+          lock-root=shared-root
+          note-data=nd
+          gift=1
+          parent-hash=*hash:t
+      ==
+    $(ks t.ks, acc (~(put z-in:zoon acc) sed))
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp [tim-sc 1 [*hash:t ~]])
+  =/  bomb=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) nam [%1 [wit bomb-seeds 256]]))
+  ?>  (based:raw-tx:t bomb)
+  ?>  (valid-stub-axes:raw-tx:t bomb)
+  =/  before  ~(con k-by:h nockchain)
+  =/  ready-node=_nockchain:h  nockchain
+  ::  1. Mempool admission (real UTXO in balance) hits mole-guarded meets-min-fee
+  ::     and emits %liar-peer without crashing ++poke.
+  =/  mem-res
+    %-  mule
+    |.((pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bomb] nockchain))
+  ?>  ?=(%& -.mem-res)
+  ::  2. Ready block carrying bomb catches BAIL_EXIT in validate-page-with-txs
+  ::     and rejects/evicts bomb cleanly via mole-guarded mempool-admissible.
+  =/  tip=page:t  ~(tip-page k-by:h ready-node)
+  =/  cand=page:t  (make-page-with-txs:v0:h tip ~[id.bomb])
+  ?>  ?=(@ -.cand)
+  =.  cand
+    cand(coinbase (new:v1:coinbase-split:t (add 256 (emission-calc:coinbase:t ~(height get:page:t cand))) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`cand)
+  =^  *  ready-node  (pok:h [%fact %0 %heard-block proven] ready-node)
+  =/  ready-res
+    %-  mule
+    |.((pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx bomb] ready-node))
+  ?>  ?=(%& -.ready-res)
+  =/  after-ready  +.p.ready-res
+  ;:  weld
+    (expect-eq !>(%.y) !>(=(~[[%liar-peer 'peer' %tx-invalid]] -.p.mem-res)))
+    (expect-eq !>(before) !>(~(con k-by:h +.p.mem-res)))
+    (expect-eq !>(~) !>((~(get-excluded k-by:h after-ready) id.bomb)))
+    (expect-eq !>(~) !>((~(get-bnb-raw-tx k-by:h after-ready) id.bomb)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h after-ready)))
+  ==
+::::
+::  A 2-seed %pkh-free spend where stripping anchor seed s1_1 changes treap
+::  topology (so all-stripped changes tx-id), while stripping sibling s2_1 ->
+::  s2_0 preserves exact treap shape and tx-id. O(N) partial treap stripping
+::  must canonicalize tx_big -> tx_small on is-needed=%.y and legacy replace.
+++  test-v1-canonicalize-partial-treap-anchor-seed
+  =+  [nockchain genesis]=init-nockchain:h
+  =^  pages  nockchain  (add-n-pages-integration:h genesis 3 nockchain)
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  coin=nnote:t  (get-coinbase-from-balance:v1:h (snag 1 pages) bal)
+  =/  pks=(list schnorr-pubkey:t)
+    ~(tap z-in:zoon pubkeys.p:default-keys-1:h)
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]
+    (make-coinbase-lock:v1:h (lent pks) pks)
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  =/  fee=coins:t  256
+  =/  dep-gift=coins:t  (sub assets.coin fee)
+  =/  dep-sed=seed:v1:t  (make-seed:v1:h tim-root dep-gift (hash:nnote:t coin))
+  =/  [dep-nam=nname:t dep-sp=spend-1:v1:t]
+    (signed-spend coin in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-sed) fee)
+  =/  dep-tx=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) dep-nam [%1 dep-sp]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-blk=page:t  (make-page-with-txs:v0:h tip ~[id.dep-tx])
+  ?>  ?=(@ -.dep-blk)
+  =.  dep-blk
+    dep-blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t ~(height get:page:t dep-blk))) default-keys-1-share-v1:h))
+  =/  dep-proven=page:t  (prove-page:h `page:t`dep-blk)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-proven] nockchain)
+  =/  bal-after  ~(get-cur-balance k-by:h nockchain)
+  =/  dep-outs=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx ~(height get:page:t dep-proven)))
+  ?>  ?=(%1 -.dep-outs)
+  =/  tim-note=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.dep-outs)))))
+  ?>  ?=(@ -.tim-note)
+  =/  total-gift=coins:t  (sub assets.tim-note fee)
+  =/  parent-h=hash:t  (hash:nnote:t tim-note)
+  =/  root-a=hash:t  (hash-hashable:tip5:t leaf+11)
+  =/  root-b=hash:t  (hash-hashable:tip5:t leaf+22)
+  ::  Find a gift split where {s1_1, s2_1} and {s1_1, s2_0} share exact treap
+  ::  hash, while all-stripped {s1_0, s2_0} changes treap hash.
+  =/  [seds-big=seeds:v1:t seds-small=seeds:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 200)
+    =/  g1=coins:t  k
+    =/  g2=coins:t  (sub total-gift k)
+    =/  s1-0=seed:v1:t  (make-seed:v1:h root-a g1 parent-h)
+    =/  s2-0=seed:v1:t  (make-seed:v1:h root-b g2 parent-h)
+    =/  src1=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s1-0)) %.n]
+    =/  src2=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s2-0)) %.n]
+    =/  s1-1=seed:v1:t  s1-0(output-source `src1)
+    =/  s2-1=seed:v1:t  s2-0(output-source `src2)
+    =/  big=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-1])
+    =/  sml=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-0])
+    =/  all=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-0])
+    =/  h-big=hash:t  (hash:seeds:v1:t big)
+    ?:  ?&  =(h-big (hash:seeds:v1:t sml))
+            !=(h-big (hash:seeds:v1:t all))
+            (mor-tip:zoon s1-1 s2-1)
+            !(mor-tip:zoon s1-0 s2-1)
+        ==
+      [big sml]
+    $(k +(k))
+  =/  proof=lock-merkle-proof-full:v1:t  (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  tx-big=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit seds-big fee]]))
+  =/  tx-small=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit seds-small fee]]))
+  ?>  =(id.tx-big id.tx-small)
+  ?>  (lth ~(size get:raw-tx:t tx-small) ~(size get:raw-tx:t tx-big))
+  =/  cand-h=page-number:t  +(~(height get:page:t dep-proven))
+  =/  blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.tx-big])
+  ?>  ?=(@ -.blk)
+  =.  blk
+    blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`blk)
+  =/  legacy-node=_nockchain:h  nockchain
+  ::  1. Pending-block arrival (is-needed=%.y) strips tx-big -> tx-small in O(N).
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block proven] nockchain)
+  =^  *  nockchain
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-big] nockchain)
+  ::  2. Legacy pre-upgrade node holding tx-big shrinks cleanly to tx-small.
+  =/  con-legacy  ~(con k-by:h legacy-node)
+  =.  raw-txs.con-legacy
+    (~(put h-by:h raw-txs.con-legacy) id.tx-big [tx-big ~(height get:page:t dep-proven)])
+  =.  excluded-txs.con-legacy
+    (~(put h-in:h excluded-txs.con-legacy) id.tx-big)
+  =.  spent-by.con-legacy
+    (~(put h-ju:h spent-by.con-legacy) ~(name get:nnote:t tim-note) id.tx-big)
+  =.  c.internal.outer.legacy-node  con-legacy
+  =^  *  legacy-node
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-small] legacy-node)
+  ;:  weld
+    (expect-eq !>(~(digest get:page:t proven)) !>(~(heaviest-block k-by:h nockchain)))
+    (expect-eq !>(`tx-small) !>((~(get-bnb-raw-tx k-by:h nockchain) id.tx-small)))
+    (expect-eq !>(`tx-small) !>((~(get-excluded k-by:h legacy-node) id.tx-small)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h nockchain)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h legacy-node)))
+  ==
+::::
+::  Confluence test for the 3-seed non-confluent greedy counterexample:
+::  V_111 = {s1_1, s2_1, s3_1} (3 pinned), V_011 = {s1_0, s2_1, s3_1} (2 pinned),
+::  and V_100 = {s1_1, s2_0, s3_0} (1 pinned, minimal) all share an identical
+::  treap shape and tx-id, while V_000 changes treap topology. Exact O(N) Tree DP
+::  must converge V_111, V_011, and V_100 ALL to the unique optimum V_100.
+++  test-v1-canonicalize-confluent-3seed-gadget
+  =+  [nockchain genesis]=init-nockchain:h
+  =^  pages  nockchain  (add-n-pages-integration:h genesis 3 nockchain)
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  coin=nnote:t  (get-coinbase-from-balance:v1:h (snag 1 pages) bal)
+  =/  pks=(list schnorr-pubkey:t)
+    ~(tap z-in:zoon pubkeys.p:default-keys-1:h)
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]
+    (make-coinbase-lock:v1:h (lent pks) pks)
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  =/  fee=coins:t  256
+  =/  dep-gift=coins:t  (sub assets.coin fee)
+  =/  dep-sed=seed:v1:t  (make-seed:v1:h tim-root dep-gift (hash:nnote:t coin))
+  =/  [dep-nam=nname:t dep-sp=spend-1:v1:t]
+    (signed-spend coin in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-sed) fee)
+  =/  dep-tx=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) dep-nam [%1 dep-sp]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-blk=page:t  (make-page-with-txs:v0:h tip ~[id.dep-tx])
+  ?>  ?=(@ -.dep-blk)
+  =.  dep-blk
+    dep-blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t ~(height get:page:t dep-blk))) default-keys-1-share-v1:h))
+  =/  dep-proven=page:t  (prove-page:h `page:t`dep-blk)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-proven] nockchain)
+  =/  bal-after  ~(get-cur-balance k-by:h nockchain)
+  =/  dep-outs=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx ~(height get:page:t dep-proven)))
+  ?>  ?=(%1 -.dep-outs)
+  =/  tim-note=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.dep-outs)))))
+  ?>  ?=(@ -.tim-note)
+  =/  total-gift=coins:t  (sub assets.tim-note fee)
+  =/  parent-h=hash:t  (hash:nnote:t tim-note)
+  =/  r1=hash:t  (hash-hashable:tip5:t leaf+101)
+  =/  r2=hash:t  (hash-hashable:tip5:t leaf+202)
+  =/  r3=hash:t  (hash-hashable:tip5:t leaf+303)
+  ::  Top limb of a 5-belt Tip5 digest gives uniform ordering in [0, PRIME).
+  =/  t-lo=@  0x5555.5555.0000.0000
+  =/  t-hi=@  0xaaaa.aaaa.0000.0000
+  =/  m-q1=@  0x4000.0000.0000.0000
+  =/  m-q2=@  0x8000.0000.0000.0000
+  =/  m-q3=@  0xc000.0000.0000.0000
+  =/  hi-limb
+    |=  d=noun-digest:tip5:z
+    ^-  @
+    +>+>.d
+  ::  Search independently for s1, s2, s3 satisfying the exact gadget inequalities:
+  ::  t(s2_*) < t-lo <= t(s1_*) < t-hi <= t(s3_*),
+  ::  m(s1_1) < m-q1 <= m(s2_0), m(s3_0) < m-q2 <= m(s1_0) < m-q3 <= m(s2_1), m(s3_1).
+  =/  mk-pair
+    |=  [rt=hash:t g=coins:t]
+    =/  s0=seed:v1:t  (make-seed:v1:h rt g parent-h)
+    =/  src=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s0)) %.n]
+    [s0 s0(output-source `src)]
+  =/  [g1=coins:t s1-0=seed:v1:t s1-1=seed:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =+  [a0 a1]=(mk-pair r1 k)
+    =/  ta0=@  (hi-limb (tip:zoon a0))
+    =/  ta1=@  (hi-limb (tip:zoon a1))
+    =/  ma0=@  (hi-limb (double-tip:zoon a0))
+    =/  ma1=@  (hi-limb (double-tip:zoon a1))
+    ?:  ?&  (gte ta0 t-lo)  (lth ta0 t-hi)
+            (gte ta1 t-lo)  (lth ta1 t-hi)
+            (lth ma1 m-q1)
+            (gte ma0 m-q2)  (lth ma0 m-q3)
+        ==
+      [k a0 a1]
+    $(k +(k))
+  =/  [g2=coins:t s2-0=seed:v1:t s2-1=seed:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =+  [b0 b1]=(mk-pair r2 k)
+    =/  tb0=@  (hi-limb (tip:zoon b0))
+    =/  tb1=@  (hi-limb (tip:zoon b1))
+    =/  mb0=@  (hi-limb (double-tip:zoon b0))
+    =/  mb1=@  (hi-limb (double-tip:zoon b1))
+    ?:  ?&  (lth tb0 t-lo)  (lth tb1 t-lo)
+            (gte mb0 m-q1)  (lth mb0 m-q2)
+            (gte mb1 m-q3)
+        ==
+      [k b0 b1]
+    $(k +(k))
+  =/  g3=coins:t  (sub total-gift (add g1 g2))
+  ::  Vary a small note-data nonce on s3 while keeping exact total-gift conservation.
+  =/  [s3-0=seed:v1:t s3-1=seed:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =/  nd=note-data:v1:t  (~(put z-by:zoon *note-data:v1:t) %n k)
+    =/  c0=seed:v1:t  (make-seed:v1:h r3 g3 parent-h)
+    =.  note-data.c0  nd
+    =/  src=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) c0)) %.n]
+    =/  c1=seed:v1:t  c0(output-source `src)
+    =/  tc0=@  (hi-limb (tip:zoon c0))
+    =/  tc1=@  (hi-limb (tip:zoon c1))
+    =/  mc0=@  (hi-limb (double-tip:zoon c0))
+    =/  mc1=@  (hi-limb (double-tip:zoon c1))
+    ?:  ?&  (gte tc0 t-hi)  (gte tc1 t-hi)
+            (gte mc0 m-q1)  (lth mc0 m-q2)
+            (gte mc1 m-q3)
+        ==
+      [c0 c1]
+    $(k +(k))
+  =/  v111=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-1 s3-1])
+  =/  v011=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-1 s3-1])
+  =/  v100=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-0 s3-0])
+  =/  v000=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-0 s3-0])
+  =/  h100=hash:t  (hash:seeds:v1:t v100)
+  ?>  =(h100 (hash:seeds:v1:t v111))
+  ?>  =(h100 (hash:seeds:v1:t v011))
+  ?>  !=(h100 (hash:seeds:v1:t v000))
+  =/  proof=lock-merkle-proof-full:v1:t  (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  tx-111=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v111 fee]]))
+  =/  tx-011=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v011 fee]]))
+  =/  tx-100=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v100 fee]]))
+  ?>  &(=(id.tx-100 id.tx-111) =(id.tx-100 id.tx-011))
+  ?>  (lth ~(size get:raw-tx:t tx-100) ~(size get:raw-tx:t tx-011))
+  ?>  (lth ~(size get:raw-tx:t tx-011) ~(size get:raw-tx:t tx-111))
+  =/  cand-h=page-number:t  +(~(height get:page:t dep-proven))
+  =/  blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.tx-100])
+  ?>  ?=(@ -.blk)
+  =.  blk
+    blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`blk)
+  =/  node-111=_nockchain:h  nockchain
+  =/  node-011=_nockchain:h  nockchain
+  =/  node-100=_nockchain:h  nockchain
+  =/  legacy-011=_nockchain:h  nockchain
+  ::  1. V_111 converges to unique global optimum V_100 (NOT greedy V_011).
+  =^  *  node-111  (pok:h [%fact %0 %heard-block proven] node-111)
+  =^  *  node-111
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-111] node-111)
+  ::  2. V_011 ALSO converges to unique global optimum V_100!
+  =^  *  node-011  (pok:h [%fact %0 %heard-block proven] node-011)
+  =^  *  node-011
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-011] node-011)
+  ::  3. V_100 stays V_100.
+  =^  *  node-100  (pok:h [%fact %0 %heard-block proven] node-100)
+  =^  *  node-100
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-100] node-100)
+  ::  4. Legacy node holding V_011 shrinks cleanly to V_100 with zero %liar-peer.
+  =/  con-leg  ~(con k-by:h legacy-011)
+  =.  raw-txs.con-leg
+    (~(put h-by:h raw-txs.con-leg) id.tx-011 [tx-011 ~(height get:page:t dep-proven)])
+  =.  excluded-txs.con-leg
+    (~(put h-in:h excluded-txs.con-leg) id.tx-011)
+  =.  spent-by.con-leg
+    (~(put h-ju:h spent-by.con-leg) ~(name get:nnote:t tim-note) id.tx-011)
+  =.  c.internal.outer.legacy-011  con-leg
+  =^  leg-effs=(list effect:h)  legacy-011
+    (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-100] legacy-011)
+  ;:  weld
+    (expect-eq !>(`tx-100) !>((~(get-bnb-raw-tx k-by:h node-111) id.tx-100)))
+    (expect-eq !>(`tx-100) !>((~(get-bnb-raw-tx k-by:h node-011) id.tx-100)))
+    (expect-eq !>(`tx-100) !>((~(get-bnb-raw-tx k-by:h node-100) id.tx-100)))
+    (expect-eq !>(`tx-100) !>((~(get-excluded k-by:h legacy-011) id.tx-100)))
+    (expect-eq !>(%.y) !>(=(~ leg-effs)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-111)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-011)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-100)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h legacy-011)))
+  ==
+::::
+::  Bit-weighted DP confluence test (2-seed equal-count tie, zero note-data):
+::  V_11, V_01, and V_10 share exact treap shape and tx-id while V_00 flips,
+::  with jam(src1) < jam(src2) so size(V_10) < size(V_01) < size(V_11).
+::  All three must converge to V_10 via bit-weighted DP costs.
+++  test-v1-canonicalize-weighted-2seed-tie
+  =+  [nockchain genesis]=init-nockchain:h
+  =^  pages  nockchain  (add-n-pages-integration:h genesis 3 nockchain)
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  coin=nnote:t  (get-coinbase-from-balance:v1:h (snag 1 pages) bal)
+  =/  pks=(list schnorr-pubkey:t)
+    ~(tap z-in:zoon pubkeys.p:default-keys-1:h)
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]
+    (make-coinbase-lock:v1:h (lent pks) pks)
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  =/  fee=coins:t  256
+  =/  dep-gift=coins:t  (sub assets.coin fee)
+  =/  dep-sed=seed:v1:t  (make-seed:v1:h tim-root dep-gift (hash:nnote:t coin))
+  =/  [dep-nam=nname:t dep-sp=spend-1:v1:t]
+    (signed-spend coin in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-sed) fee)
+  =/  dep-tx=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) dep-nam [%1 dep-sp]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-blk=page:t  (make-page-with-txs:v0:h tip ~[id.dep-tx])
+  ?>  ?=(@ -.dep-blk)
+  =.  dep-blk
+    dep-blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t ~(height get:page:t dep-blk))) default-keys-1-share-v1:h))
+  =/  dep-proven=page:t  (prove-page:h `page:t`dep-blk)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-proven] nockchain)
+  =/  bal-after  ~(get-cur-balance k-by:h nockchain)
+  =/  dep-outs=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx ~(height get:page:t dep-proven)))
+  ?>  ?=(%1 -.dep-outs)
+  =/  tim-note=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.dep-outs)))))
+  ?>  ?=(@ -.tim-note)
+  =/  total-gift=coins:t  (sub assets.tim-note fee)
+  =/  parent-h=hash:t  (hash:nnote:t tim-note)
+  =/  r1=hash:t  (hash-hashable:tip5:t leaf+401)
+  =/  r2=hash:t  (hash-hashable:tip5:t leaf+402)
+  =/  [v11=seeds:v1:t v01=seeds:v1:t v10=seeds:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 5.000)
+    =/  s1-0=seed:v1:t  (make-seed:v1:h r1 k parent-h)
+    =/  s2-0=seed:v1:t  (make-seed:v1:h r2 (sub total-gift k) parent-h)
+    =/  src1=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s1-0)) %.n]
+    =/  src2=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) s2-0)) %.n]
+    =/  s1-1=seed:v1:t  s1-0(output-source `src1)
+    =/  s2-1=seed:v1:t  s2-0(output-source `src2)
+    =/  t11=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-1])
+    =/  t01=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-1])
+    =/  t10=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-0])
+    =/  t00=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-0])
+    =/  h10=hash:t  (hash:seeds:v1:t t10)
+    ?:  ?&  =(h10 (hash:seeds:v1:t t11))
+            =(h10 (hash:seeds:v1:t t01))
+            !=(h10 (hash:seeds:v1:t t00))
+            (lth (met 0 (jam [~ src1])) (met 0 (jam [~ src2])))
+        ==
+      [t11 t01 t10]
+    $(k +(k))
+  =/  proof=lock-merkle-proof-full:v1:t  (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  tx-11=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v11 fee]]))
+  =/  tx-01=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v01 fee]]))
+  =/  tx-10=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v10 fee]]))
+  ?>  &(=(id.tx-10 id.tx-11) =(id.tx-10 id.tx-01))
+  ?>  (lth ~(size get:raw-tx:t tx-10) ~(size get:raw-tx:t tx-01))
+  ?>  (lth ~(size get:raw-tx:t tx-01) ~(size get:raw-tx:t tx-11))
+  =/  cand-h=page-number:t  +(~(height get:page:t dep-proven))
+  =/  blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.tx-10])
+  ?>  ?=(@ -.blk)
+  =.  blk
+    blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`blk)
+  =/  node-11=_nockchain:h  nockchain
+  =/  node-01=_nockchain:h  nockchain
+  =/  node-10=_nockchain:h  nockchain
+  =^  *  node-11  (pok:h [%fact %0 %heard-block proven] node-11)
+  =^  *  node-11  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-11] node-11)
+  =^  *  node-01  (pok:h [%fact %0 %heard-block proven] node-01)
+  =^  *  node-01  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-01] node-01)
+  =^  *  node-10  (pok:h [%fact %0 %heard-block proven] node-10)
+  =^  *  node-10  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-10] node-10)
+  ;:  weld
+    (expect-eq !>(`tx-10) !>((~(get-bnb-raw-tx k-by:h node-11) id.tx-10)))
+    (expect-eq !>(`tx-10) !>((~(get-bnb-raw-tx k-by:h node-01) id.tx-10)))
+    (expect-eq !>(`tx-10) !>((~(get-bnb-raw-tx k-by:h node-10) id.tx-10)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-11)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-01)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-10)))
+  ==
+::::
+::  Backref-weighted DP confluence test (3-seed non-tie weight inversion):
+::  src2 and src3 appear in s1's note-data so V_011 (2 backref'd pins) is
+::  strictly smaller than V_100 (1 fresh pin). V_111, V_100, and V_011 must
+::  all converge to V_011 via backref-aware jam bit-weights.
+++  test-v1-canonicalize-weighted-3seed-backref
+  =+  [nockchain genesis]=init-nockchain:h
+  =^  pages  nockchain  (add-n-pages-integration:h genesis 3 nockchain)
+  =/  bal  ~(get-cur-balance k-by:h nockchain)
+  =/  coin=nnote:t  (get-coinbase-from-balance:v1:h (snag 1 pages) bal)
+  =/  pks=(list schnorr-pubkey:t)
+    ~(tap z-in:zoon pubkeys.p:default-keys-1:h)
+  =/  [in-root=hash:t in-sc=spend-condition:v1:t *]
+    (make-coinbase-lock:v1:h (lent pks) pks)
+  =/  tim-sc=spend-condition:v1:t  ~[[%tim [[~ ~] [~ ~]]]]
+  =/  tim-lock=lock:t  tim-sc
+  =/  tim-root=hash:t  (hash:lock:t tim-lock)
+  =/  fee=coins:t  1.024
+  =/  dep-gift=coins:t  (sub assets.coin fee)
+  =/  dep-sed=seed:v1:t  (make-seed:v1:h tim-root dep-gift (hash:nnote:t coin))
+  =/  [dep-nam=nname:t dep-sp=spend-1:v1:t]
+    (signed-spend coin in-root in-sc (~(put z-in:zoon *seeds:v1:t) dep-sed) fee)
+  =/  dep-tx=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) dep-nam [%1 dep-sp]))
+  =/  tip=page:t  ~(tip-page k-by:h nockchain)
+  =/  dep-blk=page:t  (make-page-with-txs:v0:h tip ~[id.dep-tx])
+  ?>  ?=(@ -.dep-blk)
+  =.  dep-blk
+    dep-blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t ~(height get:page:t dep-blk))) default-keys-1-share-v1:h))
+  =/  dep-proven=page:t  (prove-page:h `page:t`dep-blk)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-tx dep-tx] nockchain)
+  =^  *  nockchain  (pok:h [%fact %0 %heard-block dep-proven] nockchain)
+  =/  bal-after  ~(get-cur-balance k-by:h nockchain)
+  =/  dep-outs=outputs:t  ~(outputs get:tx:t (new:tx:t dep-tx ~(height get:page:t dep-proven)))
+  ?>  ?=(%1 -.dep-outs)
+  =/  tim-note=nnote:t
+    (~(got h-by:h bal-after) ~(name get:nnote:t ~(note get:output:t (snag 0 ~(tap z-in:zoon +.dep-outs)))))
+  ?>  ?=(@ -.tim-note)
+  =/  total-gift=coins:t  (sub assets.tim-note fee)
+  =/  parent-h=hash:t  (hash:nnote:t tim-note)
+  =/  r1=hash:t  (hash-hashable:tip5:t leaf+501)
+  =/  r2=hash:t  (hash-hashable:tip5:t leaf+502)
+  =/  r3=hash:t  (hash-hashable:tip5:t leaf+503)
+  =/  t-lo=@  0x5555.5555.0000.0000
+  =/  t-hi=@  0xaaaa.aaaa.0000.0000
+  =/  m-q1=@  0x4000.0000.0000.0000
+  =/  m-q2=@  0x8000.0000.0000.0000
+  =/  m-q3=@  0xc000.0000.0000.0000
+  =/  hi-limb
+    |=  d=noun-digest:tip5:z
+    ^-  @
+    +>+>.d
+  =/  [g2=coins:t s2-0=seed:v1:t s2-1=seed:v1:t src2=source:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =/  b0=seed:v1:t  (make-seed:v1:h r2 k parent-h)
+    =/  sr=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) b0)) %.n]
+    =/  b1=seed:v1:t  b0(output-source `sr)
+    =/  tb0=@  (hi-limb (tip:zoon b0))
+    =/  tb1=@  (hi-limb (tip:zoon b1))
+    =/  mb0=@  (hi-limb (double-tip:zoon b0))
+    =/  mb1=@  (hi-limb (double-tip:zoon b1))
+    ?:  ?&  (lth tb0 t-lo)  (lth tb1 t-lo)
+            (gte mb0 m-q1)  (lth mb0 m-q2)
+            (gte mb1 m-q3)
+        ==
+      [k b0 b1 sr]
+    $(k +(k))
+  =/  [g3=coins:t s3-0=seed:v1:t s3-1=seed:v1:t src3=source:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =/  c0=seed:v1:t  (make-seed:v1:h r3 k parent-h)
+    =/  sr=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) c0)) %.n]
+    =/  c1=seed:v1:t  c0(output-source `sr)
+    =/  tc0=@  (hi-limb (tip:zoon c0))
+    =/  tc1=@  (hi-limb (tip:zoon c1))
+    =/  mc0=@  (hi-limb (double-tip:zoon c0))
+    =/  mc1=@  (hi-limb (double-tip:zoon c1))
+    ?:  ?&  (gte tc0 t-hi)  (gte tc1 t-hi)
+            (gte mc0 m-q1)  (lth mc0 m-q2)
+            (gte mc1 m-q3)
+        ==
+      [k c0 c1 sr]
+    $(k +(k))
+  =/  g1=coins:t  (sub total-gift (add g2 g3))
+  ::  Embed src2 and src3 in s1's note-data so pinning s2/s3 compresses via jam backref.
+  =/  [s1-0=seed:v1:t s1-1=seed:v1:t]
+    =/  k=@ud  1
+    |-
+    ?>  (lth k 10.000)
+    =/  nd=note-data:v1:t
+      (~(gas z-by:zoon *note-data:v1:t) ~[[%a src2] [%b src3] [%n k]])
+    =/  a0=seed:v1:t  (make-seed:v1:h r1 g1 parent-h)
+    =.  note-data.a0  nd
+    =/  sr=source:t  [(hash:seeds:v1:t (~(put z-in:zoon *seeds:v1:t) a0)) %.n]
+    =/  a1=seed:v1:t  a0(output-source `sr)
+    =/  ta0=@  (hi-limb (tip:zoon a0))
+    =/  ta1=@  (hi-limb (tip:zoon a1))
+    =/  ma0=@  (hi-limb (double-tip:zoon a0))
+    =/  ma1=@  (hi-limb (double-tip:zoon a1))
+    ?:  ?&  (gte ta0 t-lo)  (lth ta0 t-hi)
+            (gte ta1 t-lo)  (lth ta1 t-hi)
+            (lth ma1 m-q1)
+            (gte ma0 m-q2)  (lth ma0 m-q3)
+        ==
+      [a0 a1]
+    $(k +(k))
+  =/  v111=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-1 s3-1])
+  =/  v011=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-1 s3-1])
+  =/  v100=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-1 s2-0 s3-0])
+  =/  v000=seeds:v1:t  (~(gas z-in:zoon *seeds:v1:t) ~[s1-0 s2-0 s3-0])
+  =/  h011=hash:t  (hash:seeds:v1:t v011)
+  ?>  =(h011 (hash:seeds:v1:t v111))
+  ?>  =(h011 (hash:seeds:v1:t v100))
+  ?>  !=(h011 (hash:seeds:v1:t v000))
+  =/  proof=lock-merkle-proof-full:v1:t  (build-lock-merkle-proof-full:lock:t tim-lock 1)
+  =/  wit=witness:t  *witness:t
+  =.  wit  wit(lmp proof)
+  =/  tx-111=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v111 fee]]))
+  =/  tx-011=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v011 fee]]))
+  =/  tx-100=raw-tx:v1:t
+    (new:raw-tx:v1:t (~(put z-by:zoon *spends:v1:t) ~(name get:nnote:t tim-note) [%1 [wit v100 fee]]))
+  ?>  &(=(id.tx-011 id.tx-111) =(id.tx-011 id.tx-100))
+  ?>  (lth ~(size get:raw-tx:t tx-011) ~(size get:raw-tx:t tx-100))
+  ?>  (lth ~(size get:raw-tx:t tx-100) ~(size get:raw-tx:t tx-111))
+  =/  cand-h=page-number:t  +(~(height get:page:t dep-proven))
+  =/  blk=page:t  (make-page-with-txs:v0:h dep-proven ~[id.tx-011])
+  ?>  ?=(@ -.blk)
+  =.  blk
+    blk(coinbase (new:v1:coinbase-split:t (add fee (emission-calc:coinbase:t cand-h)) default-keys-1-share-v1:h))
+  =/  proven=page:t  (prove-page:h `page:t`blk)
+  =/  node-111=_nockchain:h  nockchain
+  =/  node-100=_nockchain:h  nockchain
+  =/  node-011=_nockchain:h  nockchain
+  =^  *  node-111  (pok:h [%fact %0 %heard-block proven] node-111)
+  =^  *  node-111  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-111] node-111)
+  =^  *  node-100  (pok:h [%fact %0 %heard-block proven] node-100)
+  =^  *  node-100  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-100] node-100)
+  =^  *  node-011  (pok:h [%fact %0 %heard-block proven] node-011)
+  =^  *  node-011  (pok-on-wire:h libp2p-gossip-wire:h [%fact %0 %heard-tx tx-011] node-011)
+  ;:  weld
+    (expect-eq !>(`tx-011) !>((~(get-bnb-raw-tx k-by:h node-111) id.tx-011)))
+    (expect-eq !>(`tx-011) !>((~(get-bnb-raw-tx k-by:h node-100) id.tx-011)))
+    (expect-eq !>(`tx-011) !>((~(get-bnb-raw-tx k-by:h node-011) id.tx-011)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-111)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-100)))
+    (expect-eq !>(~) !>(~(consensus-invariants k-by:h node-011)))
+  ==
 --

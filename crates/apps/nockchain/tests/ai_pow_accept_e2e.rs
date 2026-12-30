@@ -134,7 +134,14 @@ fn set_mining_key_poke() -> NounSlab {
     // pkh == hash(pubkey). (`tas!` only fits <=8-byte tags, so the >8-byte command
     // names use `make_tas`.)
     let pk = SchnorrPubkey(A_GEN).to_base58().expect("pubkey base58");
-    let pkh = Hash([Belt(1), Belt(2), Belt(3), Belt(4), Belt(5)]).to_base58();
+    let pkh = Hash([
+        Belt::new_const(1),
+        Belt::new_const(2),
+        Belt::new_const(3),
+        Belt::new_const(4),
+        Belt::new_const(5),
+    ])
+    .to_base58();
     let cmd = make_tas(&mut slab, "set-mining-key").as_noun();
     let v0 = Atom::from_value(&mut slab, pk.as_bytes())
         .unwrap()

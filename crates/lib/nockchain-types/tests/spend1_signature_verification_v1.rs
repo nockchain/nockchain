@@ -110,7 +110,7 @@ fn raw_tx_fixture_witness_signatures_verify_v1() -> TestResult<()> {
 #[test]
 fn spend1_signature_verifier_rejects_pubkey_hash_mismatch_v1() -> TestResult<()> {
     let (spend1, mut entry) = first_fixture_witness_signature()?;
-    entry.pkh = v1::Hash([1, 2, 3, 4, 5].map(nockchain_math::belt::Belt));
+    entry.pkh = v1::Hash([1, 2, 3, 4, 5].map(nockchain_math::belt::Belt::new_const));
 
     let err = spend1
         .verify_pkh_signature(&entry)
@@ -127,7 +127,7 @@ fn spend1_signature_verifier_rejects_non_canonical_limb_v1() -> TestResult<()> {
     let (spend1, mut entry) = first_fixture_witness_signature()?;
     // A limb of exactly 2^32 is a valid Goldilocks element but not a canonical
     // 32-bit digit, so it must be rejected before any curve arithmetic.
-    entry.signature.chal[0] = nockchain_math::belt::Belt(1u64 << 32);
+    entry.signature.chal[0] = nockchain_math::belt::Belt::new_const(1u64 << 32);
 
     let err = spend1
         .verify_pkh_signature(&entry)
@@ -142,8 +142,7 @@ fn spend1_signature_verifier_rejects_non_canonical_limb_v1() -> TestResult<()> {
 #[test]
 fn spend1_signature_verifier_rejects_mutated_signature_v1() -> TestResult<()> {
     let (spend1, mut entry) = first_fixture_witness_signature()?;
-    entry.signature.chal[0] =
-        nockchain_math::belt::Belt(entry.signature.chal[0].0.saturating_add(1));
+    entry.signature.chal[0] = entry.signature.chal[0] + nockchain_math::belt::Belt::one();
 
     let err = spend1
         .verify_pkh_signature(&entry)

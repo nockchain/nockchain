@@ -29,7 +29,7 @@ fn born_poke() -> NounSlab {
 /// entries, where the kernel supports at most two.
 fn overlong_advanced_poke() -> NounSlab {
     let mut slab = NounSlab::new();
-    let pkh = Hash([0, 1, 2, 3, 4].map(nockchain_math::belt::Belt)).to_base58();
+    let pkh = Hash([0, 1, 2, 3, 4].map(nockchain_math::belt::Belt::new_const)).to_base58();
     let cmd = make_tas(&mut slab, "set-mining-key-advanced").as_noun();
     let entry = |slab: &mut NounSlab| {
         let pkh = Atom::from_value(slab, pkh.as_bytes()).unwrap().as_noun();

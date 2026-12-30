@@ -1,4 +1,3 @@
-use nockvm::jets::util::BAIL_FAIL;
 use nockvm::jets::JetErr;
 use nockvm::noun::{
     Atom, AtomHandle, CellHandle, Error, IndirectAtom, Noun, NounHandle, NounSpace, Result, D,
@@ -75,49 +74,27 @@ impl AtomMathExt for Atom {
     }
 
     fn as_belt(&self, space: &NounSpace) -> Result<Belt> {
-        if let Ok(x) = self.in_space(space).as_u64() {
-            Ok(Belt(x))
-        } else {
-            Err(Error::NotRepresentable)
-        }
+        let x = self.in_space(space).as_u64()?;
+        Belt::try_from(x).map_err(|_| Error::NotRepresentable)
     }
 
-    fn as_felt<'a>(&self, space: &NounSpace) -> Result<&'a Felt> {
+    fn as_felt<'a>(&self, space: &'a NounSpace) -> Result<&'a Felt> {
         let handle = self.in_space(space);
-        if handle.is_direct() {
-            return Err(Error::NotRepresentable);
-        }
-        if handle.size() != 4 {
+        if handle.is_direct() || handle.size() != 4 {
             return Err(Error::NotRepresentable);
         }
         let buf_ptr = handle.data_pointer();
         unsafe {
-            if *(buf_ptr.add(3)) != 0x1 {
+            let words = std::slice::from_raw_parts(buf_ptr, 4);
+            if words[3] != 0x1 || !all_based(&words[..3]) {
                 return Err(Error::NotRepresentable);
             }
             Ok(&*(buf_ptr as *const Felt))
         }
     }
-
-    fn as_mut_felt<'a>(&self, space: &NounSpace) -> Result<&'a mut Felt> {
-        let handle = self.in_space(space);
-        if handle.is_direct() {
-            return Err(Error::NotRepresentable);
-        }
-        if handle.size() != 4 {
-            return Err(Error::NotRepresentable);
-        }
-        unsafe {
-            let buf_ptr = handle.raw_pointer_mut().add(2);
-            if *(buf_ptr.add(3)) != 0x1 {
-                return Err(Error::NotRepresentable);
-            }
-            Ok(&mut *(buf_ptr as *mut Felt))
-        }
-    }
 }
 
-impl<'a> AtomMathExtHandle for AtomHandle<'a> {
+impl<'a> AtomMathExtHandle<'a> for AtomHandle<'a> {
     fn as_u32(&self) -> Result<u32> {
         if let Ok(a) = self.as_direct() {
             if a.bit_size() > 32 {
@@ -131,42 +108,21 @@ impl<'a> AtomMathExtHandle for AtomHandle<'a> {
     }
 
     fn as_belt(&self) -> Result<Belt> {
-        if let Ok(x) = self.as_u64() {
-            Ok(Belt(x))
-        } else {
-            Err(Error::NotRepresentable)
-        }
+        let x = self.as_u64()?;
+        Belt::try_from(x).map_err(|_| Error::NotRepresentable)
     }
 
-    fn as_felt<'b>(&self) -> Result<&'b Felt> {
-        if self.is_direct() {
-            return Err(Error::NotRepresentable);
-        }
-        if self.size() != 4 {
+    fn as_felt(&self) -> Result<&'a Felt> {
+        if self.is_direct() || self.size() != 4 {
             return Err(Error::NotRepresentable);
         }
         let buf_ptr = self.data_pointer();
         unsafe {
-            if *(buf_ptr.add(3)) != 0x1 {
+            let words = std::slice::from_raw_parts(buf_ptr, 4);
+            if words[3] != 0x1 || !all_based(&words[..3]) {
                 return Err(Error::NotRepresentable);
             }
             Ok(&*(buf_ptr as *const Felt))
-        }
-    }
-
-    fn as_mut_felt<'b>(&self) -> Result<&'b mut Felt> {
-        if self.is_direct() {
-            return Err(Error::NotRepresentable);
-        }
-        if self.size() != 4 {
-            return Err(Error::NotRepresentable);
-        }
-        unsafe {
-            let buf_ptr = self.raw_pointer_mut().add(2);
-            if *(buf_ptr.add(3)) != 0x1 {
-                return Err(Error::NotRepresentable);
-            }
-            Ok(&mut *(buf_ptr as *mut Felt))
         }
     }
 }
@@ -180,17 +136,9 @@ impl NounMathExt for Noun {
         }
     }
 
-    fn as_felt<'a>(&self, space: &NounSpace) -> Result<&'a Felt> {
+    fn as_felt<'a>(&self, space: &'a NounSpace) -> Result<&'a Felt> {
         if let Ok(atom) = self.in_space(space).as_atom() {
             atom.atom().as_felt(space)
-        } else {
-            Err(Error::NotRepresentable)
-        }
-    }
-
-    fn as_mut_felt<'a>(&self, space: &NounSpace) -> Result<&'a mut Felt> {
-        if let Ok(atom) = self.in_space(space).as_atom() {
-            atom.atom().as_mut_felt(space)
         } else {
             Err(Error::NotRepresentable)
         }
@@ -218,7 +166,7 @@ impl NounMathExt for Noun {
     }
 }
 
-impl<'a> NounMathExtHandle for NounHandle<'a> {
+impl<'a> NounMathExtHandle<'a> for NounHandle<'a> {
     fn as_belt(&self) -> Result<Belt> {
         if let Ok(atom) = self.as_atom() {
             atom.as_belt()
@@ -227,17 +175,9 @@ impl<'a> NounMathExtHandle for NounHandle<'a> {
         }
     }
 
-    fn as_felt<'b>(&self) -> Result<&'b Felt> {
+    fn as_felt(&self) -> Result<&'a Felt> {
         if let Ok(atom) = self.as_atom() {
             atom.as_felt()
-        } else {
-            Err(Error::NotRepresentable)
-        }
-    }
-
-    fn as_mut_felt<'b>(&self) -> Result<&'b mut Felt> {
-        if let Ok(atom) = self.as_atom() {
-            atom.as_mut_felt()
         } else {
             Err(Error::NotRepresentable)
         }
@@ -359,16 +299,52 @@ impl Table<'_> {
     }
 }
 
+impl<'a> BeltMarySlice<'a> {
+    #[allow(clippy::result_unit_err)]
+    pub fn try_from(noun: Noun, space: &'a NounSpace) -> std::result::Result<Self, ()> {
+        Self::try_from_mary(MarySlice::try_from(noun, space)?)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::result_unit_err)]
+    pub fn try_from_cell(c: CellHandle<'_>, space: &'a NounSpace) -> std::result::Result<Self, ()> {
+        Self::try_from_mary(MarySlice::try_from_cell(c, space)?)
+    }
+}
+
+#[inline(always)]
+fn poly_data_words<'a, T: Element>(
+    c: CellHandle<'_>,
+) -> std::result::Result<(usize, &'a [u64]), JetErr> {
+    let (head, tail) = c.head_tail();
+    let Ok(head) = head.as_atom() else {
+        return Err(JetErr::Punt);
+    };
+    let Ok(tail) = tail.as_atom() else {
+        return Err(JetErr::Punt);
+    };
+    let Ok(len32) = head.atom().as_u32() else {
+        return Err(JetErr::Punt);
+    };
+    if !poly_atom_has_legacy_shape::<T>(tail, len32) {
+        return Err(JetErr::Punt);
+    }
+    let elem_len = len32 as usize;
+    let words_len = elem_len * T::len();
+    let words = unsafe { std::slice::from_raw_parts(tail.data_pointer(), words_len) };
+    if !all_based(words) {
+        return Err(JetErr::Punt);
+    }
+    Ok((elem_len, words))
+}
+
 // TODO: use Ares::noun::Result or Error somehow for the methods that
 // convert our structs from nouns
 impl BPolySlice<'_> {
     #[inline(always)]
     pub fn try_from(noun: Noun, space: &NounSpace) -> std::result::Result<Self, JetErr> {
-        if noun.is_atom() {
-            Err(BAIL_FAIL)
-        } else {
-            BPolySlice::try_from_cell(noun.in_space(space).as_cell()?, space)
-        }
+        let cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+        BPolySlice::try_from_cell(cell, space)
     }
 
     #[inline(always)]
@@ -376,33 +352,22 @@ impl BPolySlice<'_> {
         c: CellHandle<'_>,
         _space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let (head, tail) = c.head_tail();
-        if let (Ok(head), Ok(tail)) = (head.as_atom(), tail.as_atom()) {
-            let len32 = head.atom().as_u32()?;
-            if !poly_atom_has_legacy_shape::<Belt>(tail, len32) {
-                return Err(BAIL_FAIL);
-            }
-            let dat_slice: BPolySlice = unsafe {
-                PolySlice(std::slice::from_raw_parts(
-                    tail.data_pointer() as *const Belt,
-                    len32 as usize,
-                ))
-            };
-            Ok(dat_slice)
-        } else {
-            Err(BAIL_FAIL)
-        }
+        let (elem_len, words) = poly_data_words::<Belt>(c)?;
+        let dat_slice: BPolySlice = unsafe {
+            PolySlice(std::slice::from_raw_parts(
+                words.as_ptr() as *const Belt,
+                elem_len,
+            ))
+        };
+        Ok(dat_slice)
     }
 }
 
 impl FPolySlice<'_> {
     #[inline(always)]
     pub fn try_from(noun: Noun, space: &NounSpace) -> std::result::Result<Self, JetErr> {
-        if noun.is_atom() {
-            Err(BAIL_FAIL)
-        } else {
-            FPolySlice::try_from_cell(noun.in_space(space).as_cell()?, space)
-        }
+        let cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+        FPolySlice::try_from_cell(cell, space)
     }
 
     #[inline(always)]
@@ -410,33 +375,22 @@ impl FPolySlice<'_> {
         c: CellHandle<'_>,
         _space: &NounSpace,
     ) -> std::result::Result<Self, JetErr> {
-        let (head, tail) = c.head_tail();
-        if let (Ok(head), Ok(tail)) = (head.as_atom(), tail.as_atom()) {
-            let len32 = head.atom().as_u32()?;
-            if !poly_atom_has_legacy_shape::<Felt>(tail, len32) {
-                return Err(BAIL_FAIL);
-            }
-            let dat_slice: FPolySlice = unsafe {
-                PolySlice(std::slice::from_raw_parts(
-                    tail.data_pointer() as *const Felt,
-                    len32 as usize,
-                ))
-            };
-            Ok(dat_slice)
-        } else {
-            Err(BAIL_FAIL)
-        }
+        let (elem_len, words) = poly_data_words::<Felt>(c)?;
+        let dat_slice: FPolySlice = unsafe {
+            PolySlice(std::slice::from_raw_parts(
+                words.as_ptr() as *const Felt,
+                elem_len,
+            ))
+        };
+        Ok(dat_slice)
     }
 }
 
 impl FPolyVec {
     #[inline(always)]
     pub fn try_from(noun: Noun, space: &NounSpace) -> std::result::Result<Self, JetErr> {
-        if noun.is_atom() {
-            Err(BAIL_FAIL)
-        } else {
-            FPolyVec::try_from_cell(noun.in_space(space).as_cell()?, space)
-        }
+        let cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+        FPolyVec::try_from_cell(cell, space)
     }
 
     #[inline(always)]
@@ -451,11 +405,8 @@ impl FPolyVec {
 impl BPolyVec {
     #[inline(always)]
     pub fn try_from(noun: Noun, space: &NounSpace) -> std::result::Result<Self, JetErr> {
-        if noun.is_atom() {
-            Err(BAIL_FAIL)
-        } else {
-            BPolyVec::try_from_cell(noun.in_space(space).as_cell()?, space)
-        }
+        let cell = noun.in_space(space).as_cell().map_err(|_| JetErr::Punt)?;
+        BPolyVec::try_from_cell(cell, space)
     }
 
     #[inline(always)]
@@ -516,8 +467,8 @@ mod tests {
         let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
         for words in 1..=9 {
             for marker in [false, true] {
-                let (indirect, dst) = new_handle_mut_slice::<Belt, _>(&mut stack, Some(words - 1));
-                dst.fill(Belt(u64::MAX));
+                let (indirect, dst) = new_handle_mut_slice::<u64, _>(&mut stack, Some(words - 1));
+                dst.fill(u64::MAX);
                 let space = stack.noun_space();
                 let mut atom = indirect.as_atom().in_space(&space);
                 atom.as_bitslice_mut().set(64 * (words - 1), marker);
@@ -539,7 +490,7 @@ mod tests {
     #[test]
     fn rejects_bpoly_length_larger_than_backing_atom() {
         let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
-        let encoded = PolyVec::<Belt>(vec![Belt(7)]).to_noun(&mut stack);
+        let encoded = PolyVec::<Belt>(vec![Belt::new_const(7)]).to_noun(&mut stack);
         let tail = {
             let space = stack.noun_space();
             encoded
@@ -654,7 +605,7 @@ mod tests {
         let space = stack.noun_space();
         assert_eq!(
             BPolyVec::from_noun(&malformed, &space).expect("legacy shape remains decodable"),
-            PolyVec(vec![Belt(7)])
+            PolyVec(vec![Belt::new_const(7)])
         );
     }
 
@@ -668,7 +619,146 @@ mod tests {
         let space = stack.noun_space();
         assert_eq!(
             BPolyVec::from_noun(&malformed, &space).expect("legacy suffix remains decodable"),
-            PolyVec(vec![Belt(7)])
+            PolyVec(vec![Belt::new_const(7)])
+        );
+    }
+
+    #[test]
+    fn as_belt_and_as_felt_reject_out_of_field_and_malformed_atoms() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+
+        let max_belt = Atom::new(&mut stack, PRIME - 1).as_noun();
+        let two_64 =
+            unsafe { IndirectAtom::new_raw(&mut stack, 2, [0u64, 1u64].as_ptr()) }.as_noun();
+        let bad_belts = [
+            Atom::new(&mut stack, PRIME).as_noun(),
+            Atom::new(&mut stack, PRIME + 1).as_noun(),
+            Atom::new(&mut stack, u64::MAX).as_noun(),
+            two_64,
+        ];
+        {
+            let space = stack.noun_space();
+            assert_eq!(max_belt.as_belt(&space), Ok(Belt::new_const(PRIME - 1)));
+            assert_eq!(
+                max_belt.in_space(&space).as_belt(),
+                Ok(Belt::new_const(PRIME - 1))
+            );
+            for bad in bad_belts {
+                assert!(bad.as_belt(&space).is_err());
+                assert!(bad.in_space(&space).as_belt().is_err());
+                if let Ok(atom) = bad.in_space(&space).as_atom() {
+                    assert!(atom.as_belt().is_err());
+                    assert!(atom.atom().as_belt(&space).is_err());
+                }
+            }
+        }
+
+        let valid_felt_words = [1u64, 2, PRIME - 1, 1];
+        let valid_felt =
+            unsafe { IndirectAtom::new_raw(&mut stack, 4, valid_felt_words.as_ptr()) }.as_noun();
+        {
+            let space = stack.noun_space();
+            let decoded = valid_felt.as_felt(&space).expect("valid felt");
+            assert_eq!(
+                *decoded,
+                Felt::new([Belt::new_const(1), Belt::new_const(2), Belt::new_const(PRIME - 1)])
+            );
+            assert!(valid_felt.in_space(&space).as_felt().is_ok());
+        }
+
+        for bad_marker in [0u64, 2, u64::MAX] {
+            let bad =
+                unsafe { IndirectAtom::new_raw(&mut stack, 4, [1u64, 2, 3, bad_marker].as_ptr()) }
+                    .as_noun();
+            let space = stack.noun_space();
+            assert!(bad.as_felt(&space).is_err());
+            assert!(bad.in_space(&space).as_felt().is_err());
+        }
+
+        for bad_word in [PRIME, PRIME + 1, u64::MAX] {
+            for pos in 0..3 {
+                let mut words = [1u64, 2, 3, 1];
+                words[pos] = bad_word;
+                let bad = unsafe { IndirectAtom::new_raw(&mut stack, 4, words.as_ptr()) }.as_noun();
+                let space = stack.noun_space();
+                assert!(bad.as_felt(&space).is_err());
+                assert!(bad.in_space(&space).as_felt().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn poly_and_belt_mary_decoders_reject_non_based_limbs_and_bad_shapes() {
+        let mut stack = NockStack::new(NOCK_STACK_SIZE, 0);
+
+        let valid_bpoly = PolyVec::<Belt>(vec![Belt::new_const(3), Belt::new_const(PRIME - 1)])
+            .to_noun(&mut stack);
+        let valid_fpoly = PolyVec::<Felt>(vec![Felt::new([
+            Belt::new_const(1),
+            Belt::new_const(2),
+            Belt::new_const(PRIME - 1),
+        ])])
+        .to_noun(&mut stack);
+        {
+            let space = stack.noun_space();
+            assert!(BPolySlice::try_from(valid_bpoly, &space).is_ok());
+            assert!(BPolyVec::try_from(valid_bpoly, &space).is_ok());
+            assert!(FPolySlice::try_from(valid_fpoly, &space).is_ok());
+            assert!(FPolyVec::try_from(valid_fpoly, &space).is_ok());
+        }
+
+        for bad_word in [PRIME, PRIME + 1, u64::MAX] {
+            let b_tail =
+                unsafe { IndirectAtom::new_raw(&mut stack, 3, [1u64, bad_word, 1].as_ptr()) }
+                    .as_noun();
+            let bad_bpoly = T(&mut stack, &[D(2), b_tail]);
+            let f_tail =
+                unsafe { IndirectAtom::new_raw(&mut stack, 4, [1u64, bad_word, 3, 1].as_ptr()) }
+                    .as_noun();
+            let bad_fpoly = T(&mut stack, &[D(1), f_tail]);
+            let two_64 =
+                unsafe { IndirectAtom::new_raw(&mut stack, 2, [0u64, 1u64].as_ptr()) }.as_noun();
+            let huge_len_bpoly = T(&mut stack, &[two_64, b_tail]);
+
+            let mary_dat =
+                unsafe { IndirectAtom::new_raw(&mut stack, 3, [1u64, bad_word, 3, 1].as_ptr()) }
+                    .as_noun();
+            let bad_mary = mary_noun(&mut stack, 1, 3, mary_dat);
+
+            let space = stack.noun_space();
+            assert!(matches!(
+                BPolySlice::try_from(bad_bpoly, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(matches!(
+                BPolyVec::try_from(bad_bpoly, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(matches!(
+                BPolySlice::try_from(huge_len_bpoly, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(matches!(
+                FPolySlice::try_from(bad_fpoly, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(matches!(
+                FPolyVec::try_from(bad_fpoly, &space),
+                Err(JetErr::Punt)
+            ));
+            assert!(MarySlice::try_from(bad_mary, &space).is_ok());
+            assert!(BeltMarySlice::try_from(bad_mary, &space).is_err());
+        }
+
+        let good_dat =
+            unsafe { IndirectAtom::new_raw(&mut stack, 4, [0u64, 1, PRIME - 1, 1].as_ptr()) }
+                .as_noun();
+        let good_mary = mary_noun(&mut stack, 1, 3, good_dat);
+        let space = stack.noun_space();
+        let decoded = BeltMarySlice::try_from(good_mary, &space).expect("based mary decodes");
+        assert_eq!(
+            decoded.as_belts(),
+            &[Belt::new_const(0), Belt::new_const(1), Belt::new_const(PRIME - 1)]
         );
     }
 }

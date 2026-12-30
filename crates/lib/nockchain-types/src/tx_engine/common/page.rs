@@ -1,4 +1,6 @@
 use nockapp::noun::NounJamExt;
+use nockchain_math::belt::Belt;
+use nockchain_math::zoon::zset::ZSet;
 use nockvm::ext::AtomExt;
 use nockvm::noun::{Noun, NounAllocator, NounHandle, NounSpace};
 use noun_serde::{NounDecode, NounDecodeError, NounEncode};
@@ -24,38 +26,53 @@ fn decode_zset<T: NounDecode>(noun: &NounHandle) -> Result<Vec<T>, NounDecodeErr
     Ok(result)
 }
 
+const MAX_ZSET_NODES: usize = 1_000_000;
+
 fn collect_zset_items<T: NounDecode>(
-    noun: &NounHandle,
+    root: &NounHandle,
     result: &mut Vec<T>,
 ) -> Result<(), NounDecodeError> {
-    // Empty set is atom 0
-    if let Ok(atom) = noun.as_atom() {
-        if atom.as_u64() == Ok(0) {
-            return Ok(());
-        }
-        // Non-zero atom - shouldn't happen in a valid z-set
-        return Err(NounDecodeError::Custom(
-            "z-set: unexpected non-zero atom".into(),
-        ));
+    // Iterative in-order traversal (left, node, right) with a logical node
+    // budget so unbalanced trees or shared DAGs cannot overflow the stack or
+    // exhaust memory.
+    enum Frame<'a> {
+        Visit(NounHandle<'a>),
+        Emit(NounHandle<'a>),
     }
 
-    // Non-empty set: [n=item l=tree r=tree]
-    let cell = noun.as_cell()?;
-    let n = cell.head();
-    let lr = cell.tail().as_cell()?;
-    let l = lr.head();
-    let r = lr.tail();
-
-    // Recursively collect from left subtree
-    collect_zset_items(&l, result)?;
-
-    // Add the node item
-    let item = T::from_noun_handle(&n)?;
-    result.push(item);
-
-    // Recursively collect from right subtree
-    collect_zset_items(&r, result)?;
-
+    let mut stack = vec![Frame::Visit(*root)];
+    let mut visited = 0usize;
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Emit(node) => {
+                result.push(T::from_noun_handle(&node)?);
+            }
+            Frame::Visit(noun) => {
+                if let Ok(atom) = noun.as_atom() {
+                    if atom.as_u64() == Ok(0) {
+                        continue;
+                    }
+                    return Err(NounDecodeError::Custom(
+                        "z-set: unexpected non-zero atom".into(),
+                    ));
+                }
+                visited = visited.saturating_add(1);
+                if visited > MAX_ZSET_NODES {
+                    return Err(NounDecodeError::Custom(
+                        "z-set: node budget exceeded".into(),
+                    ));
+                }
+                let cell = noun.as_cell()?;
+                let n = cell.head();
+                let lr = cell.tail().as_cell()?;
+                let l = lr.head();
+                let r = lr.tail();
+                stack.push(Frame::Visit(r));
+                stack.push(Frame::Emit(n));
+                stack.push(Frame::Visit(l));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -147,7 +164,9 @@ impl NounDecode for BigNum {
     }
 }
 
-pub type PageMsg = Vec<u32>;
+/// Hoon `page-msg` is `(list belt)` where every element is a canonical base-field
+/// element (`< PRIME`). Using `Belt` matches consensus rather than restricting to `u32`.
+pub type PageMsg = Vec<Belt>;
 
 /// Coinbase split - v0 is a byte list, v1 is a tagged z-map
 /// For now we store the version tag and skip detailed parsing of v1 maps
@@ -247,8 +266,15 @@ impl NounDecode for CoinbaseSplit {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageVersion {
+    V0,
+    V1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
+    pub version: PageVersion,
     pub digest: BlockId,
     pub pow: Option<Vec<u8>>,
     pub parent: BlockId,
@@ -264,8 +290,6 @@ pub struct Page {
 
 impl NounEncode for Page {
     fn to_noun<A: NounAllocator>(&self, allocator: &mut A) -> Noun {
-        // TODO: should not be hardcoding v1 here, need a better solution
-        let version = nockvm::noun::D(1);
         let digest = self.digest.to_noun(allocator);
 
         let pow = if let Some(ref pow_data) = self.pow {
@@ -276,7 +300,10 @@ impl NounEncode for Page {
         };
 
         let parent = self.parent.to_noun(allocator);
-        let tx_ids = self.tx_ids.to_noun(allocator);
+        // Hoon `page` stores `tx-ids` as a `(z-set tx-id)`, not a list.
+        let tx_ids = ZSet::try_from_items(self.tx_ids.clone())
+            .expect("tx_ids are valid Tip5 hashes")
+            .to_noun(allocator);
         let coinbase = self.coinbase.to_noun(allocator);
         let timestamp = nockvm::noun::Atom::new(allocator, self.timestamp).as_noun();
         let epoch_counter = nockvm::noun::Atom::new(allocator, self.epoch_counter).as_noun();
@@ -285,13 +312,32 @@ impl NounEncode for Page {
         let height = nockvm::noun::Atom::new(allocator, self.height).as_noun();
         let msg = self.msg.to_noun(allocator);
 
-        nockvm::noun::T(
-            allocator,
-            &[
-                version, digest, pow, parent, tx_ids, coinbase, timestamp, epoch_counter, target,
-                accumulated_work, height, msg,
-            ],
-        )
+        match self.version {
+            PageVersion::V0 => nockvm::noun::T(
+                allocator,
+                &[
+                    digest, pow, parent, tx_ids, coinbase, timestamp, epoch_counter, target,
+                    accumulated_work, height, msg,
+                ],
+            ),
+            PageVersion::V1 => nockvm::noun::T(
+                allocator,
+                &[
+                    nockvm::noun::D(1),
+                    digest,
+                    pow,
+                    parent,
+                    tx_ids,
+                    coinbase,
+                    timestamp,
+                    epoch_counter,
+                    target,
+                    accumulated_work,
+                    height,
+                    msg,
+                ],
+            ),
+        }
     }
 }
 
@@ -304,7 +350,7 @@ impl NounDecode for Page {
             .map_err(|_| NounDecodeError::Custom("Page: expected cell at root".into()))?;
 
         // Check if this is a v1 page (head is atom %1) or v0 page (head is cell/digest)
-        let (digest, rest_after_digest) =
+        let (page_version, digest, rest_after_digest) =
             if cell.in_space(space).head().is_atom() {
                 // v1 page: [%1 digest pow parent ...]
                 let version = cell
@@ -329,7 +375,7 @@ impl NounDecode for Page {
                 let rest_after = rest.tail().as_cell().map_err(|_| {
                     NounDecodeError::Custom("Page: expected cell after digest".into())
                 })?;
-                (digest, rest_after)
+                (PageVersion::V1, digest, rest_after)
             } else {
                 // v0 page: [digest pow parent ...]
                 let digest = BlockId::from_noun_handle(&cell.in_space(space).head())
@@ -337,7 +383,7 @@ impl NounDecode for Page {
                 let rest_after = cell.in_space(space).tail().as_cell().map_err(|_| {
                     NounDecodeError::Custom("Page: expected cell after digest(v0)".into())
                 })?;
-                (digest, rest_after)
+                (PageVersion::V0, digest, rest_after)
             };
 
         // POW: (unit proof). Structured proof payloads are stored as their jam,
@@ -461,6 +507,7 @@ impl NounDecode for Page {
             .map_err(|e| NounDecodeError::Custom(format!("Page.msg: {}", e)))?;
 
         Ok(Page {
+            version: page_version,
             digest,
             pow,
             parent,
@@ -485,28 +532,34 @@ mod tests {
     use nockvm::noun::{Atom, NounAllocator};
     use noun_serde::{NounDecode, NounEncode};
 
-    use super::{BigNum, CoinbaseSplit, Page};
+    use super::{BigNum, CoinbaseSplit, Page, PageVersion};
     use crate::tx_engine::common::Hash;
 
     fn test_hash(seed: u64) -> Hash {
-        Hash([Belt(seed), Belt(seed + 1), Belt(seed + 2), Belt(seed + 3), Belt(seed + 4)])
+        Hash::try_from_limbs(&[seed, seed + 1, seed + 2, seed + 3, seed + 4])
+            .expect("test seed limbs must be based")
     }
 
     #[test]
     fn page_pow_unit_roundtrip_preserves_opaque_bytes() {
         let proof_bytes = (0..=255).collect::<Vec<u8>>();
         let page = Page {
+            version: PageVersion::V1,
             digest: test_hash(10),
             pow: Some(proof_bytes.clone()),
             parent: test_hash(20),
-            tx_ids: vec![],
+            tx_ids: vec![test_hash(100), test_hash(200), test_hash(300)],
             coinbase: CoinbaseSplit::V0(vec![1, 2, 3]),
             timestamp: 123,
             epoch_counter: 456,
             target: BigNum::from_u64(789),
             accumulated_work: BigNum::from_u64(1_000),
             height: 42,
-            msg: vec![7, 8, 9],
+            msg: vec![
+                Belt::new_const(7),
+                Belt::new_const(1u64 << 32),
+                Belt::new_const(nockchain_math::belt::PRIME - 1),
+            ],
         };
 
         let mut slab: NounSlab = NounSlab::new();
@@ -514,15 +567,35 @@ mod tests {
         let space = slab.noun_space();
         let decoded = Page::from_noun(&noun, &space).expect("page should decode");
 
+        assert_eq!(decoded.version, PageVersion::V1);
         assert_eq!(decoded.pow, Some(proof_bytes));
         assert_eq!(decoded.digest, page.digest);
         assert_eq!(decoded.parent, page.parent);
         assert_eq!(decoded.msg, page.msg);
+        let expected_txs: std::collections::HashSet<_> = page.tx_ids.iter().cloned().collect();
+        let actual_txs: std::collections::HashSet<_> = decoded.tx_ids.iter().cloned().collect();
+        assert_eq!(actual_txs, expected_txs);
+
+        // V0 pages must also round-trip as untagged V0 nouns with z-set tx_ids.
+        let v0_page = Page {
+            version: PageVersion::V0,
+            ..page
+        };
+        let mut v0_slab: NounSlab = NounSlab::new();
+        let v0_noun = v0_page.to_noun(&mut v0_slab);
+        let v0_space = v0_slab.noun_space();
+        let v0_decoded = Page::from_noun(&v0_noun, &v0_space).expect("v0 page should decode");
+        assert_eq!(v0_decoded.version, PageVersion::V0);
+        assert_eq!(v0_decoded.digest, v0_page.digest);
+        let v0_actual_txs: std::collections::HashSet<_> =
+            v0_decoded.tx_ids.iter().cloned().collect();
+        assert_eq!(v0_actual_txs, expected_txs);
     }
 
     #[test]
     fn page_pow_unit_structured_noun_decodes_as_jam_bytes() {
         let page = Page {
+            version: PageVersion::V1,
             digest: test_hash(30),
             pow: None,
             parent: test_hash(40),
@@ -578,6 +651,7 @@ mod tests {
     fn page_pow_unit_atom_decodes_as_opaque_jam_bytes() {
         let proof_bytes = vec![0xa1, 0xb2, 0xc3, 0xd4, 0xe5];
         let page = Page {
+            version: PageVersion::V1,
             digest: test_hash(30),
             pow: None,
             parent: test_hash(40),

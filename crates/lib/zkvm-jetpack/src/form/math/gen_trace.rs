@@ -5,6 +5,7 @@ use nockvm::noun::{Noun, NounSpace, D};
 
 use crate::form::belt::Belt;
 use crate::form::felt::{fmul_, Felt};
+use crate::form::noun_ext::AtomMathExt;
 use crate::utils::vec_to_hoon_list;
 
 #[derive(Copy, Clone)]
@@ -45,20 +46,11 @@ pub fn build_tree_data(noun: Noun, alf: &Felt, space: &NounSpace) -> Result<Tree
     let mut dyck: Felt = Felt::zero();
     let mut size: Felt = Felt::one();
 
-    let mut cur: Dyck;
-    while !stack.is_empty() {
-        cur = stack.pop().unwrap_or_else(|| {
-            panic!(
-                "Panicked at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
+    while let Some(cur) = stack.pop() {
         match cur {
             Dyck::One => {
                 dyck = fmul_(&dyck, alf);
-                dyck.0[0] = dyck.0[0] + Belt::one();
+                dyck[0] = dyck[0] + Belt::one();
             }
             Dyck::Noun(noun) => match noun.as_either_atom_cell() {
                 Right(cell) => {
@@ -71,7 +63,8 @@ pub fn build_tree_data(noun: Noun, alf: &Felt, space: &NounSpace) -> Result<Tree
                 Left(atom) => {
                     size = fmul_(&size, alf);
                     leaf = fmul_(&leaf, alf);
-                    leaf.0[0] = leaf.0[0] + Belt(atom.in_space(space).as_u64()?);
+                    let belt = atom.as_belt(space).map_err(|_| JetErr::Punt)?;
+                    leaf[0] = leaf[0] + belt;
                 }
             },
         }

@@ -259,11 +259,11 @@ pub struct BridgeConstantsToml {
     #[serde(default = "default_base_blocks_chunk")]
     pub base_blocks_chunk: u64,
 
-    /// Base chain start height (default: 33_387_036)
+    /// Base chain start height (default: 39_694_000)
     #[serde(default = "default_base_start_height")]
     pub base_start_height: u64,
 
-    /// Nockchain start height (default: 25)
+    /// Nockchain start height (default: 46_810)
     #[serde(default = "default_nockchain_start_height")]
     pub nockchain_start_height: u64,
 }
@@ -285,10 +285,10 @@ fn default_base_blocks_chunk() -> u64 {
     100
 }
 fn default_base_start_height() -> u64 {
-    33_387_036
+    39_694_000
 }
 fn default_nockchain_start_height() -> u64 {
-    25
+    46_810
 }
 fn default_true() -> bool {
     true
@@ -842,12 +842,13 @@ fn base58_to_belts<const N: usize>(value: &str, field: &str) -> Result<[Belt; N]
 
     let mut big = BigUint::from_bytes_be(&bytes);
     let prime = BigUint::from(PRIME);
-    let mut belts = [Belt(0); N];
+    let mut belts = [Belt::new_const(0); N];
     for belt in belts.iter_mut() {
-        let rem = (&big % &prime)
+        let rem: u64 = (&big % &prime)
             .try_into()
             .map_err(|_| BridgeError::Config(format!("{} limb did not fit in field", field)))?;
-        *belt = Belt(rem);
+        *belt = Belt::try_from(rem)
+            .map_err(|_| BridgeError::Config(format!("{} limb did not fit in field", field)))?;
         big /= &prime;
     }
 
@@ -877,12 +878,12 @@ fn base58_to_schnorr_t8(value: &str, field: &str) -> Result<[Belt; 8], BridgeErr
 
     let mut big = BigUint::from_bytes_be(&bytes);
     let radix = BigUint::from(1u64 << 32);
-    let mut belts = [Belt(0); 8];
+    let mut belts = [Belt::new_const(0); 8];
     for belt in belts.iter_mut() {
-        let rem = (&big % &radix)
+        let rem: u32 = (&big % &radix)
             .try_into()
             .map_err(|_| BridgeError::Config(format!("{} limb did not fit in u32", field)))?;
-        *belt = Belt(rem);
+        *belt = Belt::from_u32(rem);
         big /= &radix;
     }
 

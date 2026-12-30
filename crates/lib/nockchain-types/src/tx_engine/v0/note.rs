@@ -240,10 +240,10 @@ mod test {
     }
 
     fn bh(v: u64) -> BlockHeight {
-        BlockHeight(Belt(v))
+        BlockHeight(Belt::try_from(v).expect("test height must be based"))
     }
     fn dh(v: u64) -> common::BlockHeightDelta {
-        common::BlockHeightDelta(Belt(v))
+        common::BlockHeightDelta(Belt::try_from(v).expect("test delta must be based"))
     }
 
     #[test]
@@ -328,7 +328,7 @@ mod test {
         if v == 0 {
             v = 1;
         }
-        Belt(v)
+        Belt::try_from(v).expect("masked 63-bit value is < PRIME")
     }
     fn arb_hash(g: &mut Gen) -> Hash {
         Hash([arb_belt(g), arb_belt(g), arb_belt(g), arb_belt(g), arb_belt(g)])

@@ -40,7 +40,10 @@ fn decode_balance_from_peeks_and_snapshots_v1() -> Result<(), Box<dyn std::error
         "note key should match embedded name"
     );
     assert_eq!(first_note.head.version, v0::Version::V0);
-    assert_eq!(first_note.head.origin_page, v0::BlockHeight(Belt(69)));
+    assert_eq!(
+        first_note.head.origin_page,
+        v0::BlockHeight(Belt::new_const(69))
+    );
 
     let intent = first_note
         .head
@@ -50,7 +53,10 @@ fn decode_balance_from_peeks_and_snapshots_v1() -> Result<(), Box<dyn std::error
         .expect("expected first note to contain a timelock intent");
     assert!(intent.absolute.min.is_none());
     assert!(intent.absolute.max.is_none());
-    assert_eq!(intent.relative.min, Some(v0::BlockHeightDelta(Belt(4383))));
+    assert_eq!(
+        intent.relative.min,
+        Some(v0::BlockHeightDelta(Belt::new_const(4383)))
+    );
     assert!(intent.relative.max.is_none());
 
     assert_eq!(first_note.tail.lock.keys_required, 1);

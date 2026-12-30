@@ -79,24 +79,27 @@
 ++  proof-arrays-valid
   |=  p=proof
   ^-  ?
-  %+  levy  objects.p
-  |=  pd=proof-data
-  ?+  -.pd  %.y
-    %m-root   (proof-digest-based p.pd)
-    %puzzle   ?&  (proof-digest-based commitment.pd)
-                  (proof-digest-based nonce.pd)
-              ==
-    %codeword  ~(cank fop p.pd)
-    %terms     ~(cank bop p.pd)
-    %m-path    ?&  ~(cank fop leaf.p.pd)
-                   (levy path.p.pd proof-digest-based)
-               ==
-    %m-pathbf  ?&  ~(cank bop leaf.p.pd)
-                   (levy path.p.pd proof-digest-based)
-               ==
-    %comp-m    (proof-digest-based p.pd)
-    %evals     ~(cank fop p.pd)
-    %poly      ~(cank bop p.pd)
+  ?&  =(0 read-index.p)
+      =(~ hashes.p)
+      %+  levy  objects.p
+      |=  pd=proof-data
+      ?+  -.pd  %.y
+        %m-root   (proof-digest-based p.pd)
+        %puzzle   ?&  (proof-digest-based commitment.pd)
+                      (proof-digest-based nonce.pd)
+                  ==
+        %codeword  ~(cank fop p.pd)
+        %terms     ~(cank bop p.pd)
+        %m-path    ?&  ~(cank fop leaf.p.pd)
+                       (levy path.p.pd proof-digest-based)
+                   ==
+        %m-pathbf  ?&  ~(cank bop leaf.p.pd)
+                       (levy path.p.pd proof-digest-based)
+                   ==
+        %comp-m    (proof-digest-based p.pd)
+        %evals     ~(cank fop p.pd)
+        %poly      ~(cank bop p.pd)
+      ==
   ==
 ::
 +$  tip5-hash-atom  @ux

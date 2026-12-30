@@ -273,7 +273,7 @@ mod tests {
     };
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     struct MatchExpected {

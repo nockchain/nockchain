@@ -2331,7 +2331,7 @@ mod tests {
 
         let raw_tx = crate::runner::RawTx {
             version: nockchain_types::tx_engine::common::Version::V1,
-            id: crate::runner::Hash::from_limbs(&[11, 22, 33, 44, 55]),
+            id: crate::runner::Hash::try_from_limbs(&[11, 22, 33, 44, 55]).expect("based"),
             spends: nockchain_types::tx_engine::v1::Spends(Vec::new()),
         };
         let mut slab: NounSlab = NounSlab::new();

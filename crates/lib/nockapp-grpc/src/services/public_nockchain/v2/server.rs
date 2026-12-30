@@ -139,23 +139,28 @@ fn observe_transaction_service(
     );
 }
 
+const MAX_LIVE_BALANCE_INFLIGHT_GATES: usize = 1024;
+
 #[derive(Clone, Default)]
 struct BalanceInflight {
     gates: Arc<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
 impl BalanceInflight {
-    fn gate(&self, key: String) -> Arc<AsyncMutex<()>> {
-        let mut gates = self.gates.lock().expect("balance gate map poisoned");
-        if gates.len() >= 4096 {
+    fn gate(&self, key: String) -> Option<Arc<AsyncMutex<()>>> {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            return Some(gate);
+        }
+        if gates.len() >= MAX_LIVE_BALANCE_INFLIGHT_GATES {
             gates.retain(|_, gate| gate.strong_count() > 0);
         }
-        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
-            return gate;
+        if gates.len() >= MAX_LIVE_BALANCE_INFLIGHT_GATES {
+            return None;
         }
         let gate = Arc::new(AsyncMutex::new(()));
         gates.insert(key, Arc::downgrade(&gate));
-        gate
+        Some(gate)
     }
 }
 
@@ -351,6 +356,10 @@ impl Drop for SendTxClaim<'_> {
     }
 }
 
+const MAX_CONCURRENT_BALANCE_PEEKS: usize = 4;
+const MAX_CONCURRENT_TX_ACCEPTED_PEEKS: usize = 8;
+const BALANCE_PEEK_PERMIT_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct PublicNockchainGrpcServer {
     handle: Arc<dyn BalanceHandle>,
@@ -361,6 +370,8 @@ pub struct PublicNockchainGrpcServer {
     metrics: Arc<NockchainGrpcApiMetrics>,
     heaviest_chain: Arc<RwLock<Option<HeaviestChainSnapshot>>>,
     balance_inflight: BalanceInflight,
+    balance_peek_semaphore: Arc<tokio::sync::Semaphore>,
+    tx_accepted_peek_semaphore: Arc<tokio::sync::Semaphore>,
     send_tx_cooldown: SendTxCooldown,
     send_tx_limits: SendTxLimits,
 }
@@ -386,6 +397,12 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            balance_peek_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BALANCE_PEEKS,
+            )),
+            tx_accepted_peek_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_TX_ACCEPTED_PEEKS,
+            )),
             send_tx_cooldown: SendTxCooldown::default(),
             send_tx_limits: SendTxLimits::shared(),
         }
@@ -404,6 +421,12 @@ impl PublicNockchainGrpcServer {
             metrics,
             heaviest_chain: Arc::new(RwLock::new(None)),
             balance_inflight: BalanceInflight::default(),
+            balance_peek_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BALANCE_PEEKS,
+            )),
+            tx_accepted_peek_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_TX_ACCEPTED_PEEKS,
+            )),
             send_tx_cooldown: SendTxCooldown::default(),
             send_tx_limits: SendTxLimits::default(),
         }
@@ -721,7 +744,7 @@ impl PublicNockchainGrpcServer {
             Some((height, block_id)) => {
                 tracing::debug!("refreshed heaviest chain");
                 let mut guard = self.heaviest_chain.write().await;
-                let new_height_value = height.0 .0;
+                let new_height_value = height.0.as_u64();
                 tracing::Span::current()
                     .record("new_height", &tracing::field::display(new_height_value));
                 // The peek reports the tip, and a reorg onto a chain with more
@@ -729,10 +752,10 @@ impl PublicNockchainGrpcServer {
                 // follow it down: it keys the balance cache, so pinning it to a
                 // height the chain no longer holds misses on every lookup.
                 if let Some(current) = guard.as_ref() {
-                    if new_height_value < current.height.0 .0 {
+                    if new_height_value < current.height.0.as_u64() {
                         warn!(
                             new_height = new_height_value,
-                            cached_height = current.height.0 .0,
+                            cached_height = current.height.0.as_u64(),
                             "Heaviest chain tip moved down: reorg onto a shorter heavier chain"
                         );
                     }
@@ -759,6 +782,31 @@ impl PublicNockchainGrpcServer {
         } else {
             self.metrics.heaviest_chain_age_seconds.swap(-1.0);
             None
+        }
+    }
+
+    async fn observe_heaviest_chain(
+        &self,
+        height: v1::BlockHeight,
+        block_id: v1::Hash,
+        peek_started_at: Instant,
+    ) {
+        let mut guard = self.heaviest_chain.write().await;
+        let should_update = match guard.as_ref() {
+            None => true,
+            Some(current) => {
+                current.fetched_at < peek_started_at
+                    && (current.height.0.as_u64() != height.0.as_u64()
+                        || current.block_id != block_id)
+            }
+        };
+        if should_update {
+            *guard = Some(HeaviestChainSnapshot {
+                height,
+                block_id,
+                fetched_at: Instant::now(),
+            });
+            self.metrics.heaviest_chain_age_seconds.swap(0.0);
         }
     }
 }
@@ -1162,13 +1210,39 @@ impl NockchainService for PublicNockchainGrpcServer {
                 let mut cached: Option<Arc<CachedBalanceEntryAddress>> = None;
 
                 if let Some(ref cursor) = cursor {
-                    cached = self.cache_by_address.get(cursor.key())
+                    cached = self.cache_by_address.get(cursor.key());
+                    if cached.is_none() {
+                        let cursor_matches_tip =
+                            self.cached_heaviest_chain()
+                                .await
+                                .is_some_and(|(height, block_id)| {
+                                    cursor.key.height == height.0.as_u64()
+                                        && cursor.key.block_id == block_id
+                                });
+                        if !cursor_matches_tip {
+                            self.metrics
+                                .balance_request_error_invalid_request_token_mismatch
+                                .increment();
+                            let err = self.build_error_response::<ErrorStatus>(
+                                NockAppGrpcError::InvalidRequest(
+                                    "Page token is stale or invalid; restart pagination without page_token".into(),
+                                ),
+                            );
+                            return timed_return(
+                                &metrics.balance_update_error,
+                                request_start,
+                                Ok(Response::new(WalletGetBalanceResponse {
+                                    result: Some(wallet_get_balance_response::Result::Error(err)),
+                                })),
+                            );
+                        }
+                    }
                 } else {
                     match self.cached_heaviest_chain().await {
                         Some((height, block_id)) => {
                             let cache_key = PageKeyAddress::new(
                                 address.key.clone(),
-                                height.0 .0,
+                                height.0.as_u64(),
                                 block_id.clone(),
                             );
                             cached = self.cache_by_address.get(&cache_key);
@@ -1180,24 +1254,56 @@ impl NockchainService for PublicNockchainGrpcServer {
                     }
                 }
 
-                // Only first-page cold misses need singleflight. Hold the
-                // per-address gate through the peek and cache insertion below.
-                let _inflight = if cached.is_none() && cursor.is_none() {
-                    let gate = self
+                // Coalesce cold misses per address — including evicted mid-pagination cursors.
+                let wait_deadline = tokio::time::Instant::now() + BALANCE_PEEK_PERMIT_WAIT;
+                let _inflight = if cached.is_none() {
+                    let Some(gate) = self
                         .balance_inflight
-                        .gate(format!("address:{}", address.key));
-                    let guard = gate.lock_owned().await;
-                    if self.cached_heaviest_chain().await.is_none() {
-                        if let Err(err) = self.refresh_heaviest_chain().await {
-                            warn!("Could not refresh heaviest tip for address cache: {err}");
+                        .gate(format!("address:{}", address.key))
+                    else {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    };
+                    let Ok(guard) = tokio::time::timeout_at(wait_deadline, gate.lock_owned()).await
+                    else {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    };
+                    if let Some(ref cur) = cursor {
+                        cached = self.cache_by_address.get(cur.key());
+                    } else {
+                        if self.cached_heaviest_chain().await.is_none() {
+                            if let Err(err) = self.refresh_heaviest_chain().await {
+                                warn!("Could not refresh heaviest tip for address cache: {err}");
+                            }
                         }
-                    }
-                    if let Some((height, block_id)) = self.cached_heaviest_chain().await {
-                        cached = self.cache_by_address.get(&PageKeyAddress::new(
-                            address.key.clone(),
-                            height.0 .0,
-                            block_id,
-                        ));
+                        if let Some((height, block_id)) = self.cached_heaviest_chain().await {
+                            cached = self.cache_by_address.get(&PageKeyAddress::new(
+                                address.key.clone(),
+                                height.0.as_u64(),
+                                block_id,
+                            ));
+                        }
                     }
                     Some(guard)
                 } else {
@@ -1238,6 +1344,28 @@ impl NockchainService for PublicNockchainGrpcServer {
                 let path_noun = path.to_noun(&mut path_slab);
                 path_slab.set_root(path_noun);
 
+                let _peek_permit = match tokio::time::timeout_at(
+                    wait_deadline,
+                    self.balance_peek_semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    }
+                };
                 info!(
                     "peek path=balance-by-pubkey address={} client_ip={:?} x_forwarded_for={:?}",
                     address.key, remote_addr, x_forwarded_for
@@ -1249,10 +1377,11 @@ impl NockchainService for PublicNockchainGrpcServer {
                     .add_timing(&peek_start.elapsed());
                 match peek_result {
                     Ok(Some(result_slab)) => {
-                        let result_noun = unsafe { result_slab.root() };
-                        let space = result_slab.noun_space();
-                        let result =
-                            <Option<Option<v0::BalanceUpdate>>>::from_noun(&result_noun, &space);
+                        let result = {
+                            let result_noun = unsafe { result_slab.root() };
+                            let space = result_slab.noun_space();
+                            <Option<Option<v0::BalanceUpdate>>>::from_noun(&result_noun, &space)
+                        };
 
                         match result {
                             Ok(update) => {
@@ -1275,7 +1404,13 @@ impl NockchainService for PublicNockchainGrpcServer {
                                         );
                                     }
                                 };
+                                let observed_height = update.height.clone();
+                                let observed_block_id = update.block_id.clone();
                                 let entry = self.cache_by_address.insert(&address.key, update);
+                                self.observe_heaviest_chain(
+                                    observed_height, observed_block_id, peek_start,
+                                )
+                                .await;
 
                                 match entry.build_paginated_response_address(
                                     cursor.clone(),
@@ -1415,13 +1550,39 @@ impl NockchainService for PublicNockchainGrpcServer {
                 let mut cached: Option<Arc<CachedBalanceEntryFirstName>> = None;
 
                 if let Some(ref cursor) = cursor {
-                    cached = self.cache_by_first_name.get(cursor.key())
+                    cached = self.cache_by_first_name.get(cursor.key());
+                    if cached.is_none() {
+                        let cursor_matches_tip =
+                            self.cached_heaviest_chain()
+                                .await
+                                .is_some_and(|(height, block_id)| {
+                                    cursor.key.height == height.0.as_u64()
+                                        && cursor.key.block_id == block_id
+                                });
+                        if !cursor_matches_tip {
+                            self.metrics
+                                .balance_request_error_invalid_request_token_mismatch
+                                .increment();
+                            let err = self.build_error_response::<ErrorStatus>(
+                                NockAppGrpcError::InvalidRequest(
+                                    "Page token is stale or invalid; restart pagination without page_token".into(),
+                                ),
+                            );
+                            return timed_return(
+                                &metrics.balance_update_error,
+                                request_start,
+                                Ok(Response::new(WalletGetBalanceResponse {
+                                    result: Some(wallet_get_balance_response::Result::Error(err)),
+                                })),
+                            );
+                        }
+                    }
                 } else {
                     match self.cached_heaviest_chain().await {
                         Some((height, block_id)) => {
                             let cache_key = PageKeyFirstName::new(
                                 first_name.clone(),
-                                height.0 .0,
+                                height.0.as_u64(),
                                 block_id.clone(),
                             );
                             cached = self.cache_by_first_name.get(&cache_key);
@@ -1433,22 +1594,55 @@ impl NockchainService for PublicNockchainGrpcServer {
                     }
                 }
 
-                let _inflight = if cached.is_none() && cursor.is_none() {
-                    let gate = self
+                let wait_deadline = tokio::time::Instant::now() + BALANCE_PEEK_PERMIT_WAIT;
+                let _inflight = if cached.is_none() {
+                    let Some(gate) = self
                         .balance_inflight
-                        .gate(format!("first-name:{}", first_name_str.hash));
-                    let guard = gate.lock_owned().await;
-                    if self.cached_heaviest_chain().await.is_none() {
-                        if let Err(err) = self.refresh_heaviest_chain().await {
-                            warn!("Could not refresh heaviest tip for first-name cache: {err}");
+                        .gate(format!("first-name:{}", first_name_str.hash))
+                    else {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    };
+                    let Ok(guard) = tokio::time::timeout_at(wait_deadline, gate.lock_owned()).await
+                    else {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    };
+                    if let Some(ref cur) = cursor {
+                        cached = self.cache_by_first_name.get(cur.key());
+                    } else {
+                        if self.cached_heaviest_chain().await.is_none() {
+                            if let Err(err) = self.refresh_heaviest_chain().await {
+                                warn!("Could not refresh heaviest tip for first-name cache: {err}");
+                            }
                         }
-                    }
-                    if let Some((height, block_id)) = self.cached_heaviest_chain().await {
-                        cached = self.cache_by_first_name.get(&PageKeyFirstName::new(
-                            first_name.clone(),
-                            height.0 .0,
-                            block_id,
-                        ));
+                        if let Some((height, block_id)) = self.cached_heaviest_chain().await {
+                            cached = self.cache_by_first_name.get(&PageKeyFirstName::new(
+                                first_name.clone(),
+                                height.0.as_u64(),
+                                block_id,
+                            ));
+                        }
                     }
                     Some(guard)
                 } else {
@@ -1484,6 +1678,28 @@ impl NockchainService for PublicNockchainGrpcServer {
                 }
 
                 self.metrics.balance_cache_first_name_miss.increment();
+                let _peek_permit = match tokio::time::timeout_at(
+                    wait_deadline,
+                    self.balance_peek_semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        let err = ErrorStatus {
+                            code: ErrorCode::InternalError as i32,
+                            message: "Balance query capacity busy; retry".into(),
+                            details: None,
+                        };
+                        return timed_return(
+                            &metrics.balance_update_error,
+                            request_start,
+                            Ok(Response::new(WalletGetBalanceResponse {
+                                result: Some(wallet_get_balance_response::Result::Error(err)),
+                            })),
+                        );
+                    }
+                };
                 info!(
                     "peek path=balance-by-first-name first_name={} client_ip={:?} x_forwarded_for={:?}",
                     first_name_str.hash, remote_addr, x_forwarded_for
@@ -1500,10 +1716,11 @@ impl NockchainService for PublicNockchainGrpcServer {
 
                 match peek_result {
                     Ok(Some(result_slab)) => {
-                        let result_noun = unsafe { result_slab.root() };
-                        let space = result_slab.noun_space();
-                        let result =
-                            <Option<Option<v1::BalanceUpdate>>>::from_noun(&result_noun, &space);
+                        let result = {
+                            let result_noun = unsafe { result_slab.root() };
+                            let space = result_slab.noun_space();
+                            <Option<Option<v1::BalanceUpdate>>>::from_noun(&result_noun, &space)
+                        };
 
                         match result {
                             Ok(update) => {
@@ -1526,7 +1743,13 @@ impl NockchainService for PublicNockchainGrpcServer {
                                         );
                                     }
                                 };
+                                let observed_height = update.height.clone();
+                                let observed_block_id = update.block_id.clone();
                                 let entry = self.cache_by_first_name.insert(&first_name, update);
+                                self.observe_heaviest_chain(
+                                    observed_height, observed_block_id, peek_start,
+                                )
+                                .await;
 
                                 match entry.build_paginated_response_first_name(
                                     cursor.clone(),
@@ -1838,6 +2061,28 @@ impl NockchainService for PublicNockchainGrpcServer {
         let path_noun = nockvm::noun::T(&mut path_slab, &[tag, tx_id_noun, SIG]);
         path_slab.set_root(path_noun);
 
+        let _peek_permit = match tokio::time::timeout(
+            BALANCE_PEEK_PERMIT_WAIT,
+            self.tx_accepted_peek_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                let err = ErrorStatus {
+                    code: ErrorCode::InternalError as i32,
+                    message: "Transaction lookup capacity busy; retry".into(),
+                    details: None,
+                };
+                return timed_return(
+                    &metrics.tx_accepted_error,
+                    request_start,
+                    Ok(Response::new(TransactionAcceptedResponse {
+                        result: Some(transaction_accepted_response::Result::Error(err)),
+                    })),
+                );
+            }
+        };
         let start_peek = Instant::now();
         let peek_result = self.handle.peek(path_slab).await;
         metrics
@@ -1996,37 +2241,37 @@ impl NockchainBlockService for NockchainBlockServer {
             .map(|b| BlockEntry {
                 block_id: Some(pb_common::Hash {
                     belt_1: Some(pb_common::Belt {
-                        value: b.block_id.0[0].0,
+                        value: b.block_id.0[0].as_u64(),
                     }),
                     belt_2: Some(pb_common::Belt {
-                        value: b.block_id.0[1].0,
+                        value: b.block_id.0[1].as_u64(),
                     }),
                     belt_3: Some(pb_common::Belt {
-                        value: b.block_id.0[2].0,
+                        value: b.block_id.0[2].as_u64(),
                     }),
                     belt_4: Some(pb_common::Belt {
-                        value: b.block_id.0[3].0,
+                        value: b.block_id.0[3].as_u64(),
                     }),
                     belt_5: Some(pb_common::Belt {
-                        value: b.block_id.0[4].0,
+                        value: b.block_id.0[4].as_u64(),
                     }),
                 }),
                 height: b.height,
                 parent: Some(pb_common::Hash {
                     belt_1: Some(pb_common::Belt {
-                        value: b.parent_id.0[0].0,
+                        value: b.parent_id.0[0].as_u64(),
                     }),
                     belt_2: Some(pb_common::Belt {
-                        value: b.parent_id.0[1].0,
+                        value: b.parent_id.0[1].as_u64(),
                     }),
                     belt_3: Some(pb_common::Belt {
-                        value: b.parent_id.0[2].0,
+                        value: b.parent_id.0[2].as_u64(),
                     }),
                     belt_4: Some(pb_common::Belt {
-                        value: b.parent_id.0[3].0,
+                        value: b.parent_id.0[3].as_u64(),
                     }),
                     belt_5: Some(pb_common::Belt {
-                        value: b.parent_id.0[4].0,
+                        value: b.parent_id.0[4].as_u64(),
                     }),
                 }),
                 timestamp: b.timestamp,
@@ -2113,8 +2358,13 @@ impl NockchainBlockService for NockchainBlockServer {
             }
         };
 
+        let result = result.and_then(|details| {
+            let proto = details.to_proto()?;
+            Ok((details, proto))
+        });
+
         match result {
-            Ok(details) => {
+            Ok((details, proto)) => {
                 info!(
                     height = details.height,
                     block_id = details.block_id.to_base58().as_str(),
@@ -2128,9 +2378,7 @@ impl NockchainBlockService for NockchainBlockServer {
                     .block_explorer_get_block_details_success
                     .add_timing(&elapsed);
                 Ok(Response::new(GetBlockDetailsResponse {
-                    result: Some(get_block_details_response::Result::Details(
-                        details.to_proto(),
-                    )),
+                    result: Some(get_block_details_response::Result::Details(proto)),
                 }))
             }
             Err(NockAppGrpcError::NotFound) => {
@@ -2253,37 +2501,37 @@ impl NockchainBlockService for NockchainBlockServer {
                         TransactionBlockData {
                             block_id: Some(pb_common::Hash {
                                 belt_1: Some(pb_common::Belt {
-                                    value: block.block_id.0[0].0,
+                                    value: block.block_id.0[0].as_u64(),
                                 }),
                                 belt_2: Some(pb_common::Belt {
-                                    value: block.block_id.0[1].0,
+                                    value: block.block_id.0[1].as_u64(),
                                 }),
                                 belt_3: Some(pb_common::Belt {
-                                    value: block.block_id.0[2].0,
+                                    value: block.block_id.0[2].as_u64(),
                                 }),
                                 belt_4: Some(pb_common::Belt {
-                                    value: block.block_id.0[3].0,
+                                    value: block.block_id.0[3].as_u64(),
                                 }),
                                 belt_5: Some(pb_common::Belt {
-                                    value: block.block_id.0[4].0,
+                                    value: block.block_id.0[4].as_u64(),
                                 }),
                             }),
                             height: block.height,
                             parent: Some(pb_common::Hash {
                                 belt_1: Some(pb_common::Belt {
-                                    value: block.parent_id.0[0].0,
+                                    value: block.parent_id.0[0].as_u64(),
                                 }),
                                 belt_2: Some(pb_common::Belt {
-                                    value: block.parent_id.0[1].0,
+                                    value: block.parent_id.0[1].as_u64(),
                                 }),
                                 belt_3: Some(pb_common::Belt {
-                                    value: block.parent_id.0[2].0,
+                                    value: block.parent_id.0[2].as_u64(),
                                 }),
                                 belt_4: Some(pb_common::Belt {
-                                    value: block.parent_id.0[3].0,
+                                    value: block.parent_id.0[3].as_u64(),
                                 }),
                                 belt_5: Some(pb_common::Belt {
-                                    value: block.parent_id.0[4].0,
+                                    value: block.parent_id.0[4].as_u64(),
                                 }),
                             }),
                             timestamp: block.timestamp,
@@ -3943,7 +4191,7 @@ mod tests {
     }
 
     fn wallet_send_request(spends: Vec<(v1::Name, v1::Spend)>) -> WalletSendTransactionRequest {
-        let tx_id = v1::Hash::from_limbs(&[11, 22, 33, 44, 55]);
+        let tx_id = v1::Hash::try_from_limbs(&[11, 22, 33, 44, 55]).expect("valid limbs");
         let raw_tx = v1::RawTx {
             version: v1::Version::V1,
             id: tx_id.clone(),
@@ -4351,7 +4599,7 @@ mod tests {
     async fn wallet_send_transaction_keys_cooldown_by_canonical_body() {
         let (server, mut pokes) = wallet_send_test_server();
         let spend = |seed, axis| {
-            let hash = v1::Hash::from_limbs(&[seed, 2, 3, 4, 5]);
+            let hash = v1::Hash::try_from_limbs(&[seed, 2, 3, 4, 5]).expect("valid limbs");
             (
                 v1::Name::new(hash.clone(), hash.clone()),
                 v1::Spend::Witness(v1::Spend1 {

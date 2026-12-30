@@ -67,14 +67,14 @@ mod tests {
     use crate::types::{CandidateIdentity, CandidateNote, CandidateV1Note, RawNoteDataEntry};
 
     fn hash(v: u64) -> Hash {
-        Hash::from_limbs(&[v, 0, 0, 0, 0])
+        Hash::try_from_limbs(&[v, 0, 0, 0, 0]).expect("valid test hash limbs")
     }
 
     fn candidate(assets: usize, first: u64, last: u64) -> CandidateNote {
         CandidateNote::V1(CandidateV1Note {
             identity: CandidateIdentity {
                 name: Name::new(hash(first), hash(last)),
-                origin_page: BlockHeight(Belt(1)),
+                origin_page: BlockHeight(Belt::new_const(1)),
             },
             assets: Nicks(assets),
             raw_note_data: Vec::<RawNoteDataEntry>::new(),

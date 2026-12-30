@@ -351,6 +351,12 @@ fn withdrawal_planner_config(
     bridge_constants: &BridgeConstants,
     blockchain_constants: &BlockchainConstants,
 ) -> Result<WithdrawalAssemblyPlannerConfig, BridgeError> {
+    if !nockchain_math::belt::based_check(blockchain_constants.bythos_phase) {
+        return Err(BridgeError::Config(format!(
+            "blockchain-constants bythos_phase is not based: {}",
+            blockchain_constants.bythos_phase
+        )));
+    }
     Ok(WithdrawalAssemblyPlannerConfig {
         spend_authority_lock_root: bridge_lock_root.clone(),
         spend_authority_spend_condition: spend_authority_spend_condition.clone(),
@@ -442,9 +448,9 @@ mod planner_fee_tests {
         let spend_authority = SpendCondition::new(vec![LockPrimitive::Pkh(Pkh::new(
             3,
             vec![
-                Tip5Hash::from_limbs(&[1, 0, 0, 0, 0]),
-                Tip5Hash::from_limbs(&[2, 0, 0, 0, 0]),
-                Tip5Hash::from_limbs(&[3, 0, 0, 0, 0]),
+                Tip5Hash::try_from_limbs(&[1, 0, 0, 0, 0]).expect("based"),
+                Tip5Hash::try_from_limbs(&[2, 0, 0, 0, 0]).expect("based"),
+                Tip5Hash::try_from_limbs(&[3, 0, 0, 0, 0]).expect("based"),
             ],
         ))]);
         let bridge_lock_root = Lock::SpendCondition(spend_authority.clone())
@@ -521,11 +527,12 @@ mod planner_fee_tests {
             ..default_blockchain_constants
         };
         let chain_context = wallet_tx_builder::types::ChainContext {
-            height: nockchain_types::tx_engine::common::BlockHeight(nockchain_math::belt::Belt(
-                fixture.height,
-            )),
+            height: nockchain_types::tx_engine::common::BlockHeight(
+                nockchain_math::belt::Belt::try_from(fixture.height).expect("based"),
+            ),
             bythos_phase: nockchain_types::tx_engine::common::BlockHeight(
-                nockchain_math::belt::Belt(blockchain_constants.bythos_phase),
+                nockchain_math::belt::Belt::try_from(blockchain_constants.bythos_phase)
+                    .expect("based"),
             ),
             base_fee: blockchain_constants.base_fee,
             input_fee_divisor: blockchain_constants.input_fee_divisor,
@@ -536,7 +543,7 @@ mod planner_fee_tests {
             &[WitnessWordInput {
                 spend_condition: spend_authority,
                 input_origin_page: nockchain_types::tx_engine::common::BlockHeight(
-                    nockchain_math::belt::Belt(17),
+                    nockchain_math::belt::Belt::new_const(17),
                 ),
                 spend_condition_count: Some(1),
             }],
@@ -719,6 +726,7 @@ async fn main() -> Result<(), BridgeError> {
         app.poke(start_wire, start_slab)
             .await
             .map_err(|e| BridgeError::NockappTask(format!("Start poke failed: {}", e)))?;
+        stop_controller.mark_recovered_now();
         info!("sent %start poke to kernel");
     }
 
@@ -999,6 +1007,7 @@ async fn main() -> Result<(), BridgeError> {
         runtime_handle.clone(),
         stop_controller.clone(),
         bridge_status.clone(),
+        bridge_signer.clone(),
         peers.clone(),
         node_config.node_id,
     );
@@ -1315,7 +1324,6 @@ mod tests {
     use bridge::shared::config::{BridgeConfigToml, NodeInfoToml};
     use bridge::shared::types::{EthAddress, Tip5Hash};
     use nockapp::kernel::boot;
-    use nockchain_math::belt::Belt;
     use nockchain_types::default_fakenet_blockchain_constants;
     use nockchain_types::v1::Name;
     use nockvm::noun::NounAllocator;
@@ -1622,7 +1630,7 @@ mod tests {
     }
 
     fn tip5(a: u64, b: u64, c: u64, d: u64, e: u64) -> Tip5Hash {
-        Tip5Hash([Belt(a), Belt(b), Belt(c), Belt(d), Belt(e)])
+        Tip5Hash::try_from_limbs(&[a, b, c, d, e]).expect("based")
     }
 
     fn addr(byte: u8) -> EthAddress {

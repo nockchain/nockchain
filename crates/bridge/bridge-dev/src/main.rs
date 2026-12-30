@@ -3046,6 +3046,7 @@ async fn spawn_node(
     // Supplied values, even empty ones, remain authoritative.
     if [
         "NOCKCHAIN_PRIVATE_GRPC_AUTH_TOKEN", "NOCKCHAIN_PRIVATE_GRPC_MINER_TOKEN",
+        "NOCKCHAIN_PRIVATE_GRPC_BRIDGE_READER_TOKEN",
         "NOCKCHAIN_ALLOW_UNAUTHENTICATED_PRIVATE_GRPC",
     ]
     .iter()
@@ -4148,7 +4149,7 @@ fn hex_string(bytes: &[u8]) -> String {
 
 fn parse_nock_lock_root_hex(raw: &str) -> Result<NockHash> {
     let bytes = parse_fixed_hex::<40>(raw, "40-byte Nockchain lock root")?;
-    NockHash::from_be_limb_bytes(&bytes)
+    NockHash::try_from_be_limb_bytes(&bytes)
         .map_err(|err| anyhow!("invalid 40-byte Nockchain lock root: {err}"))
 }
 

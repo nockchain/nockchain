@@ -1,7 +1,8 @@
 use std::cmp::max;
 use std::vec;
 
-use nockvm::noun::NounSpace;
+use nockvm::jets::JetErr;
+use nockvm::noun::{Noun, NounSpace};
 use noun_serde::NounDecode;
 use num_traits::MulAdd;
 
@@ -9,7 +10,6 @@ use crate::belt::{Belt, FieldError};
 use crate::bpoly::bitreverse;
 use crate::felt::*;
 use crate::poly::*;
-use crate::structs::HoonList;
 
 #[inline(always)]
 pub fn fpadd(a: &[Felt], b: &[Felt], res: &mut [Felt]) {
@@ -121,8 +121,21 @@ fn fpmul_(left: &[Felt], right: &[Felt]) -> Vec<Felt> {
 }
 
 pub fn fpdiv(a: &[Felt], b: &[Felt], res: &mut [Felt]) {
-    let a_head_felt: &Felt = a.leading_coeff();
-    let b_head_felt: &Felt = b.leading_coeff();
+    if a.is_empty() || b.is_empty() || a.is_zero() || b.is_zero() {
+        res.fill(Felt::zero());
+        return;
+    }
+    let a_deg = a.degree() as usize;
+    let b_deg = b.degree() as usize;
+    if a_deg < b_deg {
+        res.fill(Felt::zero());
+        return;
+    }
+    // Canonicalize inputs by trimming trailing zero coefficients, matching Hoon `++fpdiv`.
+    let a = &a[..=a_deg];
+    let b = &b[..=b_deg];
+    let a_head_felt: &Felt = &a[a_deg];
+    let b_head_felt: &Felt = &b[b_deg];
 
     // Calculate factor to be used rescale quotient.
     let lead = *a_head_felt / *b_head_felt;
@@ -140,36 +153,40 @@ pub fn fpdiv(a: &[Felt], b: &[Felt], res: &mut [Felt]) {
 
     // Get leading coefficient of divisor and take its inverse
     let mut divisor_leading_inv = Felt::zero();
-    finv(b_monic.leading_coeff(), &mut divisor_leading_inv);
+    finv(&b_monic[b_deg], &mut divisor_leading_inv);
 
     // Obtain rev(a) and rev(b)
     a_monic.reverse();
     b_monic.reverse();
 
-    let mut remainder = a_monic.clone();
+    let mut remainder = a_monic;
+    let q_len = a_deg - b_deg + 1;
+    res.fill(Felt::zero());
+    let out_len = q_len.min(res.len());
+    let q_slice = &mut res[..out_len];
 
-    if a.degree() < b.degree() {
-        res.fill(Felt::zero());
-        return;
-    }
-
-    for i in 0..res.len() {
+    for (i, slot) in q_slice.iter_mut().enumerate() {
         let x = remainder[i] * divisor_leading_inv;
-        res[i] = x;
+        *slot = x;
         let scal_res = fpscal_(&x, &b_monic);
         fpsub_in_place(&mut remainder[i..], &scal_res);
     }
-    res.reverse();
+    q_slice.reverse();
 
-    let res_cpy = res.to_vec();
-    fpscal(&lead, &res_cpy, res);
+    let res_cpy = q_slice.to_vec();
+    fpscal(&lead, &res_cpy, q_slice);
 }
 
 pub fn fpdiv_(left: &[Felt], right: &[Felt]) -> Vec<Felt> {
-    let len = if left.len() < right.len() {
+    let len = if left.is_empty()
+        || right.is_empty()
+        || left.is_zero()
+        || right.is_zero()
+        || left.degree() < right.degree()
+    {
         1
     } else {
-        left.len() - right.len() + 1
+        (left.degree() - right.degree()) as usize + 1
     };
 
     let mut res = vec![Felt::zero(); len];
@@ -207,12 +224,12 @@ pub fn bpoly_to_fpoly(bpoly: &[Belt], res: &mut [Felt]) {
 
 #[inline(always)]
 pub fn fp_shift(poly_a: &[Felt], felt_b: &Felt, poly_res: &mut [Felt]) {
-    let mut felt_power: Felt = Felt::from([1, 0, 0]);
+    let mut felt_power: Felt = Felt::one();
 
     for i in 0..poly_a.len() {
-        let res_felt: &mut Felt = &mut Felt::from([0, 0, 0]);
-        fmul(&poly_a[i], &felt_power, res_felt);
-        poly_res[i] = *res_felt;
+        let mut res_felt = Felt::zero();
+        fmul(&poly_a[i], &felt_power, &mut res_felt);
+        poly_res[i] = res_felt;
 
         fmul(&felt_power.clone(), felt_b, &mut felt_power);
     }
@@ -272,9 +289,10 @@ pub fn fp_fft(fp: &[Felt]) -> Result<Vec<Felt>, FieldError> {
 #[inline(always)]
 pub fn fp_ifft(fp: &[Felt]) -> Result<Vec<Felt>, FieldError> {
     let order = fp.len() as u64;
-    let ordered_root = Belt(order).ordered_root()?;
-    let root = &Felt::constant(ordered_root.inv().0);
-    let scale_factor = &mut Felt::from([Belt(order).inv(), Belt(0), Belt(0)]);
+    let order_belt = Belt::try_from(order).map_err(|_| FieldError::OrderedRootError)?;
+    let ordered_root = order_belt.ordered_root()?;
+    let root = &Felt::constant(ordered_root.inv());
+    let scale_factor = &Felt::lift(order_belt.inv());
 
     let ntt_result = fp_ntt(fp, root);
     let mut scal_res = vec![Felt::zero(); order as usize];
@@ -368,18 +386,15 @@ pub fn fpeval(a: &[Felt], x: Felt) -> Felt {
 }
 
 #[inline(always)]
-pub fn lift_to_fpoly(belts: HoonList<'_>, res: &mut [Felt], space: &NounSpace) {
-    for (i, b) in belts.into_iter().enumerate() {
-        let belt = Belt::from_noun(&b, space).unwrap_or_else(|err| {
-            panic!(
-                "Panicked with {err:?} at {}:{} (git sha: {:?})",
-                file!(),
-                line!(),
-                option_env!("GIT_SHA")
-            )
-        });
+pub fn lift_to_fpoly(belts: &[Noun], res: &mut [Felt], space: &NounSpace) -> Result<(), JetErr> {
+    if belts.len() != res.len() {
+        return Err(JetErr::Punt);
+    }
+    for (i, b) in belts.iter().enumerate() {
+        let belt = Belt::from_noun(b, space).map_err(|_| JetErr::Punt)?;
         res[i] = Felt::lift(belt);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,7 +402,7 @@ mod tests {
     use super::*;
 
     fn felt(i: u64) -> Felt {
-        Felt::from([Belt(i), Belt(i + 1), Belt(i + 2)])
+        Felt::new([Belt::new_const(i), Belt::new_const(i + 1), Belt::new_const(i + 2)])
     }
 
     #[test]
@@ -410,5 +425,21 @@ mod tests {
         fpmul_fast(&a, &b, &mut fast);
 
         assert_eq!(fast, naive);
+    }
+
+    #[test]
+    fn fpdiv_canonicalizes_trailing_zeros_like_hoon() {
+        let f0 = Felt::zero();
+        let f1 = Felt::one();
+
+        // (1 + x) / (1 + 0x) = 1 + x (len 2, not truncated to len 1)
+        let q1 = fpdiv_(&[f1, f1], &[f1, f0]);
+        assert_eq!(q1, vec![f1, f1]);
+
+        // (1 + x^2) / (1 + x + 0x^2 + 0x^3) must not debug-panic and must match canonical division
+        let q2 = fpdiv_(&[f1, f0, f1], &[f1, f1, f0, f0]);
+        let q2_canon = fpdiv_(&[f1, f0, f1], &[f1, f1]);
+        assert_eq!(q2, q2_canon);
+        assert_eq!(q2.len(), 2);
     }
 }

@@ -4,7 +4,7 @@
 
 ## Place in the system
 
-- `proto/nockchain/private/v1` defines trusted-operator NockApp `Peek`, `Poke`, and `WatchEffects` RPCs.
+- `proto/nockchain/private/v1` defines `Peek`, `Poke`, `WatchEffects`, and `BalanceByFirstName`. Upgrade the node before starting a bridge that uses `BalanceByFirstName`.
 - `proto/nockchain/public` defines public Nockchain query services.
 - `proto/nockchain/common` defines shared primitives and error shapes.
 - `proto/nockchain/monitoring` defines monitoring services.
@@ -17,6 +17,8 @@
 - Binary nouns crossing RPC boundaries remain canonical JAM bytes. Protobuf frames them but does not redefine the noun.
 - Private and public services remain separate trust domains. A private message becoming serializable does not make it safe for public exposure.
 - `WatchEffects` messages carry one JAM-encoded effect. `head_filter` compares raw effect-head bytes and an empty filter means all live effects.
+- `BalanceByFirstName` streams pages from one kernel snapshot. Even an empty balance carries its height and block ID. Clients must receive the complete stream and match both fields across selectors before using the notes.
+- Public v2 `PageMsg.belts` preserves the ordered field elements. `raw` and `decoded` are display fields that use only the low 32 bits of each element.
 - Generated descriptors match the checked-in schema set so reflection and clients observe the same API.
 - Conversion failures are explicit; malformed external data must not be interpreted as a partial protocol object.
 

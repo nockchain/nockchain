@@ -39,7 +39,6 @@ use nockapp_grpc_proto::pb::public::v2::{
     GetTransactionDetailsRequest, PeerReqResGeneration as RpcPeerReqResGeneration, PeerStat,
     PeerStatsData, TransactionBlockData, TransactionDetails as RpcTransactionDetails,
 };
-use nockchain_math::belt::Belt;
 use nockchain_types::tx_engine::common::Hash as Tip5Hash;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, HorizontalAlignment, Layout, Rect};
@@ -4047,13 +4046,14 @@ fn hash_option_to_base58(hash: &Option<pb_common::Hash>) -> Option<String> {
 }
 
 fn proto_hash_to_tip5(hash: &pb_common::Hash) -> Option<Tip5Hash> {
-    Some(Tip5Hash([
-        Belt(hash.belt_1.as_ref()?.value),
-        Belt(hash.belt_2.as_ref()?.value),
-        Belt(hash.belt_3.as_ref()?.value),
-        Belt(hash.belt_4.as_ref()?.value),
-        Belt(hash.belt_5.as_ref()?.value),
-    ]))
+    let limbs = [
+        hash.belt_1.as_ref()?.value,
+        hash.belt_2.as_ref()?.value,
+        hash.belt_3.as_ref()?.value,
+        hash.belt_4.as_ref()?.value,
+        hash.belt_5.as_ref()?.value,
+    ];
+    Tip5Hash::try_from_limbs(&limbs).ok()
 }
 
 fn hash_to_string(hash: &nockapp_grpc_proto::pb::common::v1::Hash) -> String {
@@ -5215,7 +5215,7 @@ mod tests {
             raw_page_bytes: Some(4096),
             msg: Some(PageMsg {
                 raw: vec![1, 2, 3],
-                decoded: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -5228,7 +5228,7 @@ mod tests {
             raw_page_bytes: None,
             msg: Some(PageMsg {
                 raw: vec![0; 512],
-                decoded: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -5339,5 +5339,42 @@ mod tests {
             .as_millis() as u64;
 
         assert_eq!(snapshot_age_seconds(now_ms + 5_000), Some(0));
+    }
+
+    #[test]
+    fn proto_hash_to_tip5_rejects_non_based_or_missing_limbs() {
+        use nockapp_grpc_proto::pb::common::v1 as pb_common;
+        use nockchain_math::belt::PRIME;
+
+        let valid = pb_common::Hash {
+            belt_1: Some(pb_common::Belt { value: PRIME - 1 }),
+            belt_2: Some(pb_common::Belt { value: 2 }),
+            belt_3: Some(pb_common::Belt { value: 3 }),
+            belt_4: Some(pb_common::Belt { value: 4 }),
+            belt_5: Some(pb_common::Belt { value: 5 }),
+        };
+        assert!(super::proto_hash_to_tip5(&valid).is_some());
+
+        let mut missing = valid;
+        missing.belt_3 = None;
+        assert!(super::proto_hash_to_tip5(&missing).is_none());
+
+        for bad in [PRIME, u64::MAX] {
+            for idx in 0..5 {
+                let mut h = valid;
+                let target = match idx {
+                    0 => &mut h.belt_1,
+                    1 => &mut h.belt_2,
+                    2 => &mut h.belt_3,
+                    3 => &mut h.belt_4,
+                    _ => &mut h.belt_5,
+                };
+                *target = Some(pb_common::Belt { value: bad });
+                assert!(
+                    super::proto_hash_to_tip5(&h).is_none(),
+                    "limb {idx} with value {bad} must be rejected"
+                );
+            }
+        }
     }
 }
