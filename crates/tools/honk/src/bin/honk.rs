@@ -982,7 +982,7 @@ fn native_cache_namespace(
     let mut hash = blake3::Hasher::new();
     // Bump whenever native compilation semantics or the serialized cache
     // payload changes. Source/dependency contents are Merkle-hashed separately.
-    hash.update(b"honk-native-cache-compiler-abi-2026-10-19-1\0");
+    hash.update(b"honk-native-cache-compiler-abi-2026-12-10-1\0");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(env!("HONK_NATIVE_COMPILER_FINGERPRINT").as_bytes());
     hash.update(&[u8::from(cli.dbug), u8::from(cli.vet)]);

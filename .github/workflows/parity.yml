@@ -81,6 +81,9 @@ jobs:
       - name: Test type-checking parity probes (hoonc vs honk, strict cmp)
         run: bazel test //crates/tools/honk/test-assets/type-probes:all_parity_test
 
+      - name: Test import-header parity fixtures (hoonc vs honk, strict cmp)
+        run: bazel test //crates/tools/honk/test-assets:import_parity_test
+
   hoon-138-parity:
     if: github.repository == 'nockchain/nockchain'
     # The honk native self-mint peaks ~14GB RSS; ubuntu-latest (16GB) is

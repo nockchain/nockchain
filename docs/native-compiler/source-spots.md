@@ -24,6 +24,12 @@ Relevant implementation area:
 
 - `crates/tools/hatch/src/utils.rs`
 
+## Import header
+
+hoonc's `+pile-rule` reads a file's import header before `++vest` parses the body: one optional initial `/?`, then groups of `/-`, `/+`, `/=`, `/*`, and `/#` directives in that order. A group can be omitted or contain multiple directives. Comments and multiline comma lists are allowed without becoming part of a body spot.
+
+hatch skips the import header only at file entry, then uses the body byte offset as a lower bound when anchoring spots. honk resolves imports with the same grammar (`parse_import_header` in `crates/tools/hatch/src/runes/fas.rs`).
+
 ## Test expectations
 
 For parser changes that affect compiler parity, run parser unit tests in release mode and at least one byte-for-byte compiler artifact parity target:
@@ -31,4 +37,10 @@ For parser changes that affect compiler parity, run parser unit tests in release
 ```bash
 cargo test --release -p hatch --lib
 bazel test //crates/tools/honk/test-assets:hoon_138_arbitrary_parity_test
+```
+
+For changes to import handling, also run the import-header pairings, which compile entries with real dependency leaves:
+
+```bash
+bazel test //crates/tools/honk/test-assets:import_parity_test
 ```

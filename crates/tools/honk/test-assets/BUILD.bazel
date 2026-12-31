@@ -117,6 +117,61 @@ sh_test(
     ],
 )
 
+# Unlike the empty-deps probes, this pairing checks the entire import header,
+# entry and dependency spots, and the traps for Hoon, octs and evaluated /dat
+# leaves. Both compilers see exactly the same source and dependency tree.
+IMPORT_SYNTAX_DIR = "correctness/import-syntax"
+
+IMPORT_SYNTAX_DEPS_DIR = "crates/tools/honk/test-assets/" + IMPORT_SYNTAX_DIR
+
+IMPORT_SYNTAX_DEPS = [
+    IMPORT_SYNTAX_DIR + "/" + leaf
+    for leaf in [
+        "dat/konst.hoon",
+        "dat/note.jam",
+        "lib/alpha.hoon",
+        "lib/beta.hoon",
+        "lib/gamma.hoon",
+        "sur/types.hoon",
+    ]
+]
+
+hoon_library(
+    name = "import_syntax_ref",
+    src = IMPORT_SYNTAX_DIR + "/entry.hoon",
+    arbitrary = True,
+    deps_dir = IMPORT_SYNTAX_DEPS_DIR,
+    output = True,
+    deps = IMPORT_SYNTAX_DEPS,
+)
+
+honk_library(
+    name = "import_syntax_native",
+    src = IMPORT_SYNTAX_DIR + "/entry.hoon",
+    arbitrary = True,
+    deps_dir = IMPORT_SYNTAX_DEPS_DIR,
+    deps = IMPORT_SYNTAX_DEPS,
+)
+
+sh_test(
+    name = "import_syntax_parity_test",
+    size = "small",
+    srcs = ["//assets/native:kernel_parity_test.sh"],
+    args = [
+        "$(rootpath :import_syntax_ref)",
+        "$(rootpath :import_syntax_native)",
+    ],
+    data = [
+        ":import_syntax_native",
+        ":import_syntax_ref",
+    ],
+)
+
+test_suite(
+    name = "import_parity_test",
+    tests = [":import_syntax_parity_test"],
+)
+
 [
     hoon_library(
         name = "{}_ref".format(name),
@@ -163,6 +218,7 @@ test_suite(
     ] + [
         ":forked_softed_constraints_batch_parity_test",
         ":forked_softed_constraints_parity_test",
+        ":import_syntax_parity_test",
         ":wild_import_acceptance_test",
     ],
 )
